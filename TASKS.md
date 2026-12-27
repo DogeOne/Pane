@@ -99,7 +99,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/idempotency/... ./internal/transfer/... ./internal/scheduler/... ./internal/netguard/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./cmd/pane-bench"`
 
-- [ ] **T05｜媒体引擎：原画随机读接口、FFprobe/FFmpeg 实时转码会话与定位验证**（对应 P0-05，依赖 FFmpeg + FFprobe）
+- [x] **T05｜媒体引擎：原画随机读接口、FFprobe/FFmpeg 实时转码会话与定位验证**（对应 P0-05，依赖 FFmpeg + FFprobe，已合并 `9c96b51`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - `internal/media`：
