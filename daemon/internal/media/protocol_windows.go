@@ -113,6 +113,18 @@ type HLSSegment struct {
 	Data      string `json:"dataBase64Url"`
 }
 
+// StartedSession identifies the exact player instance created by a successful
+// start_playback. Only call this for a start response.
+func StartedSession(result any) string {
+	switch r := result.(type) {
+	case FMP4Segment:
+		return r.SessionID
+	case Playlist:
+		return r.SessionID
+	}
+	return ""
+}
+
 // Handle consumes a single v1 envelope. The caller binds playbackID to the
 // local player and returns the payload with m.RequestID and a new messageId.
 // Cancel is one-way. Busy, stale and malformed requests are transport errors.
@@ -192,6 +204,11 @@ func (p *Peer) Handle(ctx context.Context, playbackID string, m scheduler.Messag
 		return nil, crypto.ErrWire
 	}
 	if ctx.Err() != nil {
+		if header.Kind == "start_playback" {
+			if id := StartedSession(result); id != "" {
+				_ = p.StopSession(playbackID, id)
+			}
+		}
 		return nil, ctx.Err()
 	}
 	if errors.Is(err, files.VersionMismatch) {

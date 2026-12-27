@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"pane/daemon/internal/crypto"
@@ -36,6 +37,7 @@ var kinds = map[string]string{
 }
 
 func (c *client) handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Pane-Media-Cache-Epoch", strconv.FormatUint(c.cacheEpoch.Load(), 10))
 	op, ok := strings.CutPrefix(r.URL.Path, "/v1/")
 	if !ok {
 		w.WriteHeader(404)
@@ -101,13 +103,16 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 
 	// Invalidate responses that were already being encoded or waiting for
 	// HTTP/2 flow-control credit when permissions changed.
-	epoch := c.server.registry.Policy()
+	epoch := c.server.registry.PolicyFor(c.device)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	finished := make(chan struct{})
-	detach := context.AfterFunc(epoch, func() {
+	interrupt := sync.OnceFunc(func() {
 		cancel()
-		_ = controller.SetWriteDeadline(time.Now())
+		_ = controller.SetWriteDeadline(time.Now().Add(-time.Second))
+	})
+	detach := context.AfterFunc(epoch, func() {
+		interrupt()
 		close(finished)
 	})
 	defer func() {
@@ -139,9 +144,30 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if op == "media/cancel" {
+		req, err := crypto.DecodeWire[media.Cancel](m.Payload)
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		c.cancelMedia(req.Target)
+		w.WriteHeader(204)
+		return
+	}
+	var output *delivery
 	var activity lifecycle.Reason
 	switch {
-	case strings.HasPrefix(op, "media/") && op != "media/stop" && op != "media/cancel":
+	case strings.HasPrefix(op, "media/") && op != "media/stop":
+		id, payload := m.RequestID, []byte(m.Payload)
+		if id == "" {
+			id, payload = crypto.Nonce(), raw
+		}
+		output, err = c.track(id, payload, interrupt)
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		defer c.untrack(id)
 		activity = lifecycle.Playback
 	case slots == c.server.bulk:
 		activity = lifecycle.Transfer
@@ -192,6 +218,22 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			result, err = c.file(ctx, op, m.Payload)
 		}
 	}
+	delivered := false
+	if op == "media/start" {
+		if id := media.StartedSession(result); id != "" {
+			defer func() {
+				if !delivered || ctx.Err() != nil || epoch.Err() != nil {
+					_ = c.media.StopSession(player, id)
+				}
+			}()
+		}
+	}
+	if output != nil {
+		if a := c.beginWrite(output); a != nil {
+			reply(w, 200, m.RequestID, *a)
+			return
+		}
+	}
 	if ctx.Err() != nil || epoch.Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
@@ -203,11 +245,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
-	if m.RequestID == "" {
-		send(w, 200, result)
-		return
-	}
-	reply(w, 200, m.RequestID, result)
+	delivered = reply(w, 200, m.RequestID, result) == nil
 }
 
 const player = "main"
@@ -223,23 +261,25 @@ func message(op string, raw []byte) (scheduler.Message, error) {
 	return m, nil
 }
 
-func send(w http.ResponseWriter, status int, v any) {
+func send(w http.ResponseWriter, status int, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil || len(data) > scheduler.MaxMessage {
 		w.WriteHeader(500)
-		return
+		return errors.Join(crypto.ErrWire, err)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	if _, err = w.Write(data); err == nil {
-		_ = http.NewResponseController(w).Flush()
+	if n, err := w.Write(data); err != nil {
+		return err
+	} else if n != len(data) {
+		return io.ErrShortWrite
 	}
+	return http.NewResponseController(w).Flush()
 }
 
-func reply(w http.ResponseWriter, status int, id string, v any) {
+func reply(w http.ResponseWriter, status int, id string, v any) error {
 	if id == "" {
-		send(w, status, v)
-		return
+		return send(w, status, v)
 	}
 	lane := scheduler.Control
 	switch v.(type) {
@@ -251,10 +291,10 @@ func reply(w http.ResponseWriter, status int, id string, v any) {
 	payload, err := json.Marshal(v)
 	if err != nil {
 		w.WriteHeader(500)
-		return
+		return err
 	}
 	m := scheduler.Message{Version: 1, MessageID: crypto.Nonce(), RequestID: id, Lane: lane, Payload: jsontext.Value(payload)}
-	send(w, status, m)
+	return send(w, status, m)
 }
 
 func failure(w http.ResponseWriter, id string, err error) {

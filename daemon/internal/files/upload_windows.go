@@ -18,7 +18,7 @@ import (
 
 // UploadStage owns the only data handle to an unpublished file. Its private
 // name is excluded from every Registry operation, including via short aliases.
-// Any policy change invalidates the original grant even on remove/re-add.
+// Share changes and revocation of this device invalidate the original grant.
 type UploadStage struct {
 	mu      sync.Mutex
 	v       *view
@@ -65,8 +65,8 @@ func (r *Registry) BeginUpload(device string, dest Target, overwrite bool) (*Upl
 			return wire(err)
 		}
 		u.tmp = tmp
-		u.grant, u.cancel = context.WithCancel(r.epoch)
-		u.stop = context.AfterFunc(r.epoch, func() { u.Close() })
+		u.grant, u.cancel = context.WithCancel(v.policy)
+		u.stop = context.AfterFunc(v.policy, func() { u.Close() })
 		return nil
 	})
 	if err != nil {
@@ -194,7 +194,7 @@ func (u *UploadStage) Publish(ctx context.Context, size int64, expected [32]byte
 	}
 	v := u.v.registry.begin(u.v.device)
 	defer v.close()
-	if v.generation != u.v.generation {
+	if v.policy != u.v.policy {
 		return "", AccessDenied
 	}
 	d, err := v.parentFor(u.dest, upload)
@@ -268,7 +268,7 @@ func (u *UploadStage) keepBoth(ctx context.Context, v *view, d destination, size
 			return "", err
 		}
 
-		// Each attempt rechecks the pinned route and generation. Another
+		// Each attempt rechecks the pinned route and policy. Another
 		// writer may still win this exact name after the existence check.
 		err = v.commit(func() error {
 			if ctx.Err() != nil || u.grant.Err() != nil {

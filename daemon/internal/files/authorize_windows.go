@@ -1,25 +1,82 @@
 package files
 
-// CheckMutation checks the current policy before even returning a stored
-// receipt. The actual effect independently reopens and checks both objects.
-func (r *Registry) CheckMutation(device, op string, src, dest Target) error {
+// ReceiptPath is private ledger metadata. It never serves as a file handle.
+type ReceiptPath struct {
+	ShareID      string `json:"shareId"`
+	RelativePath string `json:"relativePath"`
+	Grant        string `json:"grant"`
+}
+
+type MutationScope struct {
+	Source      ReceiptPath `json:"source,omitzero"`
+	Destination ReceiptPath `json:"destination,omitzero"`
+}
+
+// BindMutation resolves opaque IDs while the original leaf still exists.
+// The effect independently reopens and verifies the actual handles again.
+func (r *Registry) BindMutation(device, op string, src, dest Target) (MutationScope, error) {
 	v := r.begin(device)
 	defer v.close()
-	if op == "recycle" {
-		_, err := v.target(src, recycle, 0, shareAll)
+	var scope MutationScope
+	access := organize
+	if op != "recycle" {
+		d, err := v.parentFor(dest, organize)
+		if err != nil {
+			return scope, err
+		}
+		scope.Destination = ReceiptPath{d.owner.ShareID, dest.RelativePath, d.owner.grant}
+	} else {
+		access = recycle
+	}
+	if op != "mkdir" {
+		s, rel, tok, err := v.resolve(src, access)
+		if err != nil {
+			return scope, err
+		}
+		if _, err = v.openTarget(s, rel, tok, access, 0, shareAll); err != nil {
+			return scope, err
+		}
+		scope.Source = ReceiptPath{s.ShareID, rel, s.grant}
+	}
+	if !v.current() {
+		return scope, AccessDenied
+	}
+	return scope, nil
+}
+
+func (u *UploadStage) ReceiptPath() ReceiptPath {
+	return ReceiptPath{u.dest.ShareID, u.dest.RelativePath, u.v.shares[u.dest.ShareID].grant}
+}
+
+// CheckReceipt verifies the pinned root, live ancestors and strictest
+// covering permissions. Rename and move can have removed the original leaf.
+func (r *Registry) CheckReceipt(device, op string, scope MutationScope) error {
+	v := r.begin(device)
+	defer v.close()
+	check := func(path ReceiptPath, permission operation) error {
+		s := v.shares[path.ShareID]
+		if s == nil || s.grant != path.Grant {
+			return AccessDenied
+		}
+		_, err := v.parentFor(Path(path.ShareID, path.RelativePath), permission)
 		return err
 	}
-	if _, err := v.parentFor(dest, organize); err != nil {
-		return err
+	var err error
+	switch op {
+	case "upload_commit":
+		err = check(scope.Destination, upload)
+	case "recycle":
+		err = check(scope.Source, recycle)
+	case "mkdir", "copy", "move", "rename":
+		err = check(scope.Destination, organize)
+		if err == nil && op != "mkdir" {
+			err = check(scope.Source, organize)
+		}
+	default:
+		return AccessDenied
 	}
-	if op == "mkdir" {
-		return nil
+	if !v.current() {
+		return AccessDenied
 	}
-	if src.FileID != "" || op == "copy" {
-		_, err := v.target(src, organize, 0, shareAll)
-		return err
-	}
-	// A successful rename or move will have removed the original leaf.
-	_, err := v.parentFor(src, organize)
 	return err
 }

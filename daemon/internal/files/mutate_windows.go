@@ -85,7 +85,7 @@ func (v *view) commit(fn func() error) error {
 	}
 	v.registry.mu.Lock()
 	defer v.registry.mu.Unlock()
-	if v.registry.generation != v.generation || v.request != nil && v.request.Err() != nil {
+	if v.policy.Err() != nil || v.request != nil && v.request.Err() != nil {
 		return AccessDenied
 	}
 	return fn()

@@ -151,7 +151,7 @@ func (v *view) pin(ctx context.Context, id string, n *node) (*readSession, error
 	r := v.registry
 	for {
 		r.mu.Lock()
-		if r.generation != v.generation || ctx.Err() != nil {
+		if v.policy.Err() != nil || ctx.Err() != nil {
 			r.mu.Unlock()
 			if id != "" && ctx.Err() != nil {
 				r.Release(v.device, id)

@@ -18,6 +18,7 @@ import (
 type share struct {
 	Share
 	host     string
+	grant    string
 	root     state
 	anchor   *os.Root
 	lifetime context.Context
@@ -32,6 +33,11 @@ type token struct {
 	session                    *readSession // attached once, on the first authorized read
 }
 
+type devicePolicy struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 type Registry struct {
 	mu          sync.Mutex
 	shares      map[string]*share
@@ -39,7 +45,7 @@ type Registry struct {
 	tokens      map[string]token
 	readers     map[*readSession]struct{}
 	nextSession uint64
-	generation  uint64
+	policies    map[string]devicePolicy
 	now         func() time.Time
 	sweep       time.Time
 	epoch       context.Context
@@ -50,7 +56,8 @@ func NewRegistry() *Registry {
 	epoch, cancel := context.WithCancel(context.Background())
 	return &Registry{
 		epoch: epoch, endEpoch: cancel,
-		shares: make(map[string]*share), tokens: make(map[string]token),
+		policies: make(map[string]devicePolicy),
+		shares:   make(map[string]*share), tokens: make(map[string]token),
 		readers: make(map[*readSession]struct{}), now: time.Now,
 	}
 }
@@ -64,18 +71,24 @@ func (r *Registry) Add(id, host string, p Permissions) error {
 // Protect hides the daemon's own tree, including from a share of the
 // containing volume. The empty key cannot be addressed by a client.
 func (r *Registry) Protect(host string) error {
-	return r.add("", host, Permissions{}, nil)
+	return r.add("", host, Permissions{}, "", nil)
 }
 
 // AddChecked verifies or persists the pinned root before publishing it.
 func (r *Registry) AddChecked(id, host string, p Permissions, check func(FileVersion) error) error {
+	return r.AddGranted(id, host, p, rand.Text(), check)
+}
+
+// AddGranted restores the signed grant ID across restarts. A new grant for
+// the same directory and share name must not revive earlier receipts.
+func (r *Registry) AddGranted(id, host string, p Permissions, grant string, check func(FileVersion) error) error {
 	if !opaque.MatchString(id) {
 		return InvalidPath
 	}
-	return r.add(id, host, p, check)
+	return r.add(id, host, p, grant, check)
 }
 
-func (r *Registry) add(id, host string, p Permissions, check func(FileVersion) error) error {
+func (r *Registry) add(id, host string, p Permissions, grant string, check func(FileVersion) error) error {
 	var pins route
 	defer pins.close()
 	d, err := pins.root(host)
@@ -86,7 +99,7 @@ func (r *Registry) add(id, host string, p Permissions, check func(FileVersion) e
 	if err != nil {
 		return AccessDenied
 	}
-	s := &share{Share: Share{"permissions", id, "strictest_wins", p}, host: host, root: d.state, anchor: root}
+	s := &share{Share: Share{"permissions", id, "strictest_wins", p}, host: host, grant: grant, root: d.state, anchor: root}
 	if _, err = s.open(&pins); err != nil {
 		root.Close()
 		return err
@@ -155,6 +168,9 @@ func (r *Registry) RevokeDevice(device string) {
 // BlockDevice also rejects late starts from already dispatched requests.
 // Store tombstones prevent an ID from ever being paired again.
 func (r *Registry) BlockDevice(device string) {
+	if device == "" {
+		return
+	}
 	r.mu.Lock()
 	if r.blocked == nil {
 		r.blocked = make(map[string]bool)
@@ -166,9 +182,17 @@ func (r *Registry) BlockDevice(device string) {
 // Called locked. Cancel before unlocking, then drain outstanding I/O outside
 // the registry lock. A covering share can invalidate another share's grants.
 func (r *Registry) changed(root, device string) {
-	r.generation++
-	r.endEpoch()
-	r.epoch, r.endEpoch = context.WithCancel(context.Background())
+	if device == "" {
+		// Overlapping roots can affect every device's effective permissions.
+		r.endEpoch()
+		clear(r.policies)
+		if r.shares != nil {
+			r.epoch, r.endEpoch = context.WithCancel(context.Background())
+		}
+	} else if p, ok := r.policies[device]; ok {
+		p.cancel()
+		delete(r.policies, device)
+	}
 	match := func(path, owner string) bool {
 		return (device == "" || device == owner) && (root == "" || within(path, root))
 	}
@@ -225,30 +249,46 @@ func wire(err error) error {
 }
 
 // A request takes an immutable policy snapshot. Slow disk/pipe/Shell I/O
-// never holds the registry lock. Check generation again before publishing.
+// never holds the registry lock. Check the device policy before publishing.
 type view struct {
 	route
-	request    context.Context
-	registry   *Registry
-	generation uint64
-	shares     map[string]*share
-	device     string
-	roots      map[*share]*node
+	request  context.Context
+	registry *Registry
+	policy   context.Context
+	shares   map[string]*share
+	device   string
+	roots    map[*share]*node
 }
 
 func (r *Registry) begin(device string) *view {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	policy := r.policyLocked(device)
 	if r.blocked[device] {
 		device = ""
 	}
-	return &view{registry: r, generation: r.generation, shares: maps.Clone(r.shares), device: device, roots: make(map[*share]*node)}
+	return &view{registry: r, policy: policy, shares: maps.Clone(r.shares), device: device, roots: make(map[*share]*node)}
+}
+
+func (r *Registry) policyLocked(device string) context.Context {
+	if device == "" {
+		return r.epoch
+	}
+	p, ok := r.policies[device]
+	if !ok {
+		p.ctx, p.cancel = context.WithCancel(r.epoch)
+		if r.blocked[device] {
+			p.cancel()
+		}
+		r.policies[device] = p
+	}
+	return p.ctx
 }
 
 func (v *view) current() bool {
 	v.registry.mu.Lock()
 	defer v.registry.mu.Unlock()
-	return v.generation == v.registry.generation && (v.request == nil || v.request.Err() == nil)
+	return v.policy.Err() == nil && (v.request == nil || v.request.Err() == nil)
 }
 
 func (v *view) rootOf(s *share) (*node, error) {
@@ -485,7 +525,7 @@ func (v *view) entry(s *share, n *node) (Entry, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.generation != v.generation {
+	if v.policy.Err() != nil {
 		return Entry{}, AccessDenied
 	}
 	now := r.now().UTC()

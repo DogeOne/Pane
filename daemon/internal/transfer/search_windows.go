@@ -18,7 +18,7 @@ import (
 // Search is the live recursive baseline. Recheck even the initial matches
 // because walking a large tree can outlive child renames and policy changes.
 func Search(ctx context.Context, r *files.Registry, device string, target files.Target, query string) ([]files.Entry, error) {
-	policy := r.Policy()
+	policy := r.PolicyFor(device)
 	hits, err := r.Search(ctx, device, target, query)
 	if err != nil {
 		return nil, err
@@ -176,7 +176,7 @@ func (i *Index) Search(ctx context.Context, device, query string) ([]files.Entry
 	if i.lifetime.Err() != nil || i.ctx.Err() != nil || i.device != device {
 		return nil, files.AccessDenied
 	}
-	policy := i.r.Policy()
+	policy := i.r.PolicyFor(device)
 	rows, err := i.db.QueryContext(ctx, `SELECT paths.path FROM names JOIN paths ON paths.rowid=names.rowid
    WHERE names MATCH ? ORDER BY paths.path`, "\""+terms(query)+"\"")
 	if err != nil {

@@ -68,7 +68,7 @@ func (c *client) file(ctx context.Context, op string, data []byte) (any, error) 
 			}
 			skip = n
 		}
-		epoch := reg.Policy()
+		epoch := reg.PolicyFor(device)
 		entries, err := reg.ListPage(ctx, device, t, req.Query, int(skip), size+1)
 		if err != nil {
 			return nil, err
@@ -109,6 +109,9 @@ func (c *client) file(ctx context.Context, op string, data []byte) (any, error) 
 		var req transfer.Commit
 		if parse(data, &req) != nil {
 			return nil, crypto.ErrWire
+		}
+		if receipt, found, err := transfer.ReplayCommit(ctx, c.server.ledger, reg, device, req); found || err != nil {
+			return receipt, err
 		}
 		u, err := c.upload(req.UploadID)
 		if err != nil {
@@ -165,10 +168,25 @@ func (c *client) mutate(ctx context.Context, op string, data []byte) (any, error
 		}
 		args["source"] = req.Source
 	}
-	if err := reg.CheckMutation(device, b.OpType, src.ref(), dest); err != nil {
+	receipt, found, err := c.server.ledger.ReplayScoped(ctx, device, b, func(raw []byte) (idempotency.Body, error) {
+		scope, err := crypto.DecodeWire[files.MutationScope](raw)
+		if err != nil {
+			return idempotency.Body{}, err
+		}
+		return body, reg.CheckReceipt(device, b.OpType, scope)
+	})
+	if found || err != nil {
+		return receipt, err
+	}
+	scope, err := reg.BindMutation(device, b.OpType, src.ref(), dest)
+	if err != nil {
 		return nil, err
 	}
-	return c.server.ledger.Execute(ctx, device, b, body, nil, func(ctx context.Context) (idempotency.State, error) {
+	raw, err := crypto.Canonical(scope)
+	if err != nil {
+		return nil, err
+	}
+	return c.server.ledger.ExecuteScoped(ctx, device, b, body, raw, func(ctx context.Context) (idempotency.State, error) {
 		if err := ctx.Err(); err != nil {
 			return idempotency.Failed, err
 		}

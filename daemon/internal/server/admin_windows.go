@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"pane/daemon/internal/admin"
+	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/lifecycle"
 	"pane/daemon/internal/netguard"
@@ -63,8 +64,9 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		req, err = admin.Read[admin.Share](r)
 		if err == nil {
 			s.policy.Lock()
-			err = s.registry.AddChecked(req.ID, req.Path, req.Permissions, func(root files.FileVersion) error {
-				return s.db.AddShare(store.Share{ID: req.ID, Path: req.Path, Permissions: req.Permissions, Root: root})
+			grant := crypto.Nonce()
+			err = s.registry.AddGranted(req.ID, req.Path, req.Permissions, grant, func(root files.FileVersion) error {
+				return s.db.AddShare(store.Share{ID: req.ID, Grant: grant, Path: req.Path, Permissions: req.Permissions, Root: root})
 			})
 			s.policy.Unlock()
 		}

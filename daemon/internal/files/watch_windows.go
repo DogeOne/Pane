@@ -8,12 +8,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Policy returns a snapshot invalidated by any change. Discard results if
-// the policy was invalidated while checking a batch of hits.
-func (r *Registry) Policy() context.Context {
+// Policy expires only on a change to the shared policy.
+func (r *Registry) Policy() context.Context { return r.PolicyFor("") }
+
+// PolicyFor expires on a share change or revocation of this device.
+func (r *Registry) PolicyFor(device string) context.Context {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.epoch
+	return r.policyLocked(device)
 }
 
 // OpenSearchWatch issues only a list-directory handle on a verified root,

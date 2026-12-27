@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/server"
@@ -20,6 +21,14 @@ func TestLocalCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	t.Run("RejectPreapproval", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		var output bytes.Buffer
+		if err := run(ctx, []string{"--data-dir", dir, "pair", "--yes"}, strings.NewReader(""), &output); err == nil || !strings.Contains(output.String(), "flag provided but not defined") {
+			t.Fatal("preapproval must be rejected before issuing any invite")
+		}
+	})
 	runCmd := func(args ...string) string {
 		t.Helper()
 		var stdout bytes.Buffer

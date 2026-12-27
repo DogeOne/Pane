@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pane/daemon/internal/files"
@@ -19,6 +20,10 @@ type client struct {
 	close    func()
 	closing  bool // protected by server.mu
 	requests sync.WaitGroup
+
+	outputMu   sync.Mutex
+	outputs    map[string]*delivery
+	cacheEpoch atomic.Uint64
 
 	mu        sync.Mutex
 	downloads map[string]time.Time
@@ -45,12 +50,17 @@ func (s *Server) client(ctx context.Context) *client {
 			return nil
 		}
 		c = &client{server: s, device: binding.DeviceID, media: s.engine.Connect(life, binding.DeviceID, media.Client{}),
+			outputs:   make(map[string]*delivery),
 			downloads: make(map[string]time.Time), uploads: make(map[string]*upload)}
+		stop, drained := make(chan struct{}), make(chan struct{})
+		go c.watchAborts(stop, drained)
 		c.close = sync.OnceFunc(func() {
 			s.mu.Lock()
 			c.closing = true
 			s.mu.Unlock()
 			c.media.Close()
+			close(stop)
+			<-drained
 			c.requests.Wait()
 			c.mu.Lock()
 			for _, u := range c.uploads {

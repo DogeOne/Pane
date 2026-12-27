@@ -147,6 +147,35 @@ func CommitBody(spec Upload, id string) idempotency.Body {
 
 type ConfirmOverwrite func(context.Context, SharePath, files.FileVersion) bool
 
+// uploadScope persists only the server-verified parameters needed to
+// reconstruct CommitBody after the connection's staging handles are gone.
+type uploadScope struct {
+	Destination files.ReceiptPath `json:"destination"`
+	Size        int64             `json:"size,string"`
+	SHA256      string            `json:"sha256"`
+	Collision   string            `json:"collision"`
+}
+
+func ReplayCommit(ctx context.Context, l *idempotency.Ledger, r *files.Registry, device string, c Commit) (idempotency.Record, bool, error) {
+	if c.Kind != "upload_commit" || c.Binding.OpType != "upload_commit" {
+		return idempotency.Record{}, false, crypto.ErrWire
+	}
+	return l.ReplayScoped(ctx, device, c.Binding, func(raw []byte) (idempotency.Body, error) {
+		scope, err := crypto.DecodeWire[uploadScope](raw)
+		if err != nil {
+			return idempotency.Body{}, err
+		}
+		if err = r.CheckReceipt(device, c.Binding.OpType, files.MutationScope{Destination: scope.Destination}); err != nil {
+			return idempotency.Body{}, err
+		}
+		if scope.SHA256 != c.SHA256 {
+			return idempotency.Body{}, files.DigestMismatch
+		}
+		spec := Upload{Destination: SharePath{scope.Destination.ShareID, scope.Destination.RelativePath}, Size: scope.Size, SHA256: c.SHA256, Collision: scope.Collision}
+		return CommitBody(spec, c.UploadID), nil
+	})
+}
+
 func (s *Session) Commit(ctx context.Context, l *idempotency.Ledger, device string, c Commit, confirm ConfirmOverwrite) (idempotency.Record, error) {
 	if device != s.device || c.UploadID != s.id || !s.stage.Authorized() {
 		return idempotency.Record{}, files.AccessDenied
@@ -157,7 +186,11 @@ func (s *Session) Commit(ctx context.Context, l *idempotency.Ledger, device stri
 	if c.SHA256 != s.spec.SHA256 {
 		return idempotency.Record{}, files.DigestMismatch
 	}
-	return l.Execute(ctx, device, c.Binding, CommitBody(s.spec, s.id), nil, func(ctx context.Context) (idempotency.State, error) {
+	scope, err := crypto.Canonical(uploadScope{s.stage.ReceiptPath(), s.spec.Size, s.spec.SHA256, s.spec.Collision})
+	if err != nil {
+		return idempotency.Record{}, err
+	}
+	return l.ExecuteScoped(ctx, device, c.Binding, CommitBody(s.spec, s.id), scope, func(ctx context.Context) (idempotency.State, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.verified != s.spec.Size {

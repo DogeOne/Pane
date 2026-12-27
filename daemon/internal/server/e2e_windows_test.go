@@ -174,9 +174,12 @@ func pairPhone(t *testing.T, s *Server, a *admin.Client, id string, key *crypto.
 	var invite pairing.Invite
 	var cmd *exec.Cmd
 	var scan *bufio.Reader
+	var input io.WriteCloser
 	if cli != "" {
-		cmd = exec.CommandContext(ctx, cli, "--data-dir", s.dir, "pair", "--ttl", "5m", "--lan-hint", hint, "--yes")
+		cmd = exec.CommandContext(ctx, cli, "--data-dir", s.dir, "pair", "--ttl", "5m", "--lan-hint", hint)
 		stdout, err := cmd.StdoutPipe()
+		must(t, err)
+		input, err = cmd.StdinPipe()
 		must(t, err)
 		must(t, cmd.Start())
 		scan = bufio.NewReader(stdout)
@@ -231,14 +234,26 @@ func pairPhone(t *testing.T, s *Server, a *admin.Client, id string, key *crypto.
 		}()
 	} else {
 		go func() {
-			data, err := io.ReadAll(scan)
+			var err error
+			for {
+				var line string
+				line, err = scan.ReadString('\n')
+				if err != nil || strings.Contains(line, "核对码") {
+					if err == nil && strings.TrimSpace(line) != "设备 "+id+"  核对码 "+comparison.SAS {
+						err = errors.New("SAS mismatch")
+					}
+					break
+				}
+			}
+			if _, e := s.db.Peer(id); e == nil {
+				err = errors.New("paired before SAS confirmation")
+			}
 			if err == nil {
-				err = cmd.Wait()
+				_, err = io.WriteString(input, "yes\n")
 			}
-			if err == nil && !strings.Contains(string(data), "核对码 "+comparison.SAS) {
-				err = errors.New("matching SAS missing")
-			}
-			ready <- err
+			_ = input.Close()
+			_, drainErr := io.Copy(io.Discard, scan)
+			ready <- errors.Join(err, drainErr, cmd.Wait())
 		}()
 	}
 	var confirm pairing.Confirmation
@@ -279,26 +294,46 @@ func (p *phoneClient) start(src media.Source) media.FMP4Segment {
 	return init
 }
 
-// Leave a real HTTP/2 range response blocked after 64 bytes of DATA.
-func (p *phoneClient) stalled(src media.Source) *http2.Framer {
+type blockedStream struct {
+	*http2.Framer
+	p     *phoneClient
+	conn  *tls.Conn
+	id    string
+	first []byte
+}
+
+func (p *phoneClient) stalled(src media.Source) *blockedStream {
+	return p.stall("original-range", media.OriginalRange{Kind: "original_range", Source: src, Length: 128 << 10})
+}
+
+func (s *blockedStream) request(stream uint32, path string, data []byte) {
+	t := s.p.t
+	t.Helper()
+	var b bytes.Buffer
+	enc := hpack.NewEncoder(&b)
+	for _, field := range []hpack.HeaderField{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "https"}, {Name: ":authority", Value: s.p.addr}, {Name: ":path", Value: "/v1/media/" + path}} {
+		must(t, enc.WriteField(field))
+	}
+	must(t, s.WriteHeaders(http2.HeadersFrameParam{StreamID: stream, BlockFragment: b.Bytes(), EndHeaders: true}))
+	must(t, s.WriteData(stream, true, data))
+}
+
+// Hold a real HTTP/2 response at the 64-byte stream window.
+func (p *phoneClient) stall(path string, body any) *blockedStream {
 	t := p.t
 	t.Helper()
 	conn, err := tls.Dial("tcp", p.addr, p.tls)
 	must(t, err)
 	t.Cleanup(func() { conn.Close() })
-	must(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	must(t, conn.SetDeadline(time.Now().Add(30*time.Second)))
 	_, err = io.WriteString(conn, http2.ClientPreface)
 	must(t, err)
 	fr := http2.NewFramer(conn, conn)
 	must(t, fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 64}))
-	data, _ := wire(t, "playback", media.OriginalRange{Kind: "original_range", Source: src, Length: 128 << 10})
-	var b bytes.Buffer
-	enc := hpack.NewEncoder(&b)
-	for _, field := range []hpack.HeaderField{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "https"}, {Name: ":authority", Value: p.addr}, {Name: ":path", Value: "/v1/media/original-range"}} {
-		must(t, enc.WriteField(field))
-	}
-	must(t, fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: b.Bytes(), EndHeaders: true}))
-	must(t, fr.WriteData(1, true, data))
+	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+	data, id := wire(t, "playback", body)
+	s := &blockedStream{Framer: fr, p: p, conn: conn, id: id}
+	s.request(1, path, data)
 	for {
 		frame, err := fr.ReadFrame()
 		must(t, err)
@@ -307,11 +342,17 @@ func (p *phoneClient) stalled(src media.Source) *http2.Framer {
 			if !f.IsAck() {
 				must(t, fr.WriteSettingsAck())
 			}
+		case *http2.MetaHeadersFrame:
+			if f.PseudoValue("status") != "200" {
+				t.Fatal("unexpected status", f.PseudoValue("status"))
+			}
 		case *http2.DataFrame:
 			if len(f.Data()) != 64 || f.StreamEnded() {
 				t.Fatal("expected incomplete range")
 			}
-			return fr
+			s.first = bytes.Clone(f.Data())
+			must(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+			return s
 		case *http2.RSTStreamFrame:
 			t.Fatal("premature reset")
 		}

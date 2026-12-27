@@ -49,6 +49,7 @@ func (s *Store) Devices() ([]Device, error) {
 
 type Share struct {
 	ID          string            `json:"shareId"`
+	Grant       string            `json:"grant,omitempty"`
 	Path        string            `json:"path"`
 	Permissions files.Permissions `json:"permissions"`
 	Root        files.FileVersion `json:"root"`

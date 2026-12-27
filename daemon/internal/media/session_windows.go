@@ -64,6 +64,14 @@ func (p *Peer) lookup(playbackID, id string) *session {
 	return nil
 }
 
+// SourceID lets the transport invalidate queued segment responses by grant.
+func (p *Peer) SourceID(playbackID, id string) string {
+	if s := p.lookup(playbackID, id); s != nil {
+		return s.req.FileID
+	}
+	return ""
+}
+
 func (p *Peer) Stop(playbackID string) {
 	p.mu.Lock()
 	var pending []*pendingStart
@@ -208,14 +216,14 @@ func (p *Peer) replace(ctx context.Context, playbackID, requestID string, req St
 
 	select {
 	case <-ctx.Done():
-		cancel(context.Cause(ctx))
+		_ = p.StopSession(playbackID, s.id)
 		<-s.done
 		return nil, context.Cause(ctx)
 	case <-s.done:
 		return nil, context.Cause(lifetime)
 	case result := <-s.initial:
 		if err := s.check(ctx); err != nil {
-			cancel(err)
+			_ = p.StopSession(playbackID, s.id)
 			<-s.done
 			return nil, err
 		}

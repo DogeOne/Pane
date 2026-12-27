@@ -120,7 +120,7 @@ func Start(c Config) (*Server, error) {
 		return nil, err
 	}
 	for _, share := range shares {
-		err = s.registry.AddChecked(share.ID, share.Path, share.Permissions, func(root files.FileVersion) error {
+		err = s.registry.AddGranted(share.ID, share.Path, share.Permissions, share.Grant, func(root files.FileVersion) error {
 			if root.VolumeSerial != share.Root.VolumeSerial || root.FileID != share.Root.FileID {
 				return files.VersionMismatch
 			}

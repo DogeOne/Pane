@@ -22,10 +22,10 @@ import (
 )
 
 const usage = `panectl [--data-dir DIR] status | devices | revoke DEVICE
-panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT] [--yes]
+panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT]
 panectl [--data-dir DIR] share list | remove SHARE
 panectl [--data-dir DIR] share add SHARE PATH [--browse --search --stat --preview --download --upload --organize --recycle]
-Only named permissions are enabled. Use --yes only in a controlled test.`
+Only named permissions are enabled. Pairing requires confirmation after comparing the six digits.`
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -108,7 +108,6 @@ func pair(ctx context.Context, c *admin.Client, args []string, in io.Reader, out
 	f.SetOutput(out)
 	f.StringVar(&req.TTL, "ttl", "5m", "invite lifetime, up to 5m")
 	f.StringVar(&req.Hint, "lan-hint", "", "host:port for phone pairing")
-	yes := f.Bool("yes", false, "approve automatically for scripted tests")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -141,13 +140,12 @@ func pair(ctx context.Context, c *admin.Client, args []string, in io.Reader, out
 	if _, err = fmt.Fprintf(out, "设备 %s  核对码 %s\n", display.PhoneDeviceID, display.SAS); err != nil {
 		return err
 	}
-	approve := *yes
-	if !approve {
-		fmt.Fprint(out, "核对码与手机一致并允许配对？ [y/N] ")
-		line, e := bufio.NewReader(in).ReadString('\n')
-		answer := strings.TrimSpace(line)
-		approve = e == nil && (strings.EqualFold(answer, "yes") || strings.EqualFold(answer, "y"))
+	if _, err = fmt.Fprint(out, "核对码与手机一致并允许配对？ [y/N] "); err != nil {
+		return err
 	}
+	line, e := bufio.NewReader(in).ReadString('\n')
+	answer := strings.TrimSpace(line)
+	approve := e == nil && (strings.EqualFold(answer, "yes") || strings.EqualFold(answer, "y"))
 	if err = c.Call(ctx, "pair/decide", admin.Decision{Comparison: display, Approve: approve}, nil); err != nil {
 		return err
 	}
