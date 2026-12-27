@@ -1,4 +1,4 @@
-module connect/daemon
+module pane/daemon
 
 go 1.27.0
 

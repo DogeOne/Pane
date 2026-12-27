@@ -45,8 +45,8 @@ function Read-Schemas {
         catch { throw "Invalid JSON in $name. $($_.Exception.Message)" }
         Assert-Fields $doc '$schema','$id','title','type' $name
         Assert-Check ($doc.'$schema' -ceq 'https://json-schema.org/draft/2020-12/schema') "Wrong dialect in $name"
-        Assert-Check ($doc.'$id' -ceq "https://connect.invalid/protocol/v1/$name") "Wrong schema ID in $name"
-        Assert-Check ($doc.title -is [string] -and $doc.title.Trim() -and $doc.type -ceq 'object') "Bad title or type in $name"
+        Assert-Check ($doc.'$id' -ceq "https://pane.invalid/protocol/v1/$name") "Wrong schema ID in $name"
+        Assert-Check ($doc.title -is [string] -and $doc.title -cmatch '^Pane v1 \S' -and $doc.type -ceq 'object') "Bad title or type in $name"
         $schemas[$name] = $doc
     }
     foreach ($name in $schemas.Keys) { Assert-References $schemas[$name] $name $schemas }

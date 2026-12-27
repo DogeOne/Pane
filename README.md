@@ -1,13 +1,13 @@
-# Connect
+# Pane
 
-Connect pairs a personal Android phone with a Windows PC. The planned first trial runs on an offline LAN. It uses NSD/mDNS or a manual address for discovery and pinned mutual TLS over HTTP/2 for business requests. Outside the LAN the design uses authenticated WebRTC DataChannels over verified direct paths. No TURN or automatic handoff to other apps. Agent conversations stay on the PC and notifications arrive only over a verified connection.
+Pane pairs a personal Android phone with a Windows PC. The planned first trial runs on an offline LAN. It uses NSD/mDNS or a manual address for discovery and pinned mutual TLS over HTTP/2 for business requests. Outside the LAN the design uses authenticated WebRTC DataChannels over verified direct paths. No TURN or automatic handoff to other apps. Agent conversations stay on the PC and notifications arrive only over a verified connection.
 
-This checkout starts at T01 of the [roadmap](TASKS.md), based on the 2026-12-27 architecture review. It contains contracts and a toolchain audit. Neither endpoint is runnable yet.
+The Windows daemon can initialize a protected identity. The [pairing and revocation tests](docs/p0/02-pairing-and-revocation.md) exercise both peers on loopback. The [roadmap](TASKS.md) schedules LAN integration for T07 and the Android client for T08.
 
 | Directory | Role |
 | --- | --- |
-| [daemon/](daemon/README.md) | Go daemon and local control utility for Windows |
-| [android/](android/README.md) | Kotlin, Compose and Media3 client |
+| [daemon/](daemon/README.md) | Windows daemon `paned` and planned control utility `panectl` |
+| [android/](android/README.md) | Planned Kotlin, Compose and Media3 client (`dev.pane.app`) |
 | [shared/protocol/](shared/protocol/README.md) | v1 schemas and runtime invariants for both transports |
 | [scripts/](scripts/) | Local environment probe and T01 verification |
 | [docs/p0/](docs/p0/01-build-and-deps.md) | Evidence, dependency choices and open blockers |

@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"connect/daemon/internal/crypto"
+	"pane/daemon/internal/crypto"
 )
 
 var ErrFingerprint = errors.New("missing, unsupported or mismatched DTLS fingerprint")
@@ -75,7 +75,7 @@ type sdpBinding struct {
 	bundles   [][]int        // Media indices in each group's preference order.
 }
 
-// RFC 8866 sections 5 and 9 specify the field order. Connect requires at
+// RFC 8866 sections 5 and 9 specify the field order. Pane requires at
 // least one media description. The WebRTC stack handles codec and ICE
 // negotiation separately from these structural and authentication checks.
 var (

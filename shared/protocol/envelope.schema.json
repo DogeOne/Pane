@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://connect.invalid/protocol/v1/envelope.schema.json",
-  "title": "Connect v1 messages and DataChannel frames",
+  "$id": "https://pane.invalid/protocol/v1/envelope.schema.json",
+  "title": "Pane v1 messages and DataChannel frames",
   "type": "object",
   "oneOf": [{"$ref": "#/$defs/message"}, {"$ref": "#/$defs/frame"}],
   "$defs": {

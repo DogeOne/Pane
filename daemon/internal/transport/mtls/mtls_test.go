@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/pairing"
-	"connect/daemon/internal/signaling"
-	"connect/daemon/internal/store"
-	"connect/daemon/internal/store/storetest"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/pairing"
+	"pane/daemon/internal/signaling"
+	"pane/daemon/internal/store"
+	"pane/daemon/internal/store/storetest"
 )
 
 func check(t *testing.T, err error) {
@@ -39,7 +39,7 @@ type fixture struct {
 func start(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{
-		path:    filepath.Join(t.TempDir(), "connect.db"),
+		path:    filepath.Join(t.TempDir(), "pane.db"),
 		started: make(chan string, 10), stopped: make(chan struct{}, 10),
 	}
 	db, err := store.Open(f.path, "pc")

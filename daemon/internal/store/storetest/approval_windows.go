@@ -9,8 +9,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"connect/daemon/internal/crypto"
 	"golang.org/x/sys/windows"
+	"pane/daemon/internal/crypto"
 )
 
 // MachineSeal builds a machine-scoped pairing envelope and demonstrates that
@@ -20,7 +20,7 @@ func MachineSeal(t testing.TB, purpose string) []byte {
 	payload := make([]byte, 64)
 	rand.Read(payload)
 	defer clear(payload)
-	entropy := sha256.Sum256([]byte("connect/v1/dpapi\x00" + purpose))
+	entropy := sha256.Sum256([]byte("pane/v1/dpapi\x00" + purpose))
 	in := windows.DataBlob{Size: uint32(len(payload)), Data: &payload[0]}
 	extra := windows.DataBlob{Size: uint32(len(entropy)), Data: &entropy[0]}
 	var out windows.DataBlob

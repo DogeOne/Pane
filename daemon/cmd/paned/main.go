@@ -1,4 +1,4 @@
-// Command connectd initializes or checks the local security store. Network
+// Command paned initializes or checks the local security store. Network
 // listeners are started by the later daemon integration, never by default.
 package main
 
@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"os"
 
-	"connect/daemon/internal/store"
+	"pane/daemon/internal/store"
 )
 
 func main() {
-	path := flag.String("db", "", "path to the local identity database")
-	id := flag.String("device-id", "", "stable local device ID")
+	path := flag.String("db", "", "path to the Pane identity database in a dedicated directory")
+	id := flag.String("device-id", "", "stable ID for this Pane host")
 	flag.Parse()
 	if *path == "" || *id == "" {
 		flag.Usage()

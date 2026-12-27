@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://connect.invalid/protocol/v1/files.schema.json",
-  "title": "Connect v1 authorized file operations",
+  "$id": "https://pane.invalid/protocol/v1/files.schema.json",
+  "title": "Pane v1 authorized file operations",
   "type": "object",
   "oneOf": [
     {"$ref": "#/$defs/permissions"},

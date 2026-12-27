@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"connect/daemon/internal/crypto"
 	"golang.org/x/sys/windows"
+	"pane/daemon/internal/crypto"
 )
 
 func must(t *testing.T, err error) {
@@ -152,7 +152,7 @@ func TestApprovalBindsCiphertextAndRequiresDPAPI(t *testing.T) {
 		"sealedPairingSecretHash": crypto.SHA256(sealed),
 	})
 	must(t, err)
-	message := append([]byte("connect/v1/store/approval\x00"), data...)
+	message := append([]byte("pane/v1/store/approval\x00"), data...)
 	if !crypto.Verify(s.Identity().SPKI(), message, proof) || crypto.Verify(s.Identity().SPKI(), data, proof) {
 		t.Fatal("wrong approval fields or signing domain")
 	}

@@ -5,9 +5,9 @@ import (
 	"os"
 	"testing"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/signaling"
-	"connect/daemon/internal/transport/mtls"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/signaling"
+	"pane/daemon/internal/transport/mtls"
 )
 
 // Compare the actual serialized field names with the checked-in contracts.

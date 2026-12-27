@@ -118,6 +118,9 @@ func TestIdentityAndEphemeralCertificateSeparation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cert.Leaf.Subject.CommonName != "Pane identity" {
+		t.Fatalf("unexpected mTLS certificate name %q", cert.Leaf.Subject.CommonName)
+	}
 	if _, ok := cert.Leaf.PublicKey.(ed25519.PublicKey); !ok || !ValidDigest(key.Fingerprint()) ||
 		SHA256(cert.Leaf.RawSubjectPublicKeyInfo) != key.Fingerprint() {
 		t.Fatal("bad mTLS pin")
@@ -127,6 +130,9 @@ func TestIdentityAndEphemeralCertificateSeparation(t *testing.T) {
 		dtls, fp, err := DTLSCertificate()
 		if err != nil {
 			t.Fatal(err)
+		}
+		if dtls.Leaf.Subject.CommonName != "Pane DTLS" {
+			t.Fatalf("unexpected DTLS certificate name %q", dtls.Leaf.Subject.CommonName)
 		}
 		p, ok := dtls.Leaf.PublicKey.(*ecdsa.PublicKey)
 		if !ok || p.Curve != elliptic.P256() || !ValidDigest(fp) || fp != SHA256(dtls.Certificate[0]) ||

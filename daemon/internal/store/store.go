@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"connect/daemon/internal/crypto"
 	_ "modernc.org/sqlite"
+	"pane/daemon/internal/crypto"
 )
 
 var (
@@ -168,7 +168,7 @@ func (s *Store) approvalPayload(id, fingerprint string, sealed []byte) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte("connect/v1/store/approval\x00"), data...), nil
+	return append([]byte("pane/v1/store/approval\x00"), data...), nil
 }
 
 // Pair inserts a fresh binding after local approval. Never replace a pin or

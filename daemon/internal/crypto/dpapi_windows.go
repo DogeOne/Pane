@@ -57,7 +57,7 @@ func tag(key []byte, purpose string, blob []byte) []byte {
 }
 
 func dpapi(protect bool, purpose string, data []byte) ([]byte, error) {
-	entropy := sha256.Sum256([]byte("connect/v1/dpapi\x00" + purpose))
+	entropy := sha256.Sum256([]byte("pane/v1/dpapi\x00" + purpose))
 	in := windows.DataBlob{Size: uint32(len(data)), Data: &data[0]}
 	extra := windows.DataBlob{Size: uint32(len(entropy)), Data: &entropy[0]}
 	var out windows.DataBlob

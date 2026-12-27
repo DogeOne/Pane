@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://connect.invalid/protocol/v1/idempotency.schema.json",
-  "title": "Connect v1 device operation ledger",
+  "$id": "https://pane.invalid/protocol/v1/idempotency.schema.json",
+  "title": "Pane v1 device operation ledger",
   "type": "object",
   "oneOf": [{"$ref": "#/$defs/record"}, {"$ref": "#/$defs/lookup"}, {"$ref": "#/$defs/rejection"}],
   "$defs": {

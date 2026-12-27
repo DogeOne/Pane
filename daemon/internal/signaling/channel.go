@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/store"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/store"
 )
 
 var (
@@ -38,7 +38,7 @@ func DeriveChannel(key []byte, hostID, phoneID string, seconds, bucket int64) (C
 		return Channel{}, ErrChannel
 	}
 	h := hmac.New(sha256.New, key)
-	fmt.Fprintf(h, "connect/v1/channel\x00%s\x00%s\x00%d\x00%d", hostID, phoneID, seconds, bucket)
+	fmt.Fprintf(h, "pane/v1/channel\x00%s\x00%s\x00%d\x00%d", hostID, phoneID, seconds, bucket)
 	return Channel{
 		Kind: "channel", DeviceID: phoneID, KeyScope: "per_device_pairing_key",
 		EpochSeconds: seconds, EpochBucket: bucket, AcceptedOffsets: [3]int{-1, 0, 1},

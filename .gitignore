@@ -11,8 +11,9 @@ bin/
 coverage.*
 go.work
 go.work.sum
-/daemon/connectd
-/daemon/connectctl
+/daemon/paned
+/daemon/panectl
+/daemon/pane-*
 
 # Android / Gradle
 .gradle/

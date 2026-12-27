@@ -4,8 +4,8 @@ import (
 	"sync"
 	"time"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/store"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/store"
 )
 
 type issued struct {

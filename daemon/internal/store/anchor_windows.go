@@ -9,8 +9,8 @@ import (
 	"strings"
 	"unsafe"
 
-	"connect/daemon/internal/crypto"
 	"golang.org/x/sys/windows"
+	"pane/daemon/internal/crypto"
 )
 
 // The anchor holds a sealed host public key outside SQLite. Never adopt a key,

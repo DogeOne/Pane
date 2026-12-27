@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"connect/daemon/internal/crypto"
+	"pane/daemon/internal/crypto"
 )
 
 func TestDTLSMediaOverrideAndSignedCoverage(t *testing.T) {
