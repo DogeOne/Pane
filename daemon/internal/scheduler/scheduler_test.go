@@ -187,6 +187,119 @@ func TestBidirectionalCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelKeepsUnidentifiedAssemblies(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first int
+		idLen int
+	}{
+		{"frame_one_first", 1, 8}, {"split_request_id", 0, 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := queueFor(t, 512)
+			b := bulk(strings.Repeat("b", tc.idLen), 2048)
+			b.RequestID = strings.Repeat("B", tc.idLen)
+			frames, err := Fragment(b, 512)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s.Receive(frames[tc.first]); err != nil {
+				t.Fatal(err)
+			}
+			if s.assembly.partial[b.MessageID].requestID() != "" {
+				t.Fatal("expected an incomplete header")
+			}
+			// A is also unidentified at cancellation time. It must be
+			// discarded once its missing prefix arrives.
+			a := bulk("a", 2048)
+			a.RequestID = "A"
+			late, err := Fragment(a, 512)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s.Receive(late[1]); err != nil {
+				t.Fatal(err)
+			}
+			if err = s.Cancel("A"); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.assembly.partial) != 2 || len(s.assembly.recent) != 0 {
+				t.Fatal("unidentified messages discarded")
+			}
+			if err = s.Receive(late[0]); err != ErrCanceled || s.assembly.partial["a"] != nil {
+				t.Fatal("late A admitted", err)
+			}
+			for j, f := range frames {
+				if j == tc.first {
+					continue
+				}
+				if err = s.Receive(f); err != nil {
+					t.Fatal("B rejected", j, err)
+				}
+			}
+			got, ok := s.Pop()
+			if !ok || got.RequestID != b.RequestID || got.MessageID != b.MessageID || !bytes.Equal(got.Payload, b.Payload) {
+				t.Fatal("unrelated assembly was not delivered intact")
+			}
+			if _, ok = s.Pop(); ok {
+				t.Fatal("canceled message delivered")
+			}
+		})
+	}
+}
+
+func TestRejectedOutboundCancelIsAtomic(t *testing.T) {
+	s := queueFor(t, 512)
+	message := bulk("A", 2048)
+	for _, m := range []Message{ping("first"), ping("second"), message} {
+		if err := s.Send(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	frames, err := Fragment(message, 512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Receive(frames[0]); err != nil {
+		t.Fatal(err)
+	}
+	before := s.Stats()
+	cancel := Message{1, "cancel", "r", Control, []byte(`{"kind":"cancel","targetRequestId":"A"}`)}
+	if err = s.Send(cancel); err != ErrFull {
+		t.Fatal("expected full control queue", err)
+	}
+	if s.Stats() != before || s.canceled["A"] || s.assembly.partial["A"] == nil {
+		t.Fatal("rejected cancel mutated state")
+	}
+	for _, f := range frames[1:] {
+		if err := s.Receive(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, ok := s.Pop(); !ok || got.RequestID != "A" {
+		t.Fatal("inbound A lost")
+	}
+	for range 2 {
+		if _, ok := s.Next(0); !ok {
+			t.Fatal("lost control")
+		}
+	}
+	for j, f := range frames {
+		got, ok := s.Next(0)
+		if !ok || !bytes.Equal(got, f) {
+			t.Fatal("outbound A lost", j)
+		}
+	}
+	// A target occupying a control slot can be replaced atomically.
+	if s.Send(ping("A")) != nil || s.Send(ping("B")) != nil || s.Send(cancel) != nil {
+		t.Fatal("reclaimable slot ignored")
+	}
+	if !s.canceled["A"] || s.Stats().Purged != 1 {
+		t.Fatal("accepted cancel not applied")
+	}
+}
+
 func TestStrictFrameValidationAndBounds(t *testing.T) {
 	frames, err := Fragment(bulk("m", 1000), 512)
 	if err != nil {

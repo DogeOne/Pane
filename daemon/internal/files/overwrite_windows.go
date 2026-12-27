@@ -22,7 +22,7 @@ var (
 // A replace-by-name would require allowing deletion of the checked target.
 // Instead, update that exact object in an isolated NTFS transaction. No
 // nontransactional fallback on systems/volumes without TxF support.
-func (u *UploadStage) overwrite(ctx context.Context, v *view, size int64, expected [32]byte, confirm func(FileVersion) bool) error {
+func (u *UploadStage) overwrite(ctx context.Context, v *view, size int64, expected [32]byte, confirm func(context.Context, FileVersion) bool) error {
 	for _, p := range []*windows.LazyProc{startTx, finishTx, rollbackTx, openTx} {
 		if p.Find() != nil {
 			return AccessDenied
@@ -72,11 +72,11 @@ func (u *UploadStage) overwrite(ctx context.Context, v *view, size int64, expect
 	if err = v.stage(dest, src, size, &expected); err != nil {
 		return err
 	}
-	if ctx.Err() != nil || !v.current() || !confirm(u.replace.version) {
+	if ctx.Err() != nil || u.grant.Err() != nil || !v.current() || !confirm(ctx, u.replace.version) {
 		return AccessDenied
 	}
 	return v.commit(func() error {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || u.grant.Err() != nil {
 			return AccessDenied
 		}
 		if err := dest.Close(); err != nil {

@@ -180,7 +180,7 @@ func (s *share) open(pins *route) (*node, error) {
 }
 
 func wire(err error) error {
-	if errors.Is(err, os.ErrNotExist) {
+	if err == errNameCollision || errors.Is(err, os.ErrNotExist) {
 		return AccessDenied
 	}
 	return err

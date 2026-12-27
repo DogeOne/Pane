@@ -371,7 +371,7 @@ func (r *Registry) Restore(device string, dest Target, rec *Receipt) error {
 	}
 	return v.commit(func() error {
 		if err := data.renameHandle(d.parent, d.name); err != nil {
-			return err
+			return wire(err)
 		}
 		return meta.dispose()
 	})

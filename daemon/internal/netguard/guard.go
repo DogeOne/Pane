@@ -61,7 +61,7 @@ type Path struct {
 
 type Observation struct {
 	Evidence
-	LocalSubnet             bool
+	LocalSubnet, OnLink     bool
 	ProxyRisk, RedirectRisk bool
 }
 type Probe interface {
@@ -167,15 +167,24 @@ func evaluate(p Path, o Observation) Connection {
 	if p.RTT > 0 {
 		c.RTTMs = p.RTT.Milliseconds()
 	}
+	local, target := p.Local.Unmap(), p.Target.Unmap()
+	// A direct ICE pair may still use the local network. A private local
+	// address alone is also normal on a WAN connection behind NAT.
+	requiresLAN := p.State == LAN || o.LocalSubnet || o.OnLink || target.IsPrivate() ||
+		target.IsLinkLocalUnicast() || local.IsLinkLocalUnicast()
 	switch p.LANPermission {
 	case "not_required", "system_picker", "granted":
 	case "not_requested", "requesting", "denied", "revoked", "manual_guidance":
-		if p.State == LAN {
+		if requiresLAN {
 			c.LANPermission = p.LANPermission
 			c.Reason = "permission"
 			return c
 		}
 	default:
+		if requiresLAN {
+			c.LANPermission = "not_requested"
+			c.Reason = "permission"
+		}
 		return c
 	}
 	c.LANPermission = p.LANPermission
@@ -190,7 +199,6 @@ func evaluate(p Path, o Observation) Connection {
 	if !p.ConfigVerified || !p.Peer.complete() || !o.complete() {
 		return c
 	}
-	local, target := p.Local.Unmap(), p.Target.Unmap()
 	if !usable(local) || !usable(target) || local.Is4() != target.Is4() || local == target {
 		return c
 	}

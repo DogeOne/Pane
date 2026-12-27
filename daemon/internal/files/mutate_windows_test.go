@@ -22,6 +22,33 @@ func assertFile(t *testing.T, path string, b []byte) {
 	}
 }
 
+func TestCreateOnlyRenameCollision(t *testing.T) {
+	r, dir := fixture(t)
+	target := Path("main", "claimed.txt")
+	stage, err := r.BeginUpload(device, target, false)
+	must(t, err)
+	defer stage.Close()
+	data := []byte("staged")
+	must(t, stage.Append(data, 0))
+	v := r.begin(device)
+	defer v.close()
+	d, err := v.destination(target, upload)
+	must(t, err)
+	// Force a competing create between the name check and kernel rename.
+	taken := filepath.Join(dir, d.name)
+	must(t, os.WriteFile(taken, []byte("winner"), 0600))
+	if err := stage.tmp.renameHandle(d.parent, d.name); err != errNameCollision {
+		t.Fatalf("kernel collision: %v", err)
+	}
+	name, err := stage.Publish(t.Context(), int64(len(data)), sha256.Sum256(data), nil)
+	must(t, err)
+	if name != "claimed (1).txt" {
+		t.Fatal(name)
+	}
+	assertFile(t, taken, []byte("winner"))
+	assertFile(t, filepath.Join(dir, name), data)
+}
+
 func TestOrganizeAndPublish(t *testing.T) {
 	r, dir := fixture(t)
 	dest := t.TempDir()

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -34,6 +35,56 @@ func bestInterface(a netip.Addr) (uint32, bool) {
 	return index, err == nil && index != 0
 }
 
+var getBestRoute = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetBestRoute2")
+
+// SOCKADDR_INET is a union. Use the matching family layout for its IP.
+func socketAddress(a netip.Addr) (s windows.RawSockaddrInet) {
+	if a.Is4() {
+		v4 := (*windows.RawSockaddrInet4)(unsafe.Pointer(&s))
+		v4.Family, v4.Addr = windows.AF_INET, a.As4()
+	} else if a.Is6() {
+		v6 := (*windows.RawSockaddrInet6)(unsafe.Pointer(&s))
+		v6.Family, v6.Addr = windows.AF_INET6, a.As16()
+	}
+	return
+}
+
+func socketIP(s windows.RawSockaddrInet) netip.Addr {
+	switch s.Family {
+	case windows.AF_INET:
+		return netip.AddrFrom4((*windows.RawSockaddrInet4)(unsafe.Pointer(&s)).Addr)
+	case windows.AF_INET6:
+		return netip.AddrFrom16((*windows.RawSockaddrInet6)(unsafe.Pointer(&s)).Addr)
+	}
+	return netip.Addr{}
+}
+
+// A host route can be on-link even outside the adapter's assigned prefix.
+// The selected route must match the actual socket and the best interface.
+func inspectRoute(index uint32, local, target netip.Addr) (verified, onLink bool) {
+	local, target = local.Unmap(), target.Unmap()
+	if !usable(local) || !usable(target) || local.Is4() != target.Is4() || getBestRoute.Find() != nil {
+		return false, false
+	}
+	src, dst := socketAddress(local), socketAddress(target)
+	var row windows.MibIpForwardRow2
+	var bestSource windows.RawSockaddrInet
+	status, _, _ := getBestRoute.Call(0, uintptr(index), uintptr(unsafe.Pointer(&src)), uintptr(unsafe.Pointer(&dst)),
+		0, uintptr(unsafe.Pointer(&row)), uintptr(unsafe.Pointer(&bestSource)))
+	if status != 0 {
+		return false, false
+	}
+	return routeEvidence(index, local, row, bestSource)
+}
+
+func routeEvidence(index uint32, local netip.Addr, row windows.MibIpForwardRow2, source windows.RawSockaddrInet) (verified, onLink bool) {
+	if row.InterfaceIndex != index || row.Loopback != 0 || socketIP(source) != local || row.NextHop.Family != source.Family {
+		return false, false
+	}
+	hop := socketIP(row.NextHop)
+	return hop.IsUnspecified() || usable(hop), hop.IsUnspecified()
+}
+
 func virtual(name string) bool {
 	name = strings.ToLower(name)
 	for _, s := range []string{"wintun", "tun", "tap-", "clash", "vpn", "wireguard", "tailscale", "zerotier", "sing-box", "mihomo", "proxy", "windivert"} {
@@ -44,11 +95,11 @@ func virtual(name string) bool {
 	return false
 }
 
-func inspectAdapters(local, target netip.Addr) (interfaces, routes, localSubnet, risk bool) {
+func inspectAdapters(local, target netip.Addr) (o Observation) {
 	index, found := bestInterface(target)
 	adapters, err := net.Interfaces()
 	if err != nil {
-		return false, false, false, false
+		return Observation{}
 	}
 	for _, iface := range adapters {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -56,30 +107,32 @@ func inspectAdapters(local, target netip.Addr) (interfaces, routes, localSubnet,
 		}
 		row := windows.MibIfRow2{InterfaceIndex: uint32(iface.Index)}
 		if windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &row) != nil {
-			return false, false, false, risk
+			return Observation{ProxyRisk: o.ProxyRisk}
 		}
 		if virtual(iface.Name) || virtual(windows.UTF16ToString(row.Description[:])) ||
 			row.Type == windows.IF_TYPE_TUNNEL || row.Type == windows.IF_TYPE_PPP || row.TunnelType != 0 {
-			risk = true
+			o.ProxyRisk = true
 		}
 		if !found || row.InterfaceIndex != index {
 			continue
 		}
 		const hardwareInterface = 1
-		interfaces = row.InterfaceAndOperStatusFlags&hardwareInterface != 0 && row.OperStatus == windows.IfOperStatusUp &&
+		o.InterfacesVerified = row.InterfaceAndOperStatusFlags&hardwareInterface != 0 && row.OperStatus == windows.IfOperStatusUp &&
 			(row.Type == windows.IF_TYPE_ETHERNET_CSMACD || row.Type == windows.IF_TYPE_IEEE80211)
 		addresses, err := iface.Addrs()
 		if err != nil {
-			return false, false, false, risk
+			return Observation{ProxyRisk: o.ProxyRisk}
 		}
 		for _, addr := range addresses {
 			if prefix, err := netip.ParsePrefix(addr.String()); err == nil && prefix.Addr().Unmap() == local.Unmap() {
-				routes = true
-				localSubnet = prefix.Bits() > 0 && prefix.Contains(target.Unmap())
+				o.RoutesVerified, o.OnLink = inspectRoute(index, local, target)
+				o.LocalSubnet = prefix.Bits() > 0 && prefix.Contains(target.Unmap())
+				break
 			}
 		}
 	}
-	return
+	o.InterfacesVerified = o.InterfacesVerified && !o.ProxyRisk
+	return o
 }
 
 func proxyEnv(get func(string) string) (configured, exclusions bool) {
@@ -96,6 +149,12 @@ func proxyEnv(get func(string) string) (configured, exclusions bool) {
 }
 
 func systemProxy() (risk, known bool) {
+	regRisk, regKnown := registryProxy()
+	apiRisk, apiKnown := winHTTPProxy()
+	return regRisk || apiRisk, regKnown && apiKnown
+}
+
+func registryProxy() (risk, known bool) {
 	const settings = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
 		key, err := registry.OpenKey(root, settings, registry.QUERY_VALUE)
@@ -123,18 +182,14 @@ func systemProxy() (risk, known bool) {
 }
 
 func (p WindowsProbe) Inspect(local, target netip.Addr) Observation {
-	interfaces, routes, localSubnet, tunnel := inspectAdapters(local, target)
+	o := inspectAdapters(local, target)
 	proxy, known := systemProxy()
 	env, exclusions := proxyEnv(os.Getenv)
 	// NO_PROXY is a hint, never proof of an application exclusion.
-	risk := env || proxy || tunnel
+	o.ProxyRisk = o.ProxyRisk || env || proxy
+	o.ProxyRiskExcluded = known && !o.ProxyRisk && !exclusions
 	redirect, checked := redirectFilters()
-	return Observation{
-		Evidence: Evidence{
-			InterfacesVerified: interfaces && !tunnel, RoutesVerified: routes,
-			ProxyRiskExcluded:    known && !risk && !exclusions,
-			RedirectRiskExcluded: checked && !redirect && p.Unredirected != nil && p.Unredirected(local, target),
-		},
-		LocalSubnet: localSubnet, ProxyRisk: risk, RedirectRisk: redirect,
-	}
+	o.RedirectRisk = redirect
+	o.RedirectRiskExcluded = checked && !redirect && p.Unredirected != nil && p.Unredirected(local, target)
+	return o
 }

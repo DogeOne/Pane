@@ -120,12 +120,18 @@ func (l *Ledger) Execute(ctx context.Context, device string, b Binding, body Bod
 
 	// Independent of the caller's lifetime. Even if it disconnects we
 	// must try to save the outcome. A panic leaves a durable reservation.
-	var state State
-	if err = ctx.Err(); err != nil {
-		state = Failed
-	} else {
-		state, err = effect(ctx)
+	// A durable commit can itself outlast either deadline. Only this
+	// pre-dispatch path knows for certain that nothing was submitted.
+	now := l.now()
+	switch {
+	case b.expired(now):
+		return Record{}, l.unsent(b.Lookup(), "expired", b.Lookup().reject("expired"))
+	case b.ApprovalRef.expired(now):
+		return Record{}, l.unsent(b.Lookup(), Failed, b.Lookup().reject("stale_approval"))
+	case ctx.Err() != nil:
+		return Record{}, l.unsent(b.Lookup(), Failed, ctx.Err())
 	}
+	state, err := effect(ctx)
 	if state != Succeeded && state != Failed {
 		state = Uncertain
 		if err == nil {
@@ -134,6 +140,34 @@ func (l *Ledger) Execute(ctx context.Context, device string, b Binding, body Bod
 	}
 	result, saveErr := l.transition(r, state)
 	return result, errors.Join(err, saveErr)
+}
+
+// Retire an unsent reservation and release its claim in one transaction.
+// Once effect has been called no code path may release a claim this way.
+func settleUnsent(tx *sql.Tx, q Lookup, state State) error {
+	result, err := tx.Exec("UPDATE operations SET state=? WHERE device_id=? AND idempotency_key=? AND state='pending'", state, q.DeviceID, q.IdempotencyKey)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrUnproven
+	}
+	if _, err = tx.Exec("DELETE FROM approval_claims WHERE device_id=? AND idempotency_key=?", q.DeviceID, q.IdempotencyKey); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (l *Ledger) unsent(q Lookup, state State, reason error) error {
+	tx, err := l.db.Begin()
+	if err == nil {
+		defer tx.Rollback()
+		err = settleUnsent(tx, q, state)
+	}
+	if err != nil {
+		return errors.Join(reason, err)
+	}
+	return reason
 }
 
 func (l *Ledger) reserve(ctx context.Context, b Binding, authority Authority) (Record, bool, error) {
@@ -181,19 +215,17 @@ func (l *Ledger) reserve(ctx context.Context, b Binding, authority Authority) (R
 			return Record{}, false, err
 		}
 	}
-	if b.expired(l.now()) {
+	now = l.now()
+	if b.expired(now) {
 		// A slow authoritative query must not make the expired key reusable,
 		// or strand a claim that was never eligible for dispatch.
-		if _, err = tx.ExecContext(ctx, "DELETE FROM approval_claims WHERE device_id=? AND idempotency_key=?", q.DeviceID, q.IdempotencyKey); err != nil {
-			return Record{}, false, err
-		}
-		if _, err = tx.ExecContext(ctx, "UPDATE operations SET state='expired' WHERE device_id=? AND idempotency_key=?", q.DeviceID, q.IdempotencyKey); err != nil {
-			return Record{}, false, err
-		}
-		if err = tx.Commit(); err != nil {
+		if err = settleUnsent(tx, q, "expired"); err != nil {
 			return Record{}, false, err
 		}
 		return Record{}, false, q.reject("expired")
+	}
+	if b.ApprovalRef.expired(now) {
+		return Record{}, false, q.reject("stale_approval")
 	}
 	if err = tx.Commit(); err != nil {
 		return Record{}, false, err
@@ -202,8 +234,7 @@ func (l *Ledger) reserve(ctx context.Context, b Binding, authority Authority) (R
 }
 
 func (l *Ledger) claim(ctx context.Context, tx *sql.Tx, q Lookup, a ApprovalTarget, authority Authority) error {
-	expiry, _ := crypto.ParseUTC(a.ExpiresAt)
-	if authority == nil || !l.now().Before(expiry) {
+	if authority == nil || a.expired(l.now()) {
 		return q.reject("stale_approval")
 	}
 	// Check prior ownership first so a concurrent loser observes already_claimed
@@ -219,7 +250,7 @@ func (l *Ledger) claim(ctx context.Context, tx *sql.Tx, q Lookup, a ApprovalTarg
 		return q.reject("already_claimed")
 	}
 	live, pending, verified, err := authority(ctx, a)
-	if err != nil || !verified || !pending || live != a || !l.now().Before(expiry) {
+	if err != nil || !verified || !pending || live != a || a.expired(l.now()) {
 		return q.reject("stale_approval")
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO approval_claims VALUES(?,?,?,?,?,?,?,?)",

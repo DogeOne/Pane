@@ -97,6 +97,9 @@ func (s *Scheduler) cancel(id string) error {
 	if id == "" {
 		return nil
 	}
+	if len(s.canceled) >= maxRecent {
+		return ErrFull
+	}
 	for j := range s.queues {
 		q := &s.queues[j]
 		q.out = slices.DeleteFunc(q.out, func(b batch) bool {
@@ -117,16 +120,28 @@ func (s *Scheduler) cancel(id string) error {
 		})
 	}
 	for key, p := range s.assembly.partial {
-		if target := p.requestID(); target == "" || target == id {
+		if p.requestID() == id {
 			s.stats.Purged += len(p.parts)
 			s.assembly.drop(key, s.now(), true)
 		}
 	}
-	if len(s.canceled) >= maxRecent {
-		return ErrFull
-	}
 	s.canceled[id] = true
 	return nil
+}
+
+// Account for the space a successful cancel will release in this lane.
+// Admission and mutation both run under the same scheduler lock.
+func (q *queue) fitsOutbound(size int, target string) bool {
+	n, used := len(q.out), q.sentBytes
+	if target != "" {
+		for _, b := range q.out {
+			if b.request == target {
+				n--
+				used -= b.size
+			}
+		}
+	}
+	return n < q.slots && used+size <= 4*MaxMessage
 }
 
 func (s *Scheduler) Cancel(target string) error {
@@ -146,10 +161,20 @@ func (s *Scheduler) enqueue(m Message, frames [][]byte) error {
 	if s.canceled[m.RequestID] {
 		return ErrCanceled
 	}
-	if err := s.cancel(m.cancelTarget()); err != nil {
+	q := &s.queues[laneIndex(m.Lane)]
+	target := m.cancelTarget()
+	size := 0
+	if frames != nil {
+		for _, f := range frames {
+			size += len(f)
+		}
+		if !q.fitsOutbound(size, target) {
+			return ErrFull
+		}
+	}
+	if err := s.cancel(target); err != nil {
 		return err
 	}
-	q := &s.queues[laneIndex(m.Lane)]
 	if frames == nil {
 		if len(q.in) >= q.slots || q.receivedBytes+len(m.Payload) > 2*MaxMessage {
 			return ErrFull
@@ -157,13 +182,6 @@ func (s *Scheduler) enqueue(m Message, frames [][]byte) error {
 		q.in = append(q.in, m)
 		q.receivedBytes += len(m.Payload)
 	} else {
-		size := 0
-		for _, f := range frames {
-			size += len(f)
-		}
-		if len(q.out) >= q.slots || q.sentBytes+size > 4*MaxMessage {
-			return ErrFull
-		}
 		q.out = append(q.out, batch{m.RequestID, frames, size})
 		q.sentBytes += size
 	}

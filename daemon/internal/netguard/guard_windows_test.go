@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"pane/daemon/internal/scheduler"
 )
 
@@ -120,6 +122,141 @@ func TestPauseRevokesInflightAndRequiresFreshIdentity(t *testing.T) {
 	snapshot.SelectedPair.LocalType = "relay"
 	if g.Snapshot().SelectedPair.LocalType != "host" {
 		t.Fatal("mutable decision")
+	}
+}
+
+func TestLocalICEPermissionRevalidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, local, target, state string
+		subnet, onLink             bool
+	}{
+		{"on_link_ipv4", "192.168.12.7", "192.168.12.35", IPv4, true, true},
+		{"private_ipv4", "10.0.0.1", "10.1.0.1", IPv4, false, false},
+		{"subnet_ipv6", "2001:db8::1", "2001:db8::2", IPv6, true, false},
+		{"private_ipv6", "fd00::1", "fd00::2", IPv6, false, false},
+		{"link_local", "fe80::1", "fe80::2", IPv6, false, false},
+		{"host_route_outside_subnet", "192.0.2.1", "198.51.100.5", IPv4, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := New(fake{Observation{Evidence: full, LocalSubnet: tc.subnet, OnLink: tc.onLink}})
+			p := sample()
+			p.Local = netip.MustParseAddr(tc.local)
+			p.Target = netip.MustParseAddr(tc.target)
+			p.State = tc.state
+			p.Pair = SelectedPair{"host", "host"}
+			p.LANPermission = "granted"
+			check(t, g, g.Revalidate(t.Context(), verified(p)), "")
+			permit, _ := g.Permit()
+			g.Changed()
+			if permit.Err() == nil {
+				t.Fatal("old permit survived change")
+			}
+			for _, permission := range []string{"revoked", "denied", "not_requested", "requesting", "manual_guidance", ""} {
+				p.LANPermission = permission
+				c := g.Revalidate(t.Context(), verified(p))
+				check(t, g, c, "permission")
+				if c.State != Paused {
+					t.Fatal("local ICE should pause")
+				}
+			}
+			p.LANPermission = "system_picker"
+			p.PairVerified = false
+			check(t, g, g.Revalidate(t.Context(), verified(p)), "insufficient_evidence")
+			p.PairVerified = true
+			check(t, g, g.Revalidate(t.Context(), verified(p)), "")
+		})
+	}
+	// Private local address behind NAT, independently verified off-link peer.
+	p := sample()
+	p.Target = netip.MustParseAddr("198.51.100.5")
+	p.LANPermission = "revoked"
+	g := New(fake{Observation{Evidence: full}})
+	check(t, g, g.Revalidate(t.Context(), verified(p)), "")
+}
+
+func TestWindowsRouteEvidence(t *testing.T) {
+	for _, tc := range []struct{ local, direct, gateway string }{
+		{"192.0.2.1", "0.0.0.0", "192.0.2.254"},
+		{"2001:db8::1", "::", "fe80::1"},
+	} {
+		local := netip.MustParseAddr(tc.local)
+		source := socketAddress(local)
+		row := windows.MibIpForwardRow2{InterfaceIndex: 7, NextHop: socketAddress(netip.MustParseAddr(tc.direct))}
+		if ok, onLink := routeEvidence(7, local, row, source); !ok || !onLink {
+			t.Fatal("missed on-link route")
+		}
+		row.NextHop = socketAddress(netip.MustParseAddr(tc.gateway))
+		if ok, onLink := routeEvidence(7, local, row, source); !ok || onLink {
+			t.Fatal("gateway misclassified")
+		}
+		if ok, _ := routeEvidence(8, local, row, source); ok {
+			t.Fatal("interface mismatch")
+		}
+		if ok, _ := routeEvidence(7, local, row, row.NextHop); ok {
+			t.Fatal("source mismatch")
+		}
+		row.NextHop = windows.RawSockaddrInet{}
+		if ok, _ := routeEvidence(7, local, row, source); ok {
+			t.Fatal("unknown next hop")
+		}
+	}
+}
+
+func TestWinHTTPProxyEvidence(t *testing.T) {
+	// Marker values stand in for the first UTF-16 code unit of each
+	// allocated string. Neither the probe nor diagnostics need their contents.
+	pac, proxy, bypass, empty := uint16('p'), uint16('s'), uint16('b'), uint16(0)
+	clearConfig := machineProxyConfig{accessType: winHTTPNoProxy}
+	for _, tc := range []struct {
+		name                      string
+		user                      userProxyConfig
+		machine                   machineProxyConfig
+		userFailed, machineFailed bool
+		reason                    string
+	}{
+		{name: "direct", machine: clearConfig},
+		{name: "empty_proxy", machine: machineProxyConfig{accessType: winHTTPNoProxy, proxy: &empty}},
+		{name: "machine_named", machine: machineProxyConfig{accessType: 3, proxy: &proxy, bypass: &bypass}, reason: "proxy_risk"},
+		{name: "machine_proxy_despite_no_proxy", machine: machineProxyConfig{accessType: winHTTPNoProxy, proxy: &proxy}, reason: "proxy_risk"},
+		{name: "unknown_access_type", machine: machineProxyConfig{accessType: 42}, reason: "proxy_risk"},
+		{name: "user_auto_detect", machine: clearConfig, user: userProxyConfig{autoDetect: 1}, reason: "proxy_risk"},
+		{name: "user_pac", machine: clearConfig, user: userProxyConfig{pac: &pac}, reason: "proxy_risk"},
+		{name: "user_proxy", machine: clearConfig, user: userProxyConfig{proxy: &proxy, bypass: &bypass}, reason: "proxy_risk"},
+		{name: "user_failed", machine: clearConfig, userFailed: true, reason: "insufficient_evidence"},
+		{name: "machine_failed", machineFailed: true, reason: "insufficient_evidence"},
+		{name: "failed_user_still_checks_machine", userFailed: true, machine: machineProxyConfig{accessType: 3}, reason: "proxy_risk"},
+		{name: "orphan_bypass", machine: clearConfig, user: userProxyConfig{bypass: &bypass}, reason: "insufficient_evidence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			users, machines := 0, 0
+			alloc := map[*uint16]int{}
+			for _, p := range []*uint16{tc.user.pac, tc.user.proxy, tc.user.bypass, tc.machine.proxy, tc.machine.bypass} {
+				if p != nil {
+					alloc[p]++
+				}
+			}
+			risk, known := queryProxyConfigs(func(u *userProxyConfig) bool {
+				users++
+				*u = tc.user
+				return !tc.userFailed
+			}, func(m *machineProxyConfig) bool {
+				machines++
+				*m = tc.machine
+				return !tc.machineFailed
+			}, func(p *uint16) { alloc[p]-- })
+			if users != 1 || machines != 1 {
+				t.Fatal("skipped proxy source")
+			}
+			for _, n := range alloc {
+				if n != 0 {
+					t.Fatal("wrong GlobalFree count")
+				}
+			}
+			o := Observation{Evidence: full, ProxyRisk: risk}
+			o.ProxyRiskExcluded = known && !risk
+			g := New(fake{o})
+			check(t, g, g.Revalidate(t.Context(), verified(sample())), tc.reason)
+		})
 	}
 }
 

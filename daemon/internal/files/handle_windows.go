@@ -2,6 +2,7 @@ package files
 
 import (
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -281,8 +282,10 @@ func (n *node) rename(parent *node, name string) error {
 	if n.dir() {
 		return AccessDenied
 	}
-	return n.renameHandle(parent, name)
+	return wire(n.renameHandle(parent, name))
 }
+
+var errNameCollision = errors.New("destination name already exists")
 
 // FILE_RENAME_INFORMATION with ReplaceIfExists=false. Directory callers
 // are restricted to isolated Shell rollback and verified bin receipts.
@@ -314,11 +317,16 @@ func (n *node) renameHandle(parent *node, name string) error {
 	info.Length = uint32(copy(info.Name[:], u[:len(u)-1]) * 2)
 	defer runtime.KeepAlive(parent)
 	defer runtime.KeepAlive(n)
-	if windows.NtSetInformationFile(windows.Handle(n.Fd()), &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&info)),
-		uint32(unsafe.Offsetof(info.Name))+info.Length, windows.FileRenameInformation) != nil {
+	err = windows.NtSetInformationFile(windows.Handle(n.Fd()), &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&info)),
+		uint32(unsafe.Offsetof(info.Name))+info.Length, windows.FileRenameInformation)
+	switch err {
+	case nil:
+		return nil
+	case windows.STATUS_OBJECT_NAME_COLLISION, windows.ERROR_FILE_EXISTS, windows.ERROR_ALREADY_EXISTS:
+		return errNameCollision
+	default:
 		return AccessDenied
 	}
-	return nil
 }
 
 // Only for private, unpublished staging files, verified cross-volume file move

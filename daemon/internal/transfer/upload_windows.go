@@ -163,9 +163,11 @@ func (s *Session) Commit(ctx context.Context, l *idempotency.Ledger, device stri
 		if s.verified != s.spec.Size {
 			return idempotency.Failed, files.DigestMismatch
 		}
-		var verified func(files.FileVersion) bool
+		var verified func(context.Context, files.FileVersion) bool
 		if confirm != nil {
-			verified = func(old files.FileVersion) bool { return confirm(ctx, s.spec.Destination, old) }
+			verified = func(grant context.Context, old files.FileVersion) bool {
+				return confirm(grant, s.spec.Destination, old)
+			}
 		}
 		digest, _ := hex.DecodeString(c.SHA256)
 		name, err := s.stage.Publish(ctx, s.spec.Size, [32]byte(digest), verified)

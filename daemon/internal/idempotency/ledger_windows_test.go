@@ -203,6 +203,7 @@ func TestStaleApprovalAndChangedRef(t *testing.T) {
 	a := approval()
 	body := Body{a, struct{}{}}
 	b := binding("approve", body)
+	b.TTLSeconds = 120 // isolate the approval's earlier deadline
 	for _, mode := range []string{"resolved", "superseded", "expired", "different_turn", "unverified", "unavailable"} {
 		l.now = func() time.Time { return instant }
 		if mode == "expired" {
@@ -231,6 +232,77 @@ func TestStaleApprovalAndChangedRef(t *testing.T) {
 	_, err = l.Execute(t.Context(), "phone", binding("approve", body), body, live, never)
 	rejected(t, err, "idempotency_conflict")
 }
+
+func TestApprovalExpiresDuringRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		validAfterCheck int
+	}{
+		{"before_commit", 1}, {"before_dispatch", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := ledger(t)
+			a := approval()
+			a.ExpiresAt = instant.Add(time.Second).Format(time.RFC3339Nano)
+			body := Body{a, struct{}{}}
+			b := binding("approve", body)
+			checked := false
+			ticks := 0
+			l.now = func() time.Time {
+				if checked {
+					ticks++
+					if ticks > tc.validAfterCheck {
+						return instant.Add(2 * time.Second)
+					}
+				}
+				return instant
+			}
+			_, err := l.Execute(t.Context(), b.DeviceID, b, body, func(ctx context.Context, ref ApprovalTarget) (ApprovalTarget, bool, bool, error) {
+				checked = true
+				return live(ctx, ref)
+			}, never)
+			rejected(t, err, "stale_approval")
+			if !checked {
+				t.Fatal("authority wasn't consulted")
+			}
+			r, err := l.Lookup(t.Context(), b.DeviceID, b.Lookup())
+			if tc.name == "before_commit" {
+				if !errors.Is(err, sql.ErrNoRows) {
+					t.Fatal("reservation survived rollback", r, err)
+				}
+			} else if err != nil || r.State != Failed {
+				t.Fatal("committed reservation not settled", r, err)
+			}
+			var claims int
+			if err := l.db.QueryRow("SELECT count(*) FROM approval_claims").Scan(&claims); err != nil || claims != 0 {
+				t.Fatal("claim stranded", claims, err)
+			}
+		})
+	}
+}
+
+func TestExclusiveTTLDeadline(t *testing.T) {
+	l := ledger(t)
+	b := binding("send_message", message)
+	ctx := t.Context()
+	deadline := instant.Add(time.Minute)
+	l.now = func() time.Time { return deadline.Add(-time.Nanosecond) }
+	if _, err := l.Execute(ctx, b.DeviceID, b, message, nil, func(context.Context) (State, error) { return Succeeded, nil }); err != nil {
+		t.Fatal(err)
+	}
+	l.now = func() time.Time { return deadline }
+	_, err := l.Lookup(ctx, b.DeviceID, b.Lookup())
+	rejected(t, err, "expired")
+	_, err = l.Execute(ctx, b.DeviceID, b, message, nil, never)
+	rejected(t, err, "expired")
+	b.IdempotencyKey = "first_seen_at_deadline"
+	_, err = l.Execute(ctx, b.DeviceID, b, message, nil, never)
+	rejected(t, err, "expired")
+	b.TTLSeconds++
+	_, err = l.Execute(ctx, b.DeviceID, b, message, nil, never)
+	rejected(t, err, "expired")
+}
+
 func TestBindingWire(t *testing.T) {
 	a := approval()
 	for _, op := range strings.Fields("mkdir rename copy move recycle upload_commit create_task send_message send_attachment approve deny interrupt") {

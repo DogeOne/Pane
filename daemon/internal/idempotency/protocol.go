@@ -59,7 +59,15 @@ func (b Binding) Validate() error {
 func (b Binding) expired(now time.Time) bool {
 	issued, _ := crypto.ParseUTC(b.IssuedAt)
 	// The schema permits TTLs larger than time.Duration.
-	return now.After(time.Unix(issued.Unix()+b.TTLSeconds, int64(issued.Nanosecond())))
+	return !now.Before(time.Unix(issued.Unix()+b.TTLSeconds, int64(issued.Nanosecond())))
+}
+
+func (a *ApprovalTarget) expired(now time.Time) bool {
+	if a == nil {
+		return false
+	}
+	expiry, err := crypto.ParseUTC(a.ExpiresAt)
+	return err != nil || !now.Before(expiry)
 }
 
 // Body is built from the actual effective parameters, never the peer digest.

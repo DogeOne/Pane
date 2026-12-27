@@ -3,8 +3,11 @@ package transfer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,12 +43,22 @@ func content(t *testing.T, p, want string) {
 }
 func setup(t *testing.T, r *files.Registry, collision, data string) (*Session, *idempotency.Ledger, Commit) {
 	t.Helper()
+	l := testLedger(t)
+	s, c := testUpload(t, r, "a.txt", collision, data, "k")
+	return s, l, c
+}
+func testLedger(t *testing.T) *idempotency.Ledger {
+	t.Helper()
 	l, err := idempotency.Open(filepath.Join(t.TempDir(), "log.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	spec := Upload{"upload", SharePath{"docs", "a.txt"}, int64(len(data)), crypto.SHA256([]byte(data)), collision}
+	return l
+}
+func testUpload(t *testing.T, r *files.Registry, name, collision, data, key string) (*Session, Commit) {
+	t.Helper()
+	spec := Upload{"upload", SharePath{"docs", name}, int64(len(data)), crypto.SHA256([]byte(data)), collision}
 	s, ready, err := Start(r, "phone", spec)
 	if err != nil || ready.Kind != "upload_ready" || ready.VerifiedBytes != 0 {
 		t.Fatal(ready, err)
@@ -55,8 +68,8 @@ func setup(t *testing.T, r *files.Registry, collision, data string) (*Session, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, l, Commit{"upload_commit", ready.UploadID, spec.SHA256, idempotency.Binding{
-		DeviceID: "phone", IdempotencyKey: "k", IssuedAt: time.Now().UTC().Format(time.RFC3339Nano), TTLSeconds: 60,
+	return s, Commit{"upload_commit", ready.UploadID, spec.SHA256, idempotency.Binding{
+		DeviceID: "phone", IdempotencyKey: key, IssuedAt: time.Now().UTC().Format(time.RFC3339Nano), TTLSeconds: 60,
 		OpType: "upload_commit", PayloadDigest: digest}}
 }
 func chunk(id string, offset int64, data string) UploadChunk {
@@ -114,6 +127,87 @@ func TestResumablePrivateUploadKeepBoth(t *testing.T) {
 		t.Fatal("receipt after revocation", err)
 	}
 }
+func TestConcurrentKeepBoth(t *testing.T) {
+	root, r := share(t)
+	l := testLedger(t)
+	const writers = 12
+	type upload struct {
+		session *Session
+		commit  Commit
+		data    string
+		result  idempotency.Record
+		err     error
+	}
+	var batch [writers]upload
+	for i := range batch {
+		u := &batch[i]
+		u.data = fmt.Sprintf("upload-%d", i)
+		u.session, u.commit = testUpload(t, r, "a.txt", "keep_both", u.data, u.data)
+		if _, err := u.session.Write("phone", chunk(u.session.id, 0, u.data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	var ready, done sync.WaitGroup
+	ready.Add(writers)
+	for i := range batch {
+		done.Go(func() {
+			u := &batch[i]
+			ready.Done()
+			<-start
+			u.result, u.err = u.session.Commit(t.Context(), l, "phone", u.commit, nil)
+		})
+	}
+	ready.Wait()
+	close(start)
+	done.Wait()
+	names := make(map[string]string)
+	for _, u := range batch {
+		name := u.session.PublishedName()
+		if u.err != nil || u.result.State != idempotency.Succeeded || name == "" || names[name] != "" {
+			t.Errorf("upload %s published %q, state %s, err %v", u.data, name, u.result.State, u.err)
+			continue
+		}
+		names[name] = u.data
+		content(t, filepath.Join(root, name), u.data)
+	}
+	for i := range writers {
+		want := "a.txt"
+		if i != 0 {
+			want = fmt.Sprintf("a (%d).txt", i)
+		}
+		if names[want] == "" {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != writers {
+		t.Fatal(entries, err)
+	}
+}
+
+func TestKeepBothMaxComponent(t *testing.T) {
+	for _, tc := range []struct{ kind, name, want string }{
+		{"ascii", strings.Repeat("x", 251) + ".txt", strings.Repeat("x", 247) + " (1).txt"},
+		{"surrogate", strings.Repeat("x", 246) + "😀abc.txt", strings.Repeat("x", 246) + " (1).txt"},
+		{"long_extension", "x." + strings.Repeat("z", 253), "x." + strings.Repeat("z", 249) + " (1)"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			root, r := share(t)
+			put(t, filepath.Join(root, tc.name), "old")
+			s, c := testUpload(t, r, tc.name, "keep_both", "new", "k")
+			if _, err := s.Write("phone", chunk(s.id, 0, "new")); err != nil {
+				t.Fatal(err)
+			}
+			rec, err := s.Commit(t.Context(), testLedger(t), "phone", c, nil)
+			if err != nil || rec.State != idempotency.Succeeded || s.PublishedName() != tc.want {
+				t.Fatal(rec.State, s.PublishedName(), err)
+			}
+			content(t, filepath.Join(root, tc.name), "old")
+			content(t, filepath.Join(root, tc.want), "new")
+		})
+	}
+}
+
 func TestConfirmedOverwrite(t *testing.T) {
 	root, r := share(t)
 	p := filepath.Join(root, "a.txt")
@@ -158,6 +252,83 @@ func TestOverwriteRollbackDuringConfirmation(t *testing.T) {
 			t.Fatal(asked, rec, err)
 		}
 		content(t, p, "original bytes")
+	}
+}
+
+func TestBlockedOverwriteCancellation(t *testing.T) {
+	for _, mode := range []string{"remove_share", "revoke_device", "cancel_caller"} {
+		t.Run(mode, func(t *testing.T) {
+			root, r := share(t)
+			p := filepath.Join(root, "a.txt")
+			put(t, p, "original bytes")
+			s, l, c := setup(t, r, "confirmed_overwrite", "new")
+			if _, err := s.Write("phone", chunk(s.id, 0, "new")); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered, done := make(chan struct{}), make(chan struct{})
+			exited := make(chan time.Time, 1)
+			var rec idempotency.Record
+			var err error
+			go func() {
+				defer close(done)
+				rec, err = s.Commit(ctx, l, "phone", c, func(grant context.Context, _ SharePath, _ files.FileVersion) bool {
+					close(entered)
+					<-grant.Done()
+					exited <- time.Now()
+					// A late affirmative response must still roll back.
+					return true
+				})
+			}()
+			select {
+			case <-entered:
+			case <-done:
+				t.Fatal("confirmation skipped", rec.State, err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("confirmation not reached")
+			}
+			start := time.Now()
+			switch mode {
+			case "remove_share":
+				if e := r.Remove("docs"); e != nil {
+					t.Fatal(e)
+				}
+			case "revoke_device":
+				r.RevokeDevice("phone")
+			case "cancel_caller":
+				cancel()
+			}
+			select {
+			case at := <-exited:
+				if latency := at.Sub(start); latency >= 100*time.Millisecond {
+					t.Fatalf("confirmation cancellation took %s", latency)
+				}
+			case <-time.After(100 * time.Millisecond):
+				t.Fatal("confirmation still blocked")
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("commit still pending")
+			}
+			if !errors.Is(err, files.AccessDenied) || rec.State != idempotency.Failed {
+				t.Fatal(rec.State, err)
+			}
+			saved, err := l.Lookup(t.Context(), "phone", c.Binding.Lookup())
+			if err != nil || saved.State != idempotency.Failed {
+				t.Fatal(saved.State, err)
+			}
+			if mode == "cancel_caller" {
+				s.Close() // A transport disconnect alone may leave a resumable stage.
+			} else if ctx.Err() != nil {
+				t.Fatal("caller canceled")
+			}
+			content(t, p, "original bytes")
+			if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+				t.Fatal(entries, err)
+			}
+		})
 	}
 }
 

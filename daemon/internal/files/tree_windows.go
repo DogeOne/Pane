@@ -43,7 +43,7 @@ func (s *stagedTree) restoreBackup(parent *node, name string) error {
 		child.Close()
 	}
 	s.copies.nodes = s.copies.nodes[:1]
-	err := root.renameHandle(parent, name)
+	err := wire(root.renameHandle(parent, name))
 	if err == nil {
 		return nil
 	}

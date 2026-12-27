@@ -118,7 +118,8 @@ func (a *assembler) sweep(now time.Time) {
 }
 
 // The frame schema has no requestId. Read the inner header as soon as its
-// contiguous prefix is available. On cancel discard ambiguous partials too.
+// contiguous prefix is available. Unknown IDs remain subject to the same
+// assembly budget and expiry. enqueue checks the validated envelope again.
 func (p *assembly) requestID() string {
 	if p.request != "" {
 		return p.request
@@ -197,11 +198,11 @@ func (a *assembler) accept(data []byte, limit int, now time.Time, canceled map[s
 	p.parts[f.ChunkIndex] = part
 	p.size += len(part)
 	a.used[k] += len(part)
+	if len(canceled) > 0 && canceled[p.requestID()] {
+		a.drop(id, now, true)
+		return nil, ErrCanceled
+	}
 	if len(p.parts) != p.count {
-		if len(canceled) > 0 && canceled[p.requestID()] {
-			a.drop(id, now, true)
-			return nil, ErrCanceled
-		}
 		return nil, nil
 	}
 	a.drop(id, now, false)
