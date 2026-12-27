@@ -1,0 +1,265 @@
+package idempotency
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"sync"
+	"time"
+
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/store"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS operations (
+ device_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, binding BLOB NOT NULL,
+ state TEXT NOT NULL CHECK (state IN ('pending','succeeded','failed','uncertain','expired')),
+ PRIMARY KEY(device_id,idempotency_key)
+) STRICT;
+CREATE TABLE IF NOT EXISTS approval_claims (
+ agent_instance TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+ approval_id TEXT NOT NULL, version INTEGER NOT NULL, expires_at TEXT NOT NULL,
+ device_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+ PRIMARY KEY(agent_instance,session_id,turn_id,approval_id,version),
+ FOREIGN KEY(device_id,idempotency_key) REFERENCES operations(device_id,idempotency_key)
+) STRICT;
+UPDATE operations SET state='uncertain' WHERE state='pending';
+`
+
+type Ledger struct {
+	db        *sql.DB
+	closeDB   func() error
+	now       func() time.Time
+	lifecycle sync.RWMutex
+}
+
+func Open(path string) (*Ledger, error) {
+	db, closeDB, err := store.OpenLedgerDB(path)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = db.Exec(schema); err != nil {
+		closeDB()
+		return nil, err
+	}
+	return &Ledger{db: db, closeDB: sync.OnceValue(closeDB), now: time.Now}, nil
+}
+func (l *Ledger) Close() error {
+	l.lifecycle.Lock()
+	defer l.lifecycle.Unlock()
+	return l.closeDB()
+}
+
+type queryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func read(ctx context.Context, db queryer, q Lookup) (Record, error) {
+	var raw []byte
+	var state State
+	err := db.QueryRowContext(ctx, "SELECT binding,state FROM operations WHERE device_id=? AND idempotency_key=?", q.DeviceID, q.IdempotencyKey).Scan(&raw, &state)
+	if err != nil {
+		return Record{}, err
+	}
+	if state == "expired" {
+		return Record{}, q.reject("expired")
+	}
+	b, err := crypto.DecodeWire[Binding](raw)
+	if err != nil || b.Validate() != nil || b.Lookup() != q {
+		return Record{}, crypto.ErrWire
+	}
+	return Record{"record", b, state}, nil
+}
+
+// Lookup enforces the original deadline, even if a retry supplied a later one.
+func (l *Ledger) Lookup(ctx context.Context, device string, q Lookup) (Record, error) {
+	if err := q.check(device); err != nil {
+		return Record{}, err
+	}
+	r, err := read(ctx, l.db, q)
+	if err == nil && r.Binding.expired(l.now()) {
+		return Record{}, q.reject("expired")
+	}
+	return r, err
+}
+
+// Authority must re-query the live agent and check fresh user verification
+// for this exact decision. Adapters without conditional submission must stay
+// read-only. All local claimants (including desktop) use this same ledger.
+type Authority func(context.Context, ApprovalTarget) (live ApprovalTarget, pending, userVerified bool, err error)
+
+// Effect returns Failed only for definitive failures. An ambiguous submit,
+// including timeout after dispatch, must return Uncertain.
+type Effect func(context.Context) (State, error)
+
+func (l *Ledger) Execute(ctx context.Context, device string, b Binding, body Body, authority Authority, effect Effect) (Record, error) {
+	if err := b.Lookup().check(device); err != nil {
+		return Record{}, err
+	}
+	if b.Validate() != nil || effect == nil {
+		return Record{}, crypto.ErrWire
+	}
+	if b.ApprovalRef != nil {
+		a := *b.ApprovalRef
+		b.ApprovalRef = &a
+		if body.Target != a {
+			return Record{}, b.Lookup().reject("idempotency_conflict")
+		}
+	}
+	digest, err := body.Digest(b.OpType)
+	if err != nil || digest != b.PayloadDigest {
+		return Record{}, b.Lookup().reject("idempotency_conflict")
+	}
+	l.lifecycle.RLock()
+	defer l.lifecycle.RUnlock()
+	r, fresh, err := l.reserve(ctx, b, authority)
+	if !fresh || err != nil {
+		return r, err
+	}
+
+	// Independent of the caller's lifetime. Even if it disconnects we
+	// must try to save the outcome. A panic leaves a durable reservation.
+	var state State
+	if err = ctx.Err(); err != nil {
+		state = Failed
+	} else {
+		state, err = effect(ctx)
+	}
+	if state != Succeeded && state != Failed {
+		state = Uncertain
+		if err == nil {
+			err = ErrUnproven
+		}
+	}
+	result, saveErr := l.transition(r, state)
+	return result, errors.Join(err, saveErr)
+}
+
+func (l *Ledger) reserve(ctx context.Context, b Binding, authority Authority) (Record, bool, error) {
+	q := b.Lookup()
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Record{}, false, err
+	}
+	defer tx.Rollback()
+	r, err := read(ctx, tx, q)
+	now := l.now()
+	if err == nil {
+		old := r.Binding
+		if old.expired(now) || b.expired(now) {
+			return Record{}, false, q.reject("expired")
+		}
+		if old.OpType != b.OpType || old.PayloadDigest != b.PayloadDigest ||
+			(b.ApprovalRef != nil && *old.ApprovalRef != *b.ApprovalRef) {
+			return Record{}, false, q.reject("idempotency_conflict")
+		}
+		return r, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Record{}, false, err
+	}
+	raw, err := crypto.Canonical(b)
+	if err != nil {
+		return Record{}, false, err
+	}
+	state := Pending
+	if b.expired(now) {
+		state = "expired"
+	} // tombstone even on first sight
+	if _, err = tx.ExecContext(ctx, "INSERT INTO operations VALUES(?,?,?,?)", q.DeviceID, q.IdempotencyKey, raw, state); err != nil {
+		return Record{}, false, err
+	}
+	if state == "expired" {
+		if err = tx.Commit(); err != nil {
+			return Record{}, false, err
+		}
+		return Record{}, false, q.reject("expired")
+	}
+	if a := b.ApprovalRef; a != nil {
+		if err = l.claim(ctx, tx, q, *a, authority); err != nil {
+			return Record{}, false, err
+		}
+	}
+	if b.expired(l.now()) {
+		// A slow authoritative query must not make the expired key reusable,
+		// or strand a claim that was never eligible for dispatch.
+		if _, err = tx.ExecContext(ctx, "DELETE FROM approval_claims WHERE device_id=? AND idempotency_key=?", q.DeviceID, q.IdempotencyKey); err != nil {
+			return Record{}, false, err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE operations SET state='expired' WHERE device_id=? AND idempotency_key=?", q.DeviceID, q.IdempotencyKey); err != nil {
+			return Record{}, false, err
+		}
+		if err = tx.Commit(); err != nil {
+			return Record{}, false, err
+		}
+		return Record{}, false, q.reject("expired")
+	}
+	if err = tx.Commit(); err != nil {
+		return Record{}, false, err
+	}
+	return Record{"record", b, Pending}, true, nil
+}
+
+func (l *Ledger) claim(ctx context.Context, tx *sql.Tx, q Lookup, a ApprovalTarget, authority Authority) error {
+	expiry, _ := crypto.ParseUTC(a.ExpiresAt)
+	if authority == nil || !l.now().Before(expiry) {
+		return q.reject("stale_approval")
+	}
+	// Check prior ownership first so a concurrent loser observes already_claimed
+	// even if the winner has since resolved the external approval.
+	var held int
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM approval_claims WHERE
+        agent_instance=? AND session_id=? AND turn_id=? AND approval_id=? AND version=?)`,
+		a.AgentInstance, a.SessionID, a.TurnID, a.ApprovalID, a.Version).Scan(&held)
+	if err != nil {
+		return err
+	}
+	if held != 0 {
+		return q.reject("already_claimed")
+	}
+	live, pending, verified, err := authority(ctx, a)
+	if err != nil || !verified || !pending || live != a || !l.now().Before(expiry) {
+		return q.reject("stale_approval")
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO approval_claims VALUES(?,?,?,?,?,?,?,?)",
+		a.AgentInstance, a.SessionID, a.TurnID, a.ApprovalID, a.Version, a.ExpiresAt, q.DeviceID, q.IdempotencyKey)
+	return err
+}
+
+func (l *Ledger) transition(r Record, to State) (Record, error) {
+	res, err := l.db.Exec(`UPDATE operations SET state=? WHERE device_id=? AND idempotency_key=? AND state=?`,
+		to, r.Binding.DeviceID, r.Binding.IdempotencyKey, r.State)
+	if err != nil {
+		return r, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return r, ErrUnproven
+	}
+	r.State = to
+	return r, nil
+}
+
+// Reconcile may only record a proven terminal outcome. It never calls Effect.
+func (l *Ledger) Reconcile(ctx context.Context, device string, q Lookup, proof func(context.Context, Record) (State, bool, error)) (Record, error) {
+	l.lifecycle.RLock()
+	defer l.lifecycle.RUnlock()
+	// An authoritative reconciliation can still resolve an old result.
+	// It never grants a fresh dispatch or extends the key's lifetime.
+	if err := q.check(device); err != nil {
+		return Record{}, err
+	}
+	r, err := read(ctx, l.db, q)
+	if err != nil || r.State != Uncertain {
+		return r, err
+	}
+	if proof == nil {
+		return r, ErrUnproven
+	}
+	state, proven, err := proof(ctx, r)
+	if err != nil || !proven || (state != Succeeded && state != Failed) {
+		return r, ErrUnproven
+	}
+	return l.transition(r, state)
+}

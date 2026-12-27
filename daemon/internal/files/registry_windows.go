@@ -1,6 +1,7 @@
 package files
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"maps"
@@ -16,9 +17,11 @@ import (
 
 type share struct {
 	Share
-	host   string
-	root   state
-	anchor *os.Root
+	host     string
+	root     state
+	anchor   *os.Root
+	lifetime context.Context
+	revoke   context.CancelFunc
 }
 
 type token struct {
@@ -38,10 +41,14 @@ type Registry struct {
 	generation  uint64
 	now         func() time.Time
 	sweep       time.Time
+	epoch       context.Context
+	endEpoch    context.CancelFunc
 }
 
 func NewRegistry() *Registry {
+	epoch, cancel := context.WithCancel(context.Background())
 	return &Registry{
+		epoch: epoch, endEpoch: cancel,
 		shares: make(map[string]*share), tokens: make(map[string]token),
 		readers: make(map[*readSession]struct{}), now: time.Now,
 	}
@@ -63,7 +70,7 @@ func (r *Registry) Add(id, host string, p Permissions) error {
 	if err != nil {
 		return AccessDenied
 	}
-	s := &share{Share{"permissions", id, "strictest_wins", p}, host, d.state, root}
+	s := &share{Share: Share{"permissions", id, "strictest_wins", p}, host: host, root: d.state, anchor: root}
 	if _, err = s.open(&pins); err != nil {
 		root.Close()
 		return err
@@ -74,6 +81,7 @@ func (r *Registry) Add(id, host string, p Permissions) error {
 		root.Close()
 		return AccessDenied
 	}
+	s.lifetime, s.revoke = context.WithCancel(context.Background())
 	r.shares[id] = s
 	r.changed(s.root.path, "")
 	return nil
@@ -87,6 +95,7 @@ func (r *Registry) Remove(id string) error {
 		return AccessDenied
 	}
 	delete(r.shares, id)
+	s.revoke()
 	r.changed(s.root.path, "")
 	return s.anchor.Close()
 }
@@ -94,6 +103,9 @@ func (r *Registry) Remove(id string) error {
 func (r *Registry) Close() error {
 	r.mu.Lock()
 	old := r.shares
+	for _, s := range old {
+		s.revoke()
+	}
 	r.shares = nil
 	r.changed("", "")
 	var err error
@@ -117,6 +129,8 @@ func (r *Registry) RevokeDevice(device string) {
 // the registry lock. A covering share can invalidate another share's grants.
 func (r *Registry) changed(root, device string) {
 	r.generation++
+	r.endEpoch()
+	r.epoch, r.endEpoch = context.WithCancel(context.Background())
 	match := func(path, owner string) bool {
 		return (device == "" || device == owner) && (root == "" || within(path, root))
 	}
