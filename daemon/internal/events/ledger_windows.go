@@ -54,6 +54,11 @@ type Ledger struct {
 
 	liveMu sync.Mutex // orders PublishDirect commits and their queue entries
 	live   list.List
+
+	deliveryMu  sync.Mutex // serializes admission with cancellation at Close
+	deliveries  sync.WaitGroup
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 }
 
 var (
@@ -87,6 +92,7 @@ func openLedger(path, device string, limits Retention, now func() time.Time) (*L
 		return nil, ErrDeviceMismatch
 	}
 	l := &Ledger{db: db, closeDB: sync.OnceValue(closeDB), device: device, limits: limits, now: now}
+	l.closeCtx, l.closeCancel = context.WithCancel(context.Background())
 	// A restart may tighten either bound. Enforce both before replay can
 	// observe any retained row, even when no catch-up request follows.
 	if err := l.Prune(context.Background()); err != nil {
@@ -96,7 +102,36 @@ func openLedger(path, device string, limits Retention, now func() time.Time) (*L
 	return l, nil
 }
 
-func (l *Ledger) Close() error { return l.closeDB() }
+// Close keeps the exclusive opener lock until all delivery callbacks return,
+// including those that ignore cancellation. Call it outside those callbacks.
+func (l *Ledger) Close() error {
+	l.deliveryMu.Lock()
+	l.closeCancel()
+	l.deliveryMu.Unlock()
+	l.deliveries.Wait()
+	return l.closeDB()
+}
+
+func (l *Ledger) admitDelivery(ctx context.Context, device string) (context.Context, func(), error) {
+	if device != "" && device != l.device {
+		return nil, nil, ErrDeviceMismatch
+	}
+	l.deliveryMu.Lock()
+	defer l.deliveryMu.Unlock()
+	// The canceled lifetime is the closing flag. No Add can follow the
+	// transition to closing, even if several callers concurrently Close.
+	if err := l.closeCtx.Err(); err != nil {
+		return nil, nil, err
+	}
+	l.deliveries.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(l.closeCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		l.deliveries.Done()
+	}, nil
+}
 
 type cursor struct {
 	latest, pruned int64

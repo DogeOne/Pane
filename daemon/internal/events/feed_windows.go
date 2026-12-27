@@ -124,9 +124,11 @@ var ErrStale = errors.New("approval no longer verifiably pending")
 // Only registration is serialized with the commit. No database transaction
 // or mutex is held during an authority check or transport call.
 func (l *Ledger) PublishDirect(ctx context.Context, e Event, d Direct) (Notification, error) {
-	if d.DeviceID != "" && d.DeviceID != l.device {
-		return Notification{}, ErrDeviceMismatch
+	ctx, done, err := l.admitDelivery(ctx, d.DeviceID)
+	if err != nil {
+		return Notification{}, err
 	}
+	defer done()
 	l.liveMu.Lock()
 	n, fresh, err := l.Publish(ctx, e)
 	if !fresh || err != nil {
@@ -154,18 +156,25 @@ func (l *Ledger) PublishDirect(ctx context.Context, e Event, d Direct) (Notifica
 	case <-ctx.Done():
 		return n, ctx.Err()
 	case <-ready:
-		return n, l.SendDirect(ctx, n, d)
+		return n, l.sendDirect(ctx, n, d)
 	}
 }
 
 // SendDirect gates each individual replay. Resolve the ID in this device's
 // retained log, never forward a caller-supplied or other device's payload.
 func (l *Ledger) SendDirect(ctx context.Context, n Notification, d Direct) error {
+	ctx, done, err := l.admitDelivery(ctx, d.DeviceID)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return l.sendDirect(ctx, n, d)
+}
+
+// Both entry points already hold one delivery slot through the final send.
+func (l *Ledger) sendDirect(ctx context.Context, n Notification, d Direct) error {
 	if d.DeviceID == "" {
 		return ErrOffline
-	}
-	if d.DeviceID != l.device {
-		return ErrDeviceMismatch
 	}
 	if !n.valid() {
 		return crypto.ErrWire
@@ -176,10 +185,6 @@ func (l *Ledger) SendDirect(ctx context.Context, n Notification, d Direct) error
 	if err != nil {
 		return err
 	}
-	return l.send(ctx, stored, d)
-}
-
-func (l *Ledger) send(ctx context.Context, n Notification, d Direct) error {
 	if d.Guard == nil || d.Send == nil {
 		return ErrOffline
 	}
@@ -194,13 +199,24 @@ func (l *Ledger) send(ctx context.Context, n Notification, d Direct) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := l.closeCtx.Err(); err != nil {
+		return err
+	}
 	// The desktop may have handled an approval after CatchUp returned.
-	pending := current(sendCtx, n, d.CheckApproval)
+	pending := current(sendCtx, stored, d.CheckApproval)
 	if err := sendCtx.Err(); err != nil {
 		return err
 	}
-	if !pending || !unexpired(n, l.now()) {
+	if !pending || !unexpired(stored, l.now()) {
 		return ErrStale
 	}
-	return d.Send(sendCtx, n)
+	// Cancellation forwarding via AfterFunc can lag behind a slow check
+	// returning. Consult both sources directly before invoking the sink.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := l.closeCtx.Err(); err != nil {
+		return err
+	}
+	return d.Send(sendCtx, stored)
 }

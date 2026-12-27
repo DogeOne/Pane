@@ -377,3 +377,142 @@ func TestPublishDirectCommitOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestCloseDrainsBeforeReopen(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		replay, blockSend, queued bool
+	}{
+		{name: "live_approval"},
+		{name: "replay_approval", replay: true},
+		{name: "live_send", blockSend: true},
+		{name: "replay_send", replay: true, blockSend: true},
+		{name: "queued_behind_approval", queued: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			path := filepath.Join(t.TempDir(), "events.db")
+			old := open(t, path, limits)
+			guard, _ := directGuard(t)
+			entered := make(chan context.Context, 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			// Deliberately ignore cancellation until the test releases us.
+			block := func(callback context.Context) {
+				entered <- callback
+				<-release
+			}
+			var received []int64
+			d := Direct{DeviceID: "phone", Guard: guard,
+				CheckApproval: func(callback context.Context, _ string, a idempotency.ApprovalTarget) (idempotency.ApprovalTarget, bool, error) {
+					if !tc.blockSend {
+						block(callback)
+					}
+					return a, true, nil
+				},
+				Send: func(callback context.Context, n Notification) error {
+					if tc.blockSend && n.Seq == 1 {
+						block(callback)
+					}
+					received = append(received, n.Seq)
+					return nil
+				},
+			}
+			wait := func(result <-chan error, want error) {
+				t.Helper()
+				select {
+				case err := <-result:
+					if !errors.Is(err, want) {
+						t.Fatalf("got %v, want %v", err, want)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			first := make(chan error, 1)
+			e := approval("one", time.Minute)
+			if tc.replay {
+				n := publish(t, old, e)
+				go func() { first <- old.SendDirect(ctx, n, d) }()
+			} else {
+				go func() { _, err := old.PublishDirect(ctx, e, d); first <- err }()
+			}
+			var callback context.Context
+			select {
+			case callback = <-entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			snapshot, err := old.snapshot(ctx, 0)
+			if err != nil || len(snapshot.Items) != 1 {
+				t.Fatal(snapshot, err)
+			}
+			queued := make(chan error, 1)
+			if tc.queued {
+				go func() { _, err := old.PublishDirect(ctx, event("queued"), d); queued <- err }()
+				for {
+					old.liveMu.Lock()
+					count := old.live.Len()
+					old.liveMu.Unlock()
+					if count == 2 {
+						break
+					}
+					if ctx.Err() != nil {
+						t.Fatal(ctx.Err())
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- old.Close() }()
+			select {
+			case <-callback.Done():
+			case err := <-closed:
+				t.Fatalf("Close returned during callback: %v", err)
+			case <-ctx.Done():
+				t.Fatal("Close did not cancel the callback")
+			}
+			if tc.queued {
+				wait(queued, context.Canceled)
+			}
+			late := Direct{DeviceID: "phone"}
+			if _, err := old.PublishDirect(ctx, event("late"), late); !errors.Is(err, context.Canceled) {
+				t.Fatal("live admission during shutdown", err)
+			}
+			if err := old.SendDirect(ctx, snapshot.Items[0].Notification, late); !errors.Is(err, context.Canceled) {
+				t.Fatal("replay admission during shutdown", err)
+			}
+			if other, err := Open(path, "phone", limits); err == nil {
+				other.Close()
+				t.Fatal("opener lock released during callback")
+			}
+			select {
+			case err := <-closed:
+				t.Fatalf("Close did not drain callback: %v", err)
+			default:
+			}
+
+			unblock()
+			wait(closed, nil)
+			// Reopen immediately, before joining the publisher. Reuse the
+			// exact same guard and sink to expose late delivery from old.
+			next := open(t, path, limits)
+			n, err := next.PublishDirect(ctx, event("completion"), d)
+			want := []int64{2}
+			if tc.queued {
+				want = []int64{3}
+			}
+			if tc.blockSend {
+				wait(first, nil)
+				want = []int64{1, 2}
+			} else {
+				wait(first, context.Canceled)
+			}
+			if err != nil || n.Seq != want[len(want)-1] || !slices.Equal(received, want) {
+				t.Fatalf("reopened seq=%d sink=%v err=%v", n.Seq, received, err)
+			}
+		})
+	}
+}

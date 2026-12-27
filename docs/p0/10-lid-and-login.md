@@ -41,9 +41,9 @@ Use one `PowerGuard` for active transfer, playback and transcode work. Release e
 If capture fails after lid closure, record the existing configuration first. A virtual display, driver, GPU mode change or remote login service requires separate authorization and a rollback plan. Pane stores no Windows password or PIN. Check for local screen exposure after remote authentication.
 
 <details>
-<summary>T06 round 1 verification transcript for P0-07, P0-09 and P0-10</summary>
+<summary>T06 round 2 verification transcript for P0-07, P0-09 and P0-10</summary>
 
-The following commands ran from `daemon` in the isolated `t06-r1` scratch environment with Go 1.27.5, FFmpeg 9.1 and `CGO_ENABLED=0`. The sequence exited 0. Vet and build printed no output.
+The following commands ran from `daemon` in the isolated `t06-r2` scratch environment with Go 1.27.5, FFmpeg 9.1 and `CGO_ENABLED=0`. The sequence exited 0. Vet and build printed no output.
 
 ```powershell
 go vet ./...
@@ -56,13 +56,13 @@ go build ./...
 
 ```text
 === RUN   TestProbeOutputLimit
---- PASS: TestProbeOutputLimit (0.20s)
+--- PASS: TestProbeOutputLimit (0.25s)
 === RUN   TestReadOnlyMatrix
---- PASS: TestReadOnlyMatrix (0.05s)
+--- PASS: TestReadOnlyMatrix (0.08s)
 === RUN   TestProbeMissingOrMalformed
 --- PASS: TestProbeMissingOrMalformed (0.00s)
 === RUN   TestCLIsNeverAuthorizeWrites
---- PASS: TestCLIsNeverAuthorizeWrites (0.04s)
+--- PASS: TestCLIsNeverAuthorizeWrites (0.05s)
 === RUN   TestOriginalSessionGuard
 --- PASS: TestOriginalSessionGuard (0.03s)
 === RUN   TestCodexSteerAndIdempotency
@@ -70,55 +70,67 @@ go build ./...
 === RUN   TestReceiptBeforeLiveTurn
 === RUN   TestReceiptBeforeLiveTurn/succeeded
 === RUN   TestReceiptBeforeLiveTurn/uncertain
---- PASS: TestReceiptBeforeLiveTurn (0.05s)
+--- PASS: TestReceiptBeforeLiveTurn (0.07s)
     --- PASS: TestReceiptBeforeLiveTurn/succeeded (0.03s)
-    --- PASS: TestReceiptBeforeLiveTurn/uncertain (0.03s)
+    --- PASS: TestReceiptBeforeLiveTurn/uncertain (0.04s)
 === RUN   TestSidecarNeverSubstitutesCreate
---- PASS: TestSidecarNeverSubstitutesCreate (0.03s)
+--- PASS: TestSidecarNeverSubstitutesCreate (0.04s)
 === RUN   TestApprovalClaimAndVerification
 --- PASS: TestApprovalClaimAndVerification (0.03s)
 PASS
-ok  	pane/daemon/internal/agent	0.559s
+ok  	pane/daemon/internal/agent	0.714s
 === RUN   TestWireAndDirectOnly
---- PASS: TestWireAndDirectOnly (0.10s)
+--- PASS: TestWireAndDirectOnly (0.08s)
 === RUN   TestCatchUpWire
 --- PASS: TestCatchUpWire (0.00s)
 === RUN   TestOnlineDisconnectAndDirectReplay
---- PASS: TestOnlineDisconnectAndDirectReplay (0.06s)
+--- PASS: TestOnlineDisconnectAndDirectReplay (0.07s)
 === RUN   TestDirectDeviceMismatchBeforePublish
 --- PASS: TestDirectDeviceMismatchBeforePublish (0.03s)
 === RUN   TestOpenPrunesBeforeDirectReplay
 === RUN   TestOpenPrunesBeforeDirectReplay/count
 === RUN   TestOpenPrunesBeforeDirectReplay/age
---- PASS: TestOpenPrunesBeforeDirectReplay (0.09s)
-    --- PASS: TestOpenPrunesBeforeDirectReplay/count (0.05s)
-    --- PASS: TestOpenPrunesBeforeDirectReplay/age (0.04s)
+--- PASS: TestOpenPrunesBeforeDirectReplay (0.10s)
+    --- PASS: TestOpenPrunesBeforeDirectReplay/count (0.04s)
+    --- PASS: TestOpenPrunesBeforeDirectReplay/age (0.05s)
 === RUN   TestPublishDirectCommitOrder
 === RUN   TestPublishDirectCommitOrder/delivered
 === RUN   TestPublishDirectCommitOrder/suppressed
 === RUN   TestPublishDirectCommitOrder/failed
 === RUN   TestPublishDirectCommitOrder/revoked
---- PASS: TestPublishDirectCommitOrder (0.12s)
+--- PASS: TestPublishDirectCommitOrder (0.14s)
     --- PASS: TestPublishDirectCommitOrder/delivered (0.03s)
-    --- PASS: TestPublishDirectCommitOrder/suppressed (0.03s)
-    --- PASS: TestPublishDirectCommitOrder/failed (0.03s)
+    --- PASS: TestPublishDirectCommitOrder/suppressed (0.04s)
+    --- PASS: TestPublishDirectCommitOrder/failed (0.04s)
     --- PASS: TestPublishDirectCommitOrder/revoked (0.03s)
+=== RUN   TestCloseDrainsBeforeReopen
+=== RUN   TestCloseDrainsBeforeReopen/live_approval
+=== RUN   TestCloseDrainsBeforeReopen/replay_approval
+=== RUN   TestCloseDrainsBeforeReopen/live_send
+=== RUN   TestCloseDrainsBeforeReopen/replay_send
+=== RUN   TestCloseDrainsBeforeReopen/queued_behind_approval
+--- PASS: TestCloseDrainsBeforeReopen (0.25s)
+    --- PASS: TestCloseDrainsBeforeReopen/live_approval (0.05s)
+    --- PASS: TestCloseDrainsBeforeReopen/replay_approval (0.05s)
+    --- PASS: TestCloseDrainsBeforeReopen/live_send (0.05s)
+    --- PASS: TestCloseDrainsBeforeReopen/replay_send (0.05s)
+    --- PASS: TestCloseDrainsBeforeReopen/queued_behind_approval (0.05s)
 === RUN   TestWALRetentionAndRestart
---- PASS: TestWALRetentionAndRestart (0.07s)
+--- PASS: TestWALRetentionAndRestart (0.10s)
 === RUN   TestDedupePayloadConflict
---- PASS: TestDedupePayloadConflict (0.03s)
+--- PASS: TestDedupePayloadConflict (0.04s)
 === RUN   TestPrunedCursorBoundary
---- PASS: TestPrunedCursorBoundary (0.03s)
+--- PASS: TestPrunedCursorBoundary (0.06s)
 === RUN   TestConcurrentDeduplication
---- PASS: TestConcurrentDeduplication (0.04s)
+--- PASS: TestConcurrentDeduplication (0.05s)
 === RUN   TestApprovalFiltering
---- PASS: TestApprovalFiltering (0.05s)
+--- PASS: TestApprovalFiltering (0.06s)
 === RUN   TestAgePruningWithoutNewEvents
---- PASS: TestAgePruningWithoutNewEvents (0.06s)
+--- PASS: TestAgePruningWithoutNewEvents (0.04s)
 === RUN   TestLimitsAndOverflow
 --- PASS: TestLimitsAndOverflow (0.04s)
 PASS
-ok  	pane/daemon/internal/events	8.236s
+ok  	pane/daemon/internal/events	8.546s
 === RUN   TestWindowsExecutionState
     lifecycle_windows_test.go:54: SetThreadExecutionState thread match=true flags=0x80000001 -> 0x80000000
 --- PASS: TestWindowsExecutionState (0.00s)
@@ -130,32 +142,32 @@ ok  	pane/daemon/internal/events	8.236s
 --- PASS: TestExecutionFailures (0.00s)
 === RUN   TestDesktopProbe
     lifecycle_windows_test.go:177: {"pcOnline":"daemon_running","desktopOperable":true,"monitors":1,"session":"active","defaultInputDesktop":true,"powerSource":"ac"}
---- PASS: TestDesktopProbe (0.01s)
+--- PASS: TestDesktopProbe (0.02s)
 PASS
-ok  	pane/daemon/internal/lifecycle	0.092s
-ok  	pane/daemon/internal/agent	2.055s
-ok  	pane/daemon/internal/events	3.282s
+ok  	pane/daemon/internal/lifecycle	0.115s
+ok  	pane/daemon/internal/agent	2.447s
+ok  	pane/daemon/internal/events	4.949s
 ok  	pane/daemon/internal/lifecycle	0.131s
 {"kind":"capabilities","codex":{"version":"0.179.0","limitations":"CLI help lists app-server, remote-control, resume, queue, daemon, proxy, generate-json-schema, --listen, --stdio, --ws-auth. Desktop App Server ownership and turn/steer with expectedTurnId unverified. Desktop writes disabled.","list_sessions":"unverified","live_progress":"unverified","continue_session":"unverified","notifications":"unverified","approval":"unverified","create_task":"unverified","interrupt":"unverified","send_attachment":"unverified"},"antigravity":{"version":"1.6.4","limitations":"CLI help lists acp, conversations, --conversation, --project, remote-control, --stdio. ACP cannot load desktop-saved sessions. Sidecar agentapi not advertised in CLI help. Desktop writes disabled.","list_sessions":"unverified","live_progress":"unverified","continue_session":"unverified","notifications":"unverified","approval":"unverified","create_task":"unverified","interrupt":"unverified","send_attachment":"unverified"}}
 ?   	pane/daemon/cmd/pane-agent-probe	[no test files]
 ?   	pane/daemon/cmd/pane-bench	[no test files]
 ?   	pane/daemon/cmd/paned	[no test files]
-ok  	pane/daemon/internal/agent	0.963s
-ok  	pane/daemon/internal/crypto	0.306s
-ok  	pane/daemon/internal/events	1.242s
-ok  	pane/daemon/internal/files	5.141s
-ok  	pane/daemon/internal/idempotency	0.748s
-ok  	pane/daemon/internal/lifecycle	0.290s
-ok  	pane/daemon/internal/media	90.203s
-ok  	pane/daemon/internal/netguard	0.462s
-ok  	pane/daemon/internal/pairing	0.635s
-ok  	pane/daemon/internal/recycle	0.700s
-ok  	pane/daemon/internal/scheduler	0.406s
-ok  	pane/daemon/internal/signaling	3.002s
-ok  	pane/daemon/internal/store	1.240s
+ok  	pane/daemon/internal/agent	1.306s
+ok  	pane/daemon/internal/crypto	0.364s
+ok  	pane/daemon/internal/events	2.063s
+ok  	pane/daemon/internal/files	6.308s
+ok  	pane/daemon/internal/idempotency	1.176s
+ok  	pane/daemon/internal/lifecycle	0.389s
+ok  	pane/daemon/internal/media	94.374s
+ok  	pane/daemon/internal/netguard	0.499s
+ok  	pane/daemon/internal/pairing	1.062s
+ok  	pane/daemon/internal/recycle	1.234s
+ok  	pane/daemon/internal/scheduler	0.647s
+ok  	pane/daemon/internal/signaling	4.123s
+ok  	pane/daemon/internal/store	2.101s
 ?   	pane/daemon/internal/store/storetest	[no test files]
-ok  	pane/daemon/internal/transfer	5.146s
-ok  	pane/daemon/internal/transport/mtls	0.970s
+ok  	pane/daemon/internal/transfer	6.499s
+ok  	pane/daemon/internal/transport/mtls	1.594s
 ```
 
 </details>
