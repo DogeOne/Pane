@@ -2,10 +2,14 @@ package events
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"net/netip"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,8 +126,8 @@ type routeProbe struct{ netguard.Observation }
 
 func (r routeProbe) Inspect(netip.Addr, netip.Addr) netguard.Observation { return r.Observation }
 
-func TestOnlineDisconnectAndDirectReplay(t *testing.T) {
-	l := ledger(t)
+func directGuard(t *testing.T) (*netguard.Guard, func()) {
+	t.Helper()
 	proof := netguard.Evidence{InterfacesVerified: true, RoutesVerified: true, ProxyRiskExcluded: true, RedirectRiskExcluded: true}
 	guard := netguard.New(routeProbe{netguard.Observation{Evidence: proof, LocalSubnet: true}})
 	connect := func() {
@@ -136,6 +140,12 @@ func TestOnlineDisconnectAndDirectReplay(t *testing.T) {
 		}
 	}
 	connect()
+	return guard, connect
+}
+
+func TestOnlineDisconnectAndDirectReplay(t *testing.T) {
+	l := ledger(t)
+	guard, connect := directGuard(t)
 	var received []Notification
 	d := Direct{DeviceID: "phone", Guard: guard, Send: func(ctx context.Context, n Notification) error {
 		if err := ctx.Err(); err != nil {
@@ -150,9 +160,12 @@ func TestOnlineDisconnectAndDirectReplay(t *testing.T) {
 		t.Fatal(first, err)
 	}
 	duplicate := event("one")
-	duplicate.EventType = AwaitingReply
 	if retry, err := l.PublishDirect(t.Context(), duplicate, d); err != nil || retry != first || len(received) != 1 {
 		t.Fatal(retry, err)
+	}
+	duplicate.EventType = AwaitingReply
+	if retry, err := l.PublishDirect(t.Context(), duplicate, d); !errors.Is(err, ErrConflict) || retry != (Notification{}) || len(received) != 1 {
+		t.Fatal("conflicting retry", retry, err)
 	}
 	guard.Changed()
 	reply := event("two")
@@ -165,7 +178,7 @@ func TestOnlineDisconnectAndDirectReplay(t *testing.T) {
 	b := catch(t, l, first.Seq, nil)
 	assertBatch(t, b, 2, false, 2)
 	d.DeviceID = "other"
-	if !errors.Is(l.SendDirect(t.Context(), second, d), ErrOffline) {
+	if !errors.Is(l.SendDirect(t.Context(), second, d), ErrDeviceMismatch) {
 		t.Fatal("wrong device")
 	}
 	d.DeviceID = "phone"
@@ -203,4 +216,164 @@ func TestOnlineDisconnectAndDirectReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertBatch(t, catch(t, l, 4, nil), 5, false, 5)
+}
+
+func TestDirectDeviceMismatchBeforePublish(t *testing.T) {
+	l := ledger(t)
+	stored := publish(t, l, approval("existing", time.Minute))
+	guard, _ := directGuard(t)
+	d := Direct{DeviceID: "other", Guard: guard, Send: func(context.Context, Notification) error {
+		t.Fatal("wrong device reached sink")
+		return nil
+	}}
+	for _, e := range []Event{event("new"), approval("existing", time.Minute), event("existing")} {
+		if n, err := l.PublishDirect(t.Context(), e, d); !errors.Is(err, ErrDeviceMismatch) || n != (Notification{}) {
+			t.Fatal(n, err)
+		}
+	}
+	if err := l.SendDirect(t.Context(), Notification{}, d); !errors.Is(err, ErrDeviceMismatch) {
+		t.Fatal(err)
+	}
+	b, err := l.snapshot(t.Context(), 0)
+	if err != nil || len(b.Items) != 1 || b.LatestSeq != 1 || b.Items[0].Notification.EventID != stored.EventID {
+		t.Fatal(b, err)
+	}
+	for i, offline := range []Direct{{}, {DeviceID: "phone"}} {
+		n, err := l.PublishDirect(t.Context(), event([]string{"new", "next"}[i]), offline)
+		if !errors.Is(err, ErrOffline) || n.Seq != int64(i+2) {
+			t.Fatal(n, err)
+		}
+	}
+}
+
+func TestOpenPrunesBeforeDirectReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		limits Retention
+	}{
+		{"count", Retention{time.Hour, 1}},
+		{"age", Retention{time.Minute, 32}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.db")
+			l := open(t, path, limits)
+			l.now = func() time.Time { return instant.Add(-time.Minute) }
+			first := publish(t, l, event("first"))
+			l.now = func() time.Time { return instant }
+			second := publish(t, l, event("second"))
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			l = open(t, path, tc.limits)
+			var pruned int64
+			if err := l.db.QueryRow("SELECT pruned_through_seq FROM event_cursor").Scan(&pruned); err != nil || pruned != 1 {
+				t.Fatal(err, pruned)
+			}
+			guard, _ := directGuard(t)
+			var received []int64
+			d := Direct{DeviceID: "phone", Guard: guard, Send: func(_ context.Context, n Notification) error {
+				received = append(received, n.Seq)
+				return nil
+			}}
+			if err := l.SendDirect(t.Context(), first, d); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatal(err)
+			}
+			if err := l.SendDirect(t.Context(), second, d); err != nil || !slices.Equal(received, []int64{2}) {
+				t.Fatal(err, received)
+			}
+		})
+	}
+}
+
+func TestPublishDirectCommitOrder(t *testing.T) {
+	for _, result := range []string{"delivered", "suppressed", "failed", "revoked"} {
+		t.Run(result, func(t *testing.T) {
+			l := ledger(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			guard, _ := directGuard(t)
+			checking, release := make(chan struct{}), make(chan struct{})
+			var mu sync.Mutex
+			var received []int64
+			sinkErr := errors.New("sink failure")
+			d := Direct{DeviceID: "phone", Guard: guard,
+				CheckApproval: func(ctx context.Context, _ string, a idempotency.ApprovalTarget) (idempotency.ApprovalTarget, bool, error) {
+					close(checking)
+					select {
+					case <-release:
+						return a, result != "suppressed", nil
+					case <-ctx.Done():
+						return a, false, ctx.Err()
+					}
+				},
+				Send: func(_ context.Context, n Notification) error {
+					if n.Seq == 1 && result == "failed" {
+						return sinkErr
+					}
+					mu.Lock()
+					received = append(received, n.Seq)
+					mu.Unlock()
+					return nil
+				},
+			}
+			start := func(e Event) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					_, err := l.PublishDirect(ctx, e, d)
+					done <- err
+				}()
+				return done
+			}
+			first := start(approval("approval", time.Minute))
+			select {
+			case <-checking:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			second := start(event("completion"))
+			// Observe the second commit while the authority is still blocked.
+			for {
+				var high int64
+				if err := l.db.QueryRowContext(ctx, "SELECT latest_seq FROM event_cursor").Scan(&high); err != nil {
+					t.Fatal(err)
+				}
+				if high == 2 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case err := <-second:
+				t.Fatal("second overtook blocked approval", err)
+			default:
+			}
+			if result == "revoked" {
+				guard.Offline()
+			}
+			close(release)
+			wait := func(done <-chan error) error {
+				select {
+				case err := <-done:
+					return err
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+					return nil
+				}
+			}
+			err1, err2 := wait(first), wait(second)
+			want := []int64{1, 2}
+			var wantErr1, wantErr2 error
+			switch result {
+			case "suppressed":
+				want, wantErr1 = []int64{2}, ErrStale
+			case "failed":
+				want, wantErr1 = []int64{2}, sinkErr
+			case "revoked":
+				want, wantErr1, wantErr2 = nil, context.Canceled, ErrOffline
+			}
+			if !errors.Is(err1, wantErr1) || !errors.Is(err2, wantErr2) || !slices.Equal(received, want) {
+				t.Fatalf("delivered %v, errors %v and %v", received, err1, err2)
+			}
+		})
+	}
 }

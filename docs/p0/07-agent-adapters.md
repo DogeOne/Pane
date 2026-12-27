@@ -13,6 +13,8 @@ go test -count=1 -v ./internal/agent/...
 
 The probe used `codex --version`, `codex --help`, `codex app-server --help`, `agy --version`, `agy --help` and `agy help acp`. It copies only numeric versions and allowlisted feature names into the [v1 matrix](../../shared/protocol/agent-events.schema.json). A separate `agy help conversations` inspection listed `list`, `clean` and `compact`. None of those commands ran. Neither CLI was asked for session history or credentials.
 
+Each command has five seconds and a shared 64 KiB capture limit across stdout and stderr. Overflow cancels the process and discards the entire result. `TestProbeOutputLimit` exercised a subprocess attempting 8 MiB on stderr and one writing a combined 65,537 bytes. Both stopped without returning partial evidence. An exact 65,536-byte write fit.
+
 <details>
 <summary>Exact sanitized pane-agent-probe output</summary>
 
@@ -45,7 +47,9 @@ Use disposable sessions only after authorization for the desktop and phone trial
 
 `Adapter.Write` takes the authenticated device, an operation binding and the selected session. The dispatcher must reauthorize every call. The guard compares agent, instance, exact absolute workspace, immutable session ID and turn against a trusted live source. Project and display name are hints only. This prototype refuses a continuation without a confirmed turn, including an idle session with no turn. Only explicit creation targets a workspace without a session.
 
-The [operation ledger](08-idempotency-and-recovery.md) hashes effective arguments, reserves once before submission and checks all six approval fields with fresh verification. Only an integration that can require the same target atomically at submission may enable a write. No such live backend is installed. No private database edits, autonomous launch or substitute conversation are available. A lost receipt stays `uncertain` until reconciled.
+After authorization, binding validation and capability checks, the adapter looks for the device's existing key before inspecting the live turn. The [operation ledger](08-idempotency-and-recovery.md) verifies the effective arguments and deadlines even on retry. A new key requires live inspection, a reservation before submission and an atomic check of the original target at submission. An approval also requires fresh user verification and a claim on the six-field reference. No such live backend is installed. No private database edits, autonomous launch or substitute conversation are available.
+
+`TestReceiptBeforeLiveTurn` advanced the simulated desktop turn after a successful submission and after an ambiguous one. Each retry returned its original `succeeded` or `uncertain` receipt with one inspection and one submission total. Changed content produced `idempotency_conflict`, an expired retry produced `expired`, and a fresh key aimed at the stale turn was refused. An uncertain receipt still requires reconciliation.
 
 The tests pass the serialized matrix through the scheduler's embedded schema validator. A controlled desktop and real SQLite ledger exercise wrong IDs, paths and turns, Codex steering, stale approvals, ACP refusal, explicit creation, duplicate keys and ambiguous submission. They send no host prompts.
 

@@ -42,15 +42,22 @@ func ledger(t *testing.T) *idempotency.Ledger {
 }
 
 type fakeDesktop struct {
-	evidence
-	inspectErr error
-	submitted  []submission
-	verified   bool
-	outcome    idempotency.State
+	Source       string
+	Target       Target
+	Capabilities Capabilities
+	inspections  int
+	inspectErr   error
+	submitted    []submission
+	verified     bool
+	outcome      idempotency.State
 }
 
-func (f *fakeDesktop) Inspect(context.Context, Target, string) (evidence, error) {
-	return f.evidence, f.inspectErr
+func (f *fakeDesktop) Support() (string, Capabilities) {
+	return f.Source, f.Capabilities
+}
+func (f *fakeDesktop) Inspect(context.Context, Target, string) (Target, error) {
+	f.inspections++
+	return f.Target, f.inspectErr
 }
 func (f *fakeDesktop) CheckApproval(_ context.Context, ref idempotency.ApprovalTarget) (idempotency.ApprovalTarget, bool, bool, error) {
 	return ref, true, f.verified, nil
@@ -67,9 +74,9 @@ func fixture(w Write) (*adapter, *fakeDesktop) {
 	if w.Session.Target.Agent == Antigravity {
 		source = "agentapi"
 	}
-	f := &fakeDesktop{evidence: evidence{Source: source, Target: w.Session.Target, Capabilities: Capabilities{
+	f := &fakeDesktop{Source: source, Target: w.Session.Target, Capabilities: Capabilities{
 		ContinueSession: NativeApp, CreateTask: NativeApp, Approval: NativeApp,
-	}}, outcome: idempotency.Succeeded}
+	}, outcome: idempotency.Succeeded}
 	return &adapter{name: w.Session.Target.Agent, live: f}, f
 }
 
@@ -144,6 +151,60 @@ func TestCodexSteerAndIdempotency(t *testing.T) {
 	if len(f.submitted) != 1 || f.submitted[0].Method != "turn/steer" ||
 		f.submitted[0].Target.SessionID != "original" || f.submitted[0].Arguments.ExpectedTurnID != "active" {
 		t.Fatal(f.submitted)
+	}
+}
+
+func TestReceiptBeforeLiveTurn(t *testing.T) {
+	for _, state := range []idempotency.State{idempotency.Succeeded, idempotency.Uncertain} {
+		t.Run(string(state), func(t *testing.T) {
+			l := ledger(t)
+			w := testWrite(Codex)
+			a, f := fixture(w)
+			f.outcome = state
+			b := bind(t, w, "send_message", nil)
+			first, err := a.Write(t.Context(), l, "phone", b, w)
+			var wantErr error
+			if state == idempotency.Uncertain {
+				wantErr = idempotency.ErrUnproven
+			}
+			if !errors.Is(err, wantErr) || first.State != state {
+				t.Fatal(first, err)
+			}
+			f.Target.TurnID = "next"
+			retry, err := a.Write(t.Context(), l, "phone", b, w)
+			if err != nil || retry != first {
+				t.Fatal(retry, err)
+			}
+
+			requireCode := func(b idempotency.Binding, w Write, want string) {
+				t.Helper()
+				var rejected *idempotency.Rejection
+				r, err := a.Write(t.Context(), l, "phone", b, w)
+				if !errors.As(err, &rejected) || rejected.Code != want || r != (idempotency.Record{}) {
+					t.Fatal(r, err)
+				}
+			}
+			changed := w
+			changed.Arguments.Text = "changed"
+			requireCode(b, changed, "idempotency_conflict")
+			requireCode(bind(t, changed, "send_message", nil), changed, "idempotency_conflict")
+			expired := b
+			expired.IssuedAt = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+			requireCode(expired, w, "expired")
+			f.Capabilities.ContinueSession = Unverified
+			_, err = a.Write(t.Context(), l, "phone", b, w)
+			requireFallback(t, err)
+			f.Capabilities.ContinueSession = NativeApp
+			if f.inspections != 1 || len(f.submitted) != 1 {
+				t.Fatal("retry reached desktop", f.inspections, f.submitted)
+			}
+			b.IdempotencyKey = "fresh"
+			_, err = a.Write(t.Context(), l, "phone", b, w)
+			requireFallback(t, err)
+			if f.inspections != 2 || len(f.submitted) != 1 {
+				t.Fatal("fresh stale target accepted", f.inspections, f.submitted)
+			}
+		})
 	}
 }
 

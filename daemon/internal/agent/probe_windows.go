@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -66,6 +67,47 @@ func Probe(ctx context.Context, run Runner) Matrix {
 	return Matrix{Kind: "capabilities", Codex: NewCodex(run).Probe(ctx), Antigravity: NewAntigravity(run).Probe(ctx)}
 }
 
+const maxProbeOutput = 64 << 10
+
+var errProbeOverflow = errors.New("CLI probe exceeded output limit")
+
+// os/exec serializes writes when stdout and stderr share this same writer.
+// Keep a single fixed budget and cancel even a child that ignores pipe errors.
+type probeOutput struct {
+	data     [maxProbeOutput]byte
+	n        int
+	overflow bool
+	cancel   context.CancelFunc
+}
+
+func (o *probeOutput) Write(p []byte) (int, error) {
+	n := copy(o.data[o.n:], p)
+	o.n += n
+	if n != len(p) {
+		o.overflow = true
+		o.cancel()
+		return n, errProbeOverflow
+	}
+	return n, nil
+}
+
+func runProbe(ctx context.Context, exe string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	out := &probeOutput{cancel: cancel}
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	if out.overflow {
+		return nil, errProbeOverflow
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out.data[:out.n], nil
+}
+
 // No command is built from session data or CLI output. agy writes help
 // to stderr. Only numeric versions and literal feature names may escape.
 func (a *adapter) inspect(ctx context.Context, args ...string) string {
@@ -75,16 +117,12 @@ func (a *adapter) inspect(ctx context.Context, args ...string) string {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	var out []byte
-	var err error
-	if a.run == nil {
-		cmd := exec.CommandContext(ctx, exe, args...)
-		cmd.WaitDelay = time.Second
-		out, err = cmd.CombinedOutput()
-	} else {
-		out, err = a.run(ctx, exe, args...)
+	run := a.run
+	if run == nil {
+		run = runProbe
 	}
-	if err != nil {
+	out, err := run(ctx, exe, args...)
+	if err != nil || ctx.Err() != nil || len(out) > maxProbeOutput {
 		return ""
 	}
 	return strings.TrimSpace(string(out))

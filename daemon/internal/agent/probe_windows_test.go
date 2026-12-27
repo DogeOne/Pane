@@ -3,8 +3,10 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/scheduler"
@@ -22,6 +24,58 @@ func checkMatrix(t *testing.T, m Matrix) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+func TestProbeOutputLimit(t *testing.T) {
+	const helper = "PANE_TEST_NOISY_PROBE"
+	if mode := os.Getenv(helper); mode != "" {
+		// An actual subprocess attempts to write 8 MiB to stderr. The
+		// mixed case exceeds the shared limit by one byte across streams.
+		var block [maxProbeOutput / 2]byte
+		if mode == "mixed" {
+			os.Stdout.Write(block[:])
+			os.Stderr.Write(block[:])
+			os.Stderr.Write([]byte{'x'})
+		} else {
+			for range (8 << 20) / len(block) {
+				if _, err := os.Stderr.Write(block[:]); err != nil {
+					break
+				}
+			}
+		}
+		// Ignoring a broken pipe must not prevent prompt cancellation.
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"stderr", "mixed"} {
+		t.Setenv(helper, mode)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		raw, err := runProbe(ctx, exe, "-test.run=^TestProbeOutputLimit$")
+		if ctx.Err() != nil || !errors.Is(err, errProbeOverflow) || raw != nil {
+			cancel()
+			t.Fatalf("%s captured %d bytes, error %v", mode, len(raw), err)
+		}
+		cancel()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	out := &probeOutput{cancel: cancel}
+	if n, err := out.Write(make([]byte, maxProbeOutput)); n != maxProbeOutput || err != nil || ctx.Err() != nil {
+		t.Fatal("rejected exact boundary", n, err)
+	}
+	if n, err := out.Write([]byte("more")); n != 0 || !errors.Is(err, errProbeOverflow) || ctx.Err() == nil || out.n != maxProbeOutput {
+		t.Fatal("unbounded capture", n, err)
+	}
+	a := NewCodex(func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("codex-cli 1.2.3" + strings.Repeat(" ", maxProbeOutput)), nil
+	})
+	if c := a.Probe(t.Context()); c.Version != "unknown" {
+		t.Fatal("used incomplete output", c)
+	}
 }
 
 func TestReadOnlyMatrix(t *testing.T) {

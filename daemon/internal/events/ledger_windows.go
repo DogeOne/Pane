@@ -1,6 +1,7 @@
 package events
 
 import (
+	"container/list"
 	"context"
 	"database/sql"
 	"encoding/json/v2"
@@ -50,9 +51,21 @@ type Ledger struct {
 	device  string
 	limits  Retention
 	now     func() time.Time
+
+	liveMu sync.Mutex // orders PublishDirect commits and their queue entries
+	live   list.List
 }
 
+var (
+	ErrDeviceMismatch = errors.New("event ledger device mismatch")
+	ErrConflict       = errors.New("event dedupe key already bound to another payload")
+)
+
 func Open(path, device string, limits Retention) (*Ledger, error) {
+	return openLedger(path, device, limits, time.Now)
+}
+
+func openLedger(path, device string, limits Retention, now func() time.Time) (*Ledger, error) {
 	if !crypto.ValidID(device) || limits.MaxAge <= 0 || limits.MaxCount <= 0 || limits.MaxCount > crypto.MaxSafeInteger {
 		return nil, crypto.ErrWire
 	}
@@ -71,16 +84,22 @@ func Open(path, device string, limits Retention) (*Ledger, error) {
 	var owner string
 	if err = db.QueryRow("SELECT device_id FROM event_cursor WHERE singleton=1").Scan(&owner); err != nil || owner != device {
 		closeDB()
-		return nil, errors.New("event ledger device mismatch")
+		return nil, ErrDeviceMismatch
 	}
-	return &Ledger{db: db, closeDB: sync.OnceValue(closeDB), device: device, limits: limits, now: time.Now}, nil
+	l := &Ledger{db: db, closeDB: sync.OnceValue(closeDB), device: device, limits: limits, now: now}
+	// A restart may tighten either bound. Enforce both before replay can
+	// observe any retained row, even when no catch-up request follows.
+	if err := l.Prune(context.Background()); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
 }
 
 func (l *Ledger) Close() error { return l.closeDB() }
 
 type cursor struct {
 	latest, pruned int64
-	oldest         sql.NullInt64
 }
 
 // Always remove a prefix, including across wall clock changes. Advancing
@@ -91,8 +110,8 @@ func (l *Ledger) prune(ctx context.Context, tx *sql.Tx, now time.Time) (cursor, 
 	err := tx.QueryRowContext(ctx, `UPDATE event_cursor SET pruned_through_seq=max(
         pruned_through_seq, latest_seq-?,
         coalesce((SELECT max(seq) FROM notifications WHERE at_ns<=?),0))
-        WHERE singleton=1 RETURNING latest_seq,pruned_through_seq,oldest_retained_seq`,
-		l.limits.MaxCount, now.Add(-l.limits.MaxAge).UnixNano()).Scan(&c.latest, &c.pruned, &c.oldest)
+        WHERE singleton=1 RETURNING latest_seq,pruned_through_seq`,
+		l.limits.MaxCount, now.Add(-l.limits.MaxAge).UnixNano()).Scan(&c.latest, &c.pruned)
 	if err == nil && c.pruned > 0 {
 		_, err = tx.ExecContext(ctx, "DELETE FROM notifications WHERE seq<=?", c.pruned)
 	}
@@ -128,9 +147,18 @@ func read(row scanner) (Notification, error) {
 	return n, nil
 }
 
+func sameEvent(a, b Event) bool {
+	if a.ApprovalRef != nil && b.ApprovalRef != nil {
+		if *a.ApprovalRef != *b.ApprovalRef {
+			return false
+		}
+		a.ApprovalRef, b.ApprovalRef = nil, nil
+	}
+	return a == b
+}
+
 // Publish returns fresh=true only after committing the first occurrence.
-// A retained key always names the original notification, including on retry
-// after a lost receipt. Even a duplicate must pass the delivery policy.
+// A retained key is an idempotent retry only for the same source payload.
 func (l *Ledger) Publish(ctx context.Context, e Event) (Notification, bool, error) {
 	var zero Notification
 	if e.ApprovalRef != nil {
@@ -152,6 +180,9 @@ func (l *Ledger) Publish(ctx context.Context, e Event) (Notification, bool, erro
 	}
 	old, err := read(tx.QueryRowContext(ctx, "SELECT seq,payload FROM notifications WHERE dedupe_key=?", e.DedupeKey))
 	if err == nil {
+		if !sameEvent(old.Event, e) {
+			return zero, false, ErrConflict
+		}
 		return old, false, tx.Commit()
 	}
 	if !errors.Is(err, sql.ErrNoRows) {

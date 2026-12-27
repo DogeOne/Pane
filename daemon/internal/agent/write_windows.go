@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 
@@ -75,15 +77,12 @@ func (a *adapter) fallback(s Session, reason string) *Fallback {
 // returning Uncertain for any ambiguous receipt. It must never fork/resume a
 // different session or create one to recover from a failed continuation.
 type desktop interface {
-	Inspect(context.Context, Target, string) (evidence, error)
+	// Support checks the trusted integration's capabilities independently
+	// of the mutable current turn. Only fresh writes need a live target.
+	Support() (source string, caps Capabilities)
+	Inspect(context.Context, Target, string) (Target, error)
 	CheckApproval(context.Context, idempotency.ApprovalTarget) (idempotency.ApprovalTarget, bool, bool, error)
 	SubmitIfCurrent(context.Context, submission) (idempotency.State, error)
-}
-
-type evidence struct {
-	Source       string
-	Target       Target
-	Capabilities Capabilities
 }
 
 type submission struct {
@@ -171,14 +170,30 @@ func (a *adapter) Write(ctx context.Context, l *idempotency.Ledger, device strin
 	if b.DeviceID != device || b.Validate() != nil {
 		return zero, crypto.ErrWire
 	}
-	e, err := a.live.Inspect(ctx, s.Target, s.OpType)
-	if err != nil || e.Target != s.Target {
-		return zero, a.fallback(w.Session, "target_unconfirmed")
-	}
+	source, caps := a.live.Support()
 	// ACP cannot load desktop-saved sessions, even if a CLI reports matching IDs.
-	if (a.name == Codex && e.Source != "app-server") || (a.name == Antigravity && e.Source != "agentapi") ||
-		!s.allowed(e.Capabilities) {
+	if (a.name == Codex && source != "app-server") || (a.name == Antigravity && source != "agentapi") ||
+		!s.allowed(caps) {
 		return zero, a.fallback(w.Session, "capability_unverified")
+	}
+	// Lookup only distinguishes an unseen key. Never return its record
+	// directly: Execute verifies the effective body, digest, reference and
+	// deadlines against the durable reservation even on a retry.
+	_, err := l.Lookup(ctx, device, b.Lookup())
+	if errors.Is(err, sql.ErrNoRows) {
+		target, inspectErr := a.live.Inspect(ctx, s.Target, s.OpType)
+		if inspectErr != nil || target != s.Target {
+			// A concurrent submission can advance the turn during Inspect.
+			_, err = l.Lookup(ctx, device, b.Lookup())
+			if errors.Is(err, sql.ErrNoRows) {
+				return zero, a.fallback(w.Session, "target_unconfirmed")
+			}
+		} else {
+			err = nil
+		}
+	}
+	if err != nil {
+		return zero, err
 	}
 	return l.Execute(ctx, device, b, w.Body(b.ApprovalRef), a.live.CheckApproval, func(ctx context.Context) (idempotency.State, error) {
 		return a.live.SubmitIfCurrent(ctx, s)

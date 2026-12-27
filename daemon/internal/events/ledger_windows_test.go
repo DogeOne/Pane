@@ -19,7 +19,7 @@ var limits = Retention{MaxAge: time.Hour, MaxCount: 32}
 
 func open(t *testing.T, path string, r Retention) *Ledger {
 	t.Helper()
-	l, err := Open(path, "phone", r)
+	l, err := openLedger(path, "phone", r, func() time.Time { return instant })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,6 @@ func open(t *testing.T, path string, r Retention) *Ledger {
 			t.Error(err)
 		}
 	})
-	l.now = func() time.Time { return instant }
 	return l
 }
 func ledger(t *testing.T) *Ledger {
@@ -113,9 +112,11 @@ func TestWALRetentionAndRestart(t *testing.T) {
 		t.Fatal(retry, fresh, err)
 	}
 	assertBatch(t, catch(t, l, 0, nil), 4, true, 3, 4)
-	assertBatch(t, catch(t, l, 2, nil), 4, true, 3, 4)
+	assertBatch(t, catch(t, l, 1, nil), 4, true, 3, 4)
+	assertBatch(t, catch(t, l, 2, nil), 4, false, 3, 4)
 	assertBatch(t, catch(t, l, 3, nil), 4, false, 4)
 	assertBatch(t, catch(t, l, 4, nil), 4, false)
+	assertBatch(t, catch(t, l, 5, nil), 4, true)
 	l.now = func() time.Time { return instant.Add(r.MaxAge - time.Nanosecond) }
 	assertBatch(t, catch(t, l, 0, nil), 4, true, 3, 4)
 	l.now = func() time.Time { return instant.Add(r.MaxAge) }
@@ -132,6 +133,46 @@ func TestWALRetentionAndRestart(t *testing.T) {
 		t.Fatal(n)
 	}
 	assertBatch(t, catch(t, l, 0, nil), 5, true, 5)
+}
+
+func TestDedupePayloadConflict(t *testing.T) {
+	l := ledger(t)
+	first := publish(t, l, approval("same", time.Minute))
+	// A separate pointer with the same six values is a retry.
+	retry, fresh, err := l.Publish(t.Context(), approval("same", time.Minute))
+	if err != nil || fresh || retry.Seq != 1 || retry.EventID != first.EventID || *retry.ApprovalRef != *first.ApprovalRef {
+		t.Fatal(retry, fresh, err)
+	}
+	for _, change := range []func(*Event){
+		func(e *Event) { e.ApprovalRef.Version++ },
+		func(e *Event) { e.ApprovalRef.ExpiresAt = instant.Add(time.Hour).UTC().Format(time.RFC3339Nano) },
+		func(e *Event) { e.ApprovalRef.SessionID = "other" },
+		func(e *Event) { e.Agent = "codex" },
+		func(e *Event) { e.EventType = AwaitingReply; e.ApprovalRef = nil },
+	} {
+		e := approval("same", time.Minute)
+		change(&e)
+		n, fresh, err := l.Publish(t.Context(), e)
+		if !errors.Is(err, ErrConflict) || fresh || n != (Notification{}) {
+			t.Fatal(n, fresh, err)
+		}
+	}
+	if n := publish(t, l, event("next")); n.Seq != 2 {
+		t.Fatal(n)
+	}
+}
+
+func TestPrunedCursorBoundary(t *testing.T) {
+	l := open(t, filepath.Join(t.TempDir(), "events.db"), Retention{time.Hour, 2})
+	for i := range 4 {
+		publish(t, l, event(fmt.Sprint(i)))
+	}
+	for _, since := range []int64{0, 1, 2} {
+		assertBatch(t, catch(t, l, since, nil), 4, since < 2, 3, 4)
+	}
+	l.now = func() time.Time { return instant.Add(time.Hour) }
+	assertBatch(t, catch(t, l, 3, nil), 4, true)
+	assertBatch(t, catch(t, l, 4, nil), 4, false)
 }
 
 func TestConcurrentDeduplication(t *testing.T) {

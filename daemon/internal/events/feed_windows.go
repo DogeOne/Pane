@@ -48,9 +48,8 @@ func (l *Ledger) snapshot(ctx context.Context, since int64) (Batch, error) {
 	if err != nil {
 		return Batch{}, err
 	}
-	// After pruning, a cursor older than the earliest retained event
-	// prompts a conservative refresh. With no rows, use the saved watermark.
-	gap := since > c.latest || since < c.pruned || (c.pruned > 0 && c.oldest.Valid && since < c.oldest.Int64)
+	// A cursor at the deletion boundary already covers every pruned row.
+	gap := since > c.latest || since < c.pruned
 	result := Batch{LatestSeq: c.latest, HistoryIncomplete: gap}
 	rows, err := tx.QueryContext(ctx, "SELECT seq,payload FROM notifications WHERE seq>? ORDER BY seq", since)
 	if err != nil {
@@ -121,19 +120,53 @@ type Direct struct {
 var ErrOffline = errors.New("no authorized direct connection")
 var ErrStale = errors.New("approval no longer verifiably pending")
 
-// PublishDirect stores even while disconnected and emits only a fresh
-// committed event. No queue, relay or wakeup exists outside this path.
+// PublishDirect serializes live sends for this device in commit order.
+// Only registration is serialized with the commit. No database transaction
+// or mutex is held during an authority check or transport call.
 func (l *Ledger) PublishDirect(ctx context.Context, e Event, d Direct) (Notification, error) {
+	if d.DeviceID != "" && d.DeviceID != l.device {
+		return Notification{}, ErrDeviceMismatch
+	}
+	l.liveMu.Lock()
 	n, fresh, err := l.Publish(ctx, e)
 	if !fresh || err != nil {
+		l.liveMu.Unlock()
 		return n, err
 	}
-	return n, l.send(ctx, n, d)
+	ready := make(chan struct{})
+	entry := l.live.PushBack(ready)
+	if l.live.Front() == entry {
+		close(ready)
+	}
+	l.liveMu.Unlock()
+
+	// A canceled waiter can unlink itself without letting later sends
+	// overtake the head. Every outcome at the head releases its successor.
+	defer func() {
+		l.liveMu.Lock()
+		defer l.liveMu.Unlock()
+		if l.live.Front() == entry && entry.Next() != nil {
+			close(entry.Next().Value.(chan struct{}))
+		}
+		l.live.Remove(entry)
+	}()
+	select {
+	case <-ctx.Done():
+		return n, ctx.Err()
+	case <-ready:
+		return n, l.SendDirect(ctx, n, d)
+	}
 }
 
 // SendDirect gates each individual replay. Resolve the ID in this device's
 // retained log, never forward a caller-supplied or other device's payload.
 func (l *Ledger) SendDirect(ctx context.Context, n Notification, d Direct) error {
+	if d.DeviceID == "" {
+		return ErrOffline
+	}
+	if d.DeviceID != l.device {
+		return ErrDeviceMismatch
+	}
 	if !n.valid() {
 		return crypto.ErrWire
 	}
@@ -147,7 +180,7 @@ func (l *Ledger) SendDirect(ctx context.Context, n Notification, d Direct) error
 }
 
 func (l *Ledger) send(ctx context.Context, n Notification, d Direct) error {
-	if d.DeviceID != l.device || d.Guard == nil || d.Send == nil {
+	if d.Guard == nil || d.Send == nil {
 		return ErrOffline
 	}
 	permit, ok := d.Guard.Permit()
@@ -162,11 +195,12 @@ func (l *Ledger) send(ctx context.Context, n Notification, d Direct) error {
 		return err
 	}
 	// The desktop may have handled an approval after CatchUp returned.
-	if !current(sendCtx, n, d.CheckApproval) || !unexpired(n, l.now()) {
-		return ErrStale
-	}
+	pending := current(sendCtx, n, d.CheckApproval)
 	if err := sendCtx.Err(); err != nil {
 		return err
+	}
+	if !pending || !unexpired(n, l.now()) {
+		return ErrStale
 	}
 	return d.Send(sendCtx, n)
 }
