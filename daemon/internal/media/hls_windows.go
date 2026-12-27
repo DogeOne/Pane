@@ -301,12 +301,15 @@ func (s *session) get(ctx context.Context, id string) (HLSSegment, error) {
 		return HLSSegment{}, ErrNotReady
 	}
 	s.reading[id]++
+	// Seek replaces the consumption map. A GET spanning the seek keeps
+	// the bytes pinned, but only marks the original map on completion.
+	consumed := s.consumed
 	s.mu.Unlock()
 	out := HLSSegment{"hls_segment", s.id, id, crypto.Encode(data)}
 	err := s.check(ctx)
 	s.mu.Lock()
 	if err == nil {
-		s.consumed[id] = true
+		consumed[id] = true
 	}
 	s.reading[id]--
 	if s.reading[id] == 0 {

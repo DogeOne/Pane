@@ -136,7 +136,14 @@ func (p *Peer) start(ctx context.Context, playbackID, requestID string, req Star
 	} else {
 		probeCtx, cancel := context.WithTimeout(ctx, min(15*time.Second, p.engine.config.IdleTimeout))
 		info, err = p.engine.inspect(probeCtx, src)
+		// The probe may have timed out while the parent request is live.
+		// A superseded preparation hands its grant to the replacement.
+		cause := context.Cause(probeCtx)
 		cancel()
+		if cause != nil {
+			p.unpin(src, cause != errSuperseded)
+			return nil, cause
+		}
 	}
 	if err == nil && (req.Target < 0 || req.Target >= info.DurationMs) {
 		err = ErrTarget
@@ -335,10 +342,10 @@ func (p *Peer) Position(playbackID, sessionID string, ms int64) (Position, error
 	if s == nil {
 		return Position{}, ErrClosed
 	}
-	return s.position(ms)
+	return s.position(ms, false)
 }
 
-func (s *session) position(ms int64) (Position, error) {
+func (s *session) position(ms int64, seek bool) (Position, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(s.ctx); err != nil {
@@ -360,8 +367,15 @@ func (s *session) position(ms int64) (Position, error) {
 		}
 		t.SegmentStart = start
 	}
-	if forward && s.req.Delivery.Format == "hls" {
-		s.wakeProducerLocked()
+	if s.req.Delivery.Format == "hls" {
+		if seek {
+			// Only downloads started after this seek can consume its target
+			// and later segments. Earlier segments are behind the playhead.
+			s.consumed = make(map[string]bool)
+		}
+		if forward {
+			s.wakeProducerLocked()
+		}
 	}
 	return Position{"position", s.id, *t}, nil
 }
@@ -385,7 +399,7 @@ func (p *Peer) Seek(ctx context.Context, playbackID, sessionID, requestID string
 			p.mu.Unlock()
 			return nil, ErrClosed
 		}
-		pos, err := s.position(ms)
+		pos, err := s.position(ms, true)
 		if err != ErrTarget {
 			p.mu.Unlock()
 			if err != nil {

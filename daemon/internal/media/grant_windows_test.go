@@ -191,3 +191,23 @@ func TestTerminalGrantRelease(t *testing.T) {
 		})
 	}
 }
+
+func TestTimeoutDuringProbeReleasesPin(t *testing.T) {
+	b := newBench(t, shortMovie("mp4", false, 4, 4), Config{DisableHardware: true, IdleTimeout: 50 * time.Millisecond})
+	observe := b.engine.observeProcess
+	probed := false
+	b.engine.observeProcess = func(name string, pid uint32) {
+		observe(name, pid)
+		if name == "ffprobe" {
+			probed = true
+			// Keep the probe pending past its own deadline even on a fast host.
+			time.Sleep(2 * b.engine.config.IdleTimeout)
+		}
+	}
+	_, err := b.Handle(t.Context(), "player", message(t, "start", request(b.src, 0)))
+	if !probed || !errors.Is(err, context.DeadlineExceeded) || b.ctx.Err() != nil {
+		t.Fatalf("probe started=%t, error=%v, peer error=%v", probed, err, b.ctx.Err())
+	}
+	checkWriter(t, b, true)
+	t.Log("50 ms probe deadline released writer exclusion while peer remained connected")
+}

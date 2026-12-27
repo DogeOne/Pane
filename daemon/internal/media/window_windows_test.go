@@ -40,6 +40,67 @@ func TestHLSForwardSkip(t *testing.T) {
 	}
 }
 
+func TestHLSSeekToPriorDownload(t *testing.T) {
+	b := newBench(t, shortMovie("mp4", false, 9, 9), Config{DisableHardware: true, HLSWindowBytes: 360 << 10})
+	req := request(b.src, 0)
+	req.Delivery, req.Mode, req.Quality = HLS(), "audio_only", "original"
+	first := call[Playlist](t, b.Peer, req)
+	s := b.lookup("player", first.SessionID)
+	if s == nil || s.encoder != "copy" {
+		t.Fatal("missing stream copy")
+	}
+	get := func(id string) string {
+		t.Helper()
+		waitUntil(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.data[id] != nil || s.ctx.Err() != nil
+		})
+		return call[HLSSegment](t, b.Peer, HLSGet{"hls_get", s.id, id}).Data
+	}
+	get("s0")
+	prefetched := get("s2")
+	waitUntil(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.blocked != nil && s.ready[0].SegmentID == "s1"
+	})
+	out, err := b.Seek(t.Context(), "player", s.id, "seek", 2100)
+	must(t, err)
+	pos := out.(Position)
+	if pos.SessionID != s.id || pos.Timeline.Position != 2100 || pos.Timeline.SegmentStart != 2000 {
+		t.Fatal(pos)
+	}
+	// Wait for the producer to consume the space freed by skipping s1
+	// and encounter the limit again before attempting the second GET.
+	waitUntil(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.blocked != nil && s.timeline.WindowStart >= 2000
+	})
+	list, err := b.Playlist("player", s.id)
+	must(t, err)
+	if list.Timeline.WindowStart > 2000 || list.Segments[0].SegmentID != "s2" {
+		t.Fatalf("prefetch evicted the seek target: %+v", list.Timeline)
+	}
+	if prefetched == "" || get("s2") != prefetched {
+		t.Fatal("re-fetch of the selected segment failed")
+	}
+	for n := 3; n < 9; n++ {
+		if get(fmt.Sprintf("s%d", n)) == "" {
+			t.Fatal("empty segment")
+		}
+	}
+	waitUntil(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.eos
+	})
+	end, err := b.Position("player", s.id, 9000)
+	must(t, err)
+	t.Logf("prefetched s2, seek=2100 ms, retained start=%d ms, re-fetched s2 through EOS=%d ms", list.Timeline.WindowStart, end.Timeline.WindowEnd)
+}
+
 func TestHLSInFlightEviction(t *testing.T) {
 	s := session{timeline: Timeline{Position: 2100, SegmentStart: 2000}}
 	s.reading = map[string]int{"s1": 1}

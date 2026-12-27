@@ -98,8 +98,8 @@ func (s *session) validFirst(start int64) bool {
 	if s.encoder == "copy" {
 		return start == 0
 	}
-	// A full decode can legitimately have an audio lead or a held VFR
-	// frame spanning the trim. Only an input seek can miss a prior GOP.
+	// A full decode can legitimately have an audio lead. Only an input
+	// seek can miss a prior GOP.
 	if start < 0 {
 		return false
 	}
@@ -166,11 +166,14 @@ func (s *session) attempt(t selection, early int64, pad bool) error {
 	}
 	if pad {
 		filters = append(filters, "tpad=stop_mode=clone:stop_duration="+seconds(s.info.DurationMs))
-		if remaining <= s.frameMs() {
+		if remaining <= s.frameMs() && !s.info.VFR {
 			// The final visible picture may straddle the requested time.
 			// Align the held frame with the requested sub-frame remainder.
 			filters = append(filters, "trim=start="+seconds(trim), "setpts=PTS-STARTPTS+ceil("+seconds(trim)+"/TB)")
 		}
+	}
+	if s.info.VFR && trim > 0 {
+		filters = append(filters, heldPicture(trim))
 	}
 	after = append(after, "-t", seconds(max(remaining, s.frameMs())))
 	after = append(after, encodeArgs(s.req, t, s.encoder, filters...)...)
@@ -182,6 +185,17 @@ func (s *session) attempt(t selection, early int64, pad bool) error {
 	after = append(after, "-movflags", "+delay_moov+default_base_moof+frag_keyframe+skip_trailer",
 		"-movie_timescale", "1000", "-video_track_timescale", "90000", "-f", "mp4", "pipe:1")
 	return s.peer.engine.input(s.ctx, s.src, "ffmpeg", before, after, s.readMP4)
+}
+
+// Shift the cut to zero in microseconds. The fps branch samples just tick
+// zero, holding the last picture at or before the cut. Rounding up keeps
+// every later picture off that tick, even when there is no earlier one.
+// Interleave the untouched later timestamps and restore the output -ss clock.
+func heldPicture(trim int64) string {
+	return fmt.Sprintf("settb=AVTB,setpts=PTS-%[1]d,split[atcut][rest];"+
+		"[atcut]fps=25:round=up,trim=start_pts=0:end_pts=1[held];"+
+		"[rest]trim=start_pts=1[later];"+
+		"[held][later]interleave,setpts=PTS+%[1]d", trim*1000)
 }
 
 func encodeArgs(req StartPlayback, t selection, encoder string, filters ...string) []string {

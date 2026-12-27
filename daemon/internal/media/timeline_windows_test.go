@@ -151,14 +151,62 @@ func TestFirstFrameOffsets(t *testing.T) {
 						audio -= 1000
 					}
 					want := max(0, start-info.StartMs-target)
-					if name == "vfr.mp4" && target == 1250 {
-						want = 1960 - target
+					if target == 0 || info.VFR {
+						closeMS(t, video, want, 1)
+					} else {
+						closeMS(t, video, want, 40)
 					}
-					closeMS(t, video, want, 40)
 					closeMS(t, audio, 0, 30)
 					t.Logf("%s target=%d first video/audio=%d/%d ms, EOS=%d", c.ext, target, video, audio, c.timeline.WindowEnd)
 				}
 			}
+		})
+	}
+}
+
+func TestHeldVFRPicture(t *testing.T) {
+	b := newBench(t, func(t *testing.T, dir string) string {
+		// Frame 24 is white for 960..1960 ms. Every other frame is black.
+		tool(t, "ffmpeg", "-f", "lavfi", "-i", "color=black:size=320x180:rate=25:duration=5",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5",
+			"-vf", "drawbox=c=white:t=fill:enable='eq(n,24)',select='not(between(n,25,48))'",
+			"-fps_mode:v", "vfr", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25",
+			"-sc_threshold", "0", "-c:a", "aac", filepath.Join(dir, "held.mp4"))
+		return "held.mp4"
+	}, Config{DisableHardware: true})
+	for _, delivery := range []Delivery{FMP4(), HLS()} {
+		t.Run(delivery.Format, func(t *testing.T) {
+			req := request(b.src, 1250)
+			req.Delivery = delivery
+			c := captureStream(t, b, req)
+			path := filepath.Join(t.TempDir(), "held."+c.ext)
+			must(t, os.WriteFile(path, c.data, 0600))
+			pixels := tool(t, "ffmpeg", "-i", path, "-an", "-vf", "scale=1:1,format=gray", "-frames:v", "2",
+				"-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1")
+			result := measure(t, c.data, c.ext)
+			var pts []int64
+			for _, packet := range result.Packets {
+				if packet.Index != 0 {
+					continue
+				}
+				ms, ok := millis(packet.PTS)
+				if !ok {
+					t.Fatal("missing video PTS")
+				}
+				if c.ext == "ts" {
+					ms -= 1000
+				}
+				pts = append(pts, ms)
+				if len(pts) == 2 {
+					break
+				}
+			}
+			if len(pixels) != 2 || pixels[0] < 245 || pixels[1] > 10 || len(pts) != 2 {
+				t.Fatalf("held frame lost: grayscale=%v, PTS=%v", pixels, pts)
+			}
+			closeMS(t, pts[0], 0, 1)
+			closeMS(t, pts[1], 710, 1)
+			t.Logf("target=1250 ms, decoded grayscale=%v at PTS=%v ms, EOS=%d ms", pixels, pts, c.timeline.WindowEnd)
 		})
 	}
 }
@@ -170,7 +218,7 @@ func TestFirstFrameAfterInputSeek(t *testing.T) {
 	}
 	s.inputStart = 0
 	if !s.validFirst(1161) || s.validFirst(-1) {
-		t.Fatal("full decode rejected a valid held-frame gap or accepted a negative timestamp")
+		t.Fatal("full decode rejected a valid audio lead or accepted a negative timestamp")
 	}
 	s.encoder = "copy"
 	if !s.validFirst(0) || s.validFirst(640) {
