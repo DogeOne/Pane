@@ -3,12 +3,14 @@ package server
 import (
 	"bytes"
 	"encoding/json/v2"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"golang.org/x/net/http2"
+	"golang.org/x/sys/windows"
 
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/crypto"
@@ -40,7 +42,7 @@ func setupPhone(t *testing.T, mp4 bool) *fixture {
 		must(t, os.WriteFile(filepath.Join(root, "movie.mp4"), data, 0600))
 	}
 	s, a := launch(t, t.TempDir())
-	share := admin.Share{ID: "movies", Path: root, Permissions: files.Permissions{Stat: true, Preview: true, Upload: true, Organize: true}}
+	share := admin.Share{ID: "movies", Path: root, Permissions: files.Permissions{Stat: true, Preview: true, Download: true, Upload: true, Organize: true}}
 	must(t, a.Call(t.Context(), "share/add", share, nil))
 	key, err := crypto.NewIdentity()
 	must(t, err)
@@ -219,7 +221,7 @@ func TestCancelBlockedRangeThroughFlush(t *testing.T) {
 		t.Fatal("missing lease while range blocked")
 	}
 	data, _ := wire(t, "control", media.Cancel{Kind: "cancel", Target: stream.id})
-	stream.request(3, "cancel", data)
+	stream.request(3, "media/cancel", data)
 	stream.expectReset(true)
 	until := time.Now().Add(2 * time.Second)
 	for x.s.power.Active() != 0 && time.Now().Before(until) {
@@ -250,17 +252,21 @@ func TestResetStartReleasesExactSession(t *testing.T) {
 	stream.checkAlive()
 }
 
-// Pull one complete response on the same connection without granting any
-// stream credit to the blocked first start.
-func (stream *blockedStream) segment(streamID uint32, path string, req any) media.FMP4Segment {
+func (stream *blockedStream) post(streamID uint32, path, lane string, req, out any) {
+	t := stream.p.t
+	t.Helper()
+	data, id := wire(t, lane, req)
+	stream.request(streamID, path, data)
+	stream.receive(streamID, id, nil, out)
+}
+
+// Give credit only to this stream, optionally resuming a blocked response.
+func (stream *blockedStream) receive(streamID uint32, id string, body []byte, out any) {
 	t := stream.p.t
 	t.Helper()
 	must(t, stream.conn.SetDeadline(time.Now().Add(30*time.Second)))
-	data, id := wire(t, "playback", req)
-	stream.request(streamID, path, data)
 	must(t, stream.WriteWindowUpdate(0, scheduler.MaxMessage))
 	must(t, stream.WriteWindowUpdate(streamID, scheduler.MaxMessage))
-	var body []byte
 readResponse:
 	for {
 		frame, err := stream.ReadFrame()
@@ -268,7 +274,13 @@ readResponse:
 		switch f := frame.(type) {
 		case *http2.MetaHeadersFrame:
 			if f.StreamID != streamID || f.PseudoValue("status") != "200" {
-				t.Fatal("replacement failed", f)
+				t.Fatal("response failed", f)
+			}
+			stream.epoch = ""
+			for _, field := range f.RegularFields() {
+				if field.Name == "pane-media-cache-epoch" {
+					stream.epoch = field.Value
+				}
 			}
 		case *http2.DataFrame:
 			if f.StreamID != streamID {
@@ -284,9 +296,18 @@ readResponse:
 	}
 	m, err := scheduler.Decode(body)
 	must(t, err)
+	if m.RequestID != id {
+		t.Fatal("request ID mismatch", m.RequestID, id)
+	}
+	must(t, json.Unmarshal(m.Payload, out, json.RejectUnknownMembers(true)))
+}
+
+func (stream *blockedStream) segment(streamID uint32, path string, req any) media.FMP4Segment {
+	t := stream.p.t
+	t.Helper()
 	var segment media.FMP4Segment
-	must(t, json.Unmarshal(m.Payload, &segment))
-	if m.RequestID != id || segment.Kind != "fmp4_segment" || segment.SessionID == "" || segment.Data == "" {
+	stream.post(streamID, "media/"+path, scheduler.Playback, req, &segment)
+	if segment.Kind != "fmp4_segment" || segment.SessionID == "" || segment.Data == "" {
 		t.Fatal("missing segment", path)
 	}
 	return segment
@@ -353,9 +374,15 @@ func resetOldStart(t *testing.T, variant string) {
 		}
 		stopID = 7
 	}
-	stop, err := json.Marshal(map[string]string{"sessionId": init.SessionID})
+	stream.stopPlayback(x.s, stopID, init.SessionID, replacement)
+}
+
+func (stream *blockedStream) stopPlayback(s *Server, stopID uint32, session, path string) {
+	t := stream.p.t
+	t.Helper()
+	stop, err := json.Marshal(map[string]string{"sessionId": session})
 	must(t, err)
-	stream.request(stopID, "stop", stop)
+	stream.request(stopID, "media/stop", stop)
 	for {
 		frame, err := stream.ReadFrame()
 		must(t, err)
@@ -366,9 +393,222 @@ func resetOldStart(t *testing.T, variant string) {
 			break
 		}
 	}
-	requireWritable(t, replacement)
-	if n := x.s.power.Active(); n != 0 {
+	requireWritable(t, path)
+	if n := s.power.Active(); n != 0 {
 		t.Fatalf("power leases after stop: %d", n)
 	}
 	stream.checkAlive()
+}
+
+func requireWriteDenied(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err == nil {
+		must(t, f.Close())
+	}
+	if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatalf("expected writer exclusion on %s, got %v", filepath.Base(path), err)
+	}
+}
+
+// Leave stream 1 stalled while superseding the blocked start on stream 3.
+// Resetting that init must neither release stream 1's grant nor stop B.
+func (stream *blockedStream) switchPlayback(x *fixture, first media.Source) string {
+	t := stream.p.t
+	t.Helper()
+	syntheticMP4(t, filepath.Join(x.share.Path, "other.mp4"), "8")
+	req := media.StartPlayback{Kind: "start_playback", Source: first, Mode: "transcode", Quality: "480p", AudioTrack: "none", SubtitleTrack: "none", Delivery: media.FMP4()}
+	stream.block(3, "media/start", scheduler.Playback, req)
+	req.Source = x.p.statFile("other.mp4")
+	init := stream.segment(5, "start", req)
+	if init.Type != "init" || init.Sequence != 0 || init.Timeline.Duration != 8000 || stream.epoch != "0" {
+		t.Fatal("bad replacement init", init.Timeline, stream.epoch)
+	}
+	must(t, stream.WriteRSTStream(3, http2.ErrCodeCancel))
+	stream.checkAlive()
+	requireWriteDenied(t, filepath.Join(x.share.Path, "movie.mp4"))
+	return init.SessionID
+}
+
+func (stream *blockedStream) checkReplacement(x *fixture, streamID uint32, session, epoch string) {
+	t := stream.p.t
+	t.Helper()
+	part := stream.segment(streamID, "fmp4-get", media.FMP4Get{Kind: "fmp4_get", SessionID: session, Sequence: 1})
+	if part.Type != "media" || part.SessionID != session || part.Sequence != 1 || part.Timeline.Duration != 8000 || stream.epoch != epoch {
+		t.Fatal("bad replacement segment or cache epoch", part.Timeline, stream.epoch)
+	}
+	if n := x.s.power.Active(); n != 1 {
+		t.Fatalf("expected only B's playback lease, got %d", n)
+	}
+	stream.stopPlayback(x.s, streamID+2, session, filepath.Join(x.share.Path, "other.mp4"))
+}
+
+func TestBlockedReadAcrossPlaybackSwitch(t *testing.T) {
+	for _, tc := range []struct{ path, action string }{
+		{"original-range", "change"}, {"original-range", "complete"},
+		{"tail-read", "change"}, {"tail-read", "reset"},
+	} {
+		t.Run(tc.path+"/"+tc.action, func(t *testing.T) {
+			x := setupPhone(t, true)
+			first := x.p.stat()
+			original := filepath.Join(x.share.Path, "movie.mp4")
+			var req any = media.OriginalRange{Kind: "original_range", Source: first, Offset: 123, Length: 128 << 10}
+			if tc.path == "tail-read" {
+				// Small enough to block in the final Flush instead of Write.
+				req = media.TailRead{Kind: "tail_read", Source: first, Length: 128}
+			}
+			stream := x.p.stall(tc.path, req)
+			session := stream.switchPlayback(x, first)
+			epoch := "0"
+			switch tc.action {
+			case "change":
+				future := time.Now().Add(time.Hour)
+				must(t, os.Chtimes(original, future, future))
+				stream.expectReset(false)
+				epoch = "1"
+			case "complete":
+				var b media.OriginalBytes
+				stream.receive(1, stream.id, stream.first, &b)
+				if b.Kind != "original_bytes" || b.Source != first || b.Offset != 123 || b.Data != crypto.Encode(x.data[123:123+(128<<10)]) {
+					t.Fatal("range corrupted")
+				}
+			case "reset":
+				must(t, stream.WriteRSTStream(1, http2.ErrCodeCancel))
+				stream.checkAlive()
+				// A peer reset has no response. Wait for the handler to exit.
+				until := time.Now().Add(2 * time.Second)
+				for x.s.power.Active() > 1 && time.Now().Before(until) {
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			requireWritable(t, original)
+			stream.checkReplacement(x, 7, session, epoch)
+		})
+	}
+}
+
+func TestDownloadAcrossPlaybackSwitch(t *testing.T) {
+	x := setupPhone(t, true)
+	first := x.p.stat()
+	original := filepath.Join(x.share.Path, "movie.mp4")
+	req := transfer.Download{Kind: "download", FileID: first.FileID, Version: first.Version, Length: 128 << 10}
+	stream := x.p.stallRequest("files/download/chunk", scheduler.Transfer, req)
+	session := stream.switchPlayback(x, first)
+	next := uint32(7)
+	var assembled []byte
+	for req.Offset < first.Version.Size {
+		var part transfer.DownloadChunk
+		if req.Offset == 0 {
+			stream.receive(1, stream.id, stream.first, &part)
+			req.Length = transfer.MaxChunk
+		} else {
+			stream.post(next, "files/download/chunk", scheduler.Transfer, req, &part)
+			next += 2
+		}
+		data, err := crypto.Decode(part.Data)
+		must(t, err)
+		if len(data) == 0 || part.Kind != "download_chunk" || part.FileID != first.FileID || part.Version != first.Version || part.Offset != req.Offset || part.SHA256 != crypto.SHA256(data) {
+			t.Fatal("invalid chunk at", req.Offset)
+		}
+		assembled = append(assembled, data...)
+		req.Offset += int64(len(data))
+		requireWriteDenied(t, original)
+	}
+	finish := transfer.FinishDownload{Kind: "finish_download", FileID: first.FileID, Version: first.Version}
+	id, prefix := stream.block(next, "files/download/finish", scheduler.Transfer, finish)
+	requireWriteDenied(t, original)
+	var done transfer.DownloadComplete
+	stream.receive(next, id, prefix, &done)
+	if done.Kind != "download_complete" || done.FileID != first.FileID || done.Version != first.Version || !bytes.Equal(assembled, x.data) || done.WholeFileSHA256 != crypto.SHA256(assembled) {
+		t.Fatal("download verification failed", done)
+	}
+	requireWritable(t, original)
+	stream.checkReplacement(x, next+2, session, "0")
+}
+
+func TestDownloadFinishPreservesPlayback(t *testing.T) {
+	x := setupPhone(t, true)
+	src := x.p.stat()
+	init := x.p.start(src)
+	var chunk transfer.DownloadChunk
+	x.p.call("files/download/chunk", transfer.Download{Kind: "download", FileID: src.FileID, Version: src.Version, Length: 128}, &chunk)
+	var done transfer.DownloadComplete
+	x.p.call("files/download/finish", transfer.FinishDownload{Kind: "finish_download", FileID: src.FileID, Version: src.Version}, &done)
+	if done.WholeFileSHA256 != crypto.SHA256(x.data) || chunk.Data != crypto.Encode(x.data[:128]) {
+		t.Fatal("download verification failed")
+	}
+	path := filepath.Join(x.share.Path, "movie.mp4")
+	requireWriteDenied(t, path)
+	var part media.FMP4Segment
+	x.p.call("media/fmp4-get", media.FMP4Get{Kind: "fmp4_get", SessionID: init.SessionID, Sequence: 1}, &part)
+	if part.Type != "media" || part.SessionID != init.SessionID || part.Sequence != 1 {
+		t.Fatal("download finish retired the player")
+	}
+	x.p.raw("POST", "media/stop", map[string]string{"sessionId": init.SessionID}, nil, 204)
+	requireWritable(t, path)
+}
+
+func TestDownloadsOnSeparateConnections(t *testing.T) {
+	x := setupPhone(t, false)
+	src := x.p.stat()
+	path := filepath.Join(x.share.Path, "movie.mp4")
+	other := connect(t, x.s.businessListener, x.key, x.pin)
+	chunk := transfer.Download{Kind: "download", FileID: src.FileID, Version: src.Version, Length: 128}
+	for _, p := range []*phoneClient{x.p, other} {
+		var part transfer.DownloadChunk
+		p.call("files/download/chunk", chunk, &part)
+		if part.Data != crypto.Encode(x.data[:128]) {
+			t.Fatal("bad chunk")
+		}
+	}
+	var done transfer.DownloadComplete
+	x.p.call("files/download/finish", transfer.FinishDownload{Kind: "finish_download", FileID: src.FileID, Version: src.Version}, &done)
+	requireWriteDenied(t, path)
+	chunk.Offset = 128
+	var part transfer.DownloadChunk
+	other.call("files/download/chunk", chunk, &part)
+	if part.Data != crypto.Encode(x.data[128:256]) {
+		t.Fatal("second connection lost its download")
+	}
+	other.http.CloseIdleConnections()
+	awaitRelease(t, x.s, x.share.Path)
+}
+
+func TestDownloadDeliveryLifetime(t *testing.T) {
+	for _, action := range []string{"finish-before-chunk", "reset-chunk", "change-chunk", "change-finish"} {
+		t.Run(action, func(t *testing.T) {
+			x := setupPhone(t, false)
+			src := x.p.stat()
+			path := filepath.Join(x.share.Path, "movie.mp4")
+			chunk := transfer.Download{Kind: "download", FileID: src.FileID, Version: src.Version, Length: 128}
+			finish := transfer.FinishDownload{Kind: "finish_download", FileID: src.FileID, Version: src.Version}
+			var stream *blockedStream
+			if action == "change-finish" {
+				stream = x.p.stallRequest("files/download/finish", scheduler.Transfer, finish)
+			} else {
+				stream = x.p.stallRequest("files/download/chunk", scheduler.Transfer, chunk)
+			}
+			requireWriteDenied(t, path)
+			switch action {
+			case "finish-before-chunk":
+				var done transfer.DownloadComplete
+				stream.post(3, "files/download/finish", scheduler.Transfer, finish, &done)
+				requireWriteDenied(t, path)
+				var part transfer.DownloadChunk
+				stream.receive(1, stream.id, stream.first, &part)
+				if part.Data != crypto.Encode(x.data[:128]) || done.WholeFileSHA256 != crypto.SHA256(x.data) {
+					t.Fatal("download verification failed")
+				}
+				requireWritable(t, path)
+			case "reset-chunk":
+				must(t, stream.WriteRSTStream(1, http2.ErrCodeCancel))
+				stream.checkAlive()
+			default:
+				future := time.Now().Add(time.Hour)
+				must(t, os.Chtimes(path, future, future))
+				stream.expectReset(false)
+			}
+			awaitRelease(t, x.s, x.share.Path)
+		})
+	}
 }

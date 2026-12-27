@@ -216,9 +216,9 @@ func TestTimeoutDuringProbeReleasesPin(t *testing.T) {
 
 func TestReplacedStartDrainsSharedGrant(t *testing.T) {
 	b := newBench(t, shortMovie("mp4", false, 4, 4), Config{DisableHardware: true})
-	_, abortStart, err := b.HandleForDelivery(t.Context(), "player", message(t, "first", request(b.src, 0)))
+	_, finishStart, err := b.HandleForDelivery(t.Context(), "player", message(t, "first", request(b.src, 0)))
 	must(t, err)
-	if abortStart == nil {
+	if finishStart == nil {
 		t.Fatal("missing start cleanup")
 	}
 	// Hold the same reference as an in-flight range across the file switch.
@@ -231,7 +231,7 @@ func TestReplacedStartDrainsSharedGrant(t *testing.T) {
 	entry, err := b.engine.registry.Stat(b.device, files.Path("share", name))
 	must(t, err)
 	next := call[FMP4Segment](t, b.Peer, request(Source{entry.FileID, entry.Version}, 0))
-	abortStart()
+	finishStart(false)
 	must(t, src.check(t.Context()))
 	checkWriter(t, b, false)
 	release()

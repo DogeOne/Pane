@@ -117,14 +117,17 @@ type HLSSegment struct {
 // local player and returns the payload with m.RequestID and a new messageId.
 // Cancel is one-way. Busy, stale and malformed requests are transport errors.
 func (p *Peer) Handle(ctx context.Context, playbackID string, m scheduler.Message) (any, error) {
-	result, _, err := p.HandleForDelivery(ctx, playbackID, m)
+	result, finish, err := p.HandleForDelivery(ctx, playbackID, m)
+	if finish != nil {
+		finish(true)
+	}
 	return result, err
 }
 
-// HandleForDelivery also returns an abort function for a successful start.
-// Call it if delivery fails, including during the final flush. It joins only
-// the session created here, even if the player has already switched files.
-func (p *Peer) HandleForDelivery(ctx context.Context, playbackID string, m scheduler.Message) (any, func(), error) {
+// HandleForDelivery returns an optional completion callback. Call it once,
+// after the final flush or on failure. Reads always give up their pin. Only
+// a failed start cancels and joins the particular session it created.
+func (p *Peer) HandleForDelivery(ctx context.Context, playbackID string, m scheduler.Message) (any, func(delivered bool), error) {
 	if len(m.Payload) > 8192 {
 		return nil, nil, crypto.ErrWire
 	}
@@ -151,7 +154,7 @@ func (p *Peer) HandleForDelivery(ctx context.Context, playbackID string, m sched
 	}
 	defer end()
 	var result any
-	var abortStart func()
+	var finish func(bool)
 	var fileID string
 	switch header.Kind {
 	case "original_range", "tail_read":
@@ -167,14 +170,27 @@ func (p *Peer) HandleForDelivery(ctx context.Context, playbackID string, m sched
 			return nil, nil, err
 		}
 		fileID = r.FileID
-		result, err = p.read(ctx, r)
+		var src *source
+		src, err = p.pin(ctx, r.Source)
+		if err == nil {
+			finish = func(bool) { p.unpin(src, false) }
+			result, err = p.read(ctx, src, r)
+		}
 	case "start_playback":
 		req, decodeErr := crypto.DecodeWire[StartPlayback](m.Payload)
 		if decodeErr != nil {
 			return nil, nil, decodeErr
 		}
 		fileID = req.FileID
+		var abortStart func()
 		result, abortStart, err = p.start(ctx, playbackID, m.RequestID, req)
+		if abortStart != nil {
+			finish = func(delivered bool) {
+				if !delivered {
+					abortStart()
+				}
+			}
+		}
 	case "fmp4_get":
 		req, decodeErr := crypto.DecodeWire[FMP4Get](m.Payload)
 		if decodeErr != nil {
@@ -201,16 +217,16 @@ func (p *Peer) HandleForDelivery(ctx context.Context, playbackID string, m sched
 		return nil, nil, crypto.ErrWire
 	}
 	if ctx.Err() != nil {
-		if abortStart != nil {
-			abortStart()
-		}
-		return nil, nil, ctx.Err()
+		err = ctx.Err()
+	}
+	if err == nil {
+		return result, finish, nil
+	}
+	if finish != nil {
+		finish(false)
 	}
 	if errors.Is(err, files.VersionMismatch) {
 		return abort(fileID), nil, nil
 	}
-	if err != nil {
-		return nil, nil, err
-	}
-	return result, abortStart, nil
+	return nil, nil, err
 }

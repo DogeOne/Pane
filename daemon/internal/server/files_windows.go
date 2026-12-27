@@ -118,22 +118,6 @@ func (c *client) file(ctx context.Context, op string, data []byte) (any, error) 
 			return nil, err
 		}
 		return u.Commit(ctx, c.server.ledger, device, req, nil)
-	case "files/download/chunk":
-		var req transfer.Download
-		if parse(data, &req) != nil {
-			return nil, crypto.ErrWire
-		}
-		chunk, err := req.Read(ctx, reg, device)
-		if err == nil {
-			c.download(req.FileID)
-		}
-		return chunk, err
-	case "files/download/finish":
-		var req transfer.FinishDownload
-		if parse(data, &req) != nil {
-			return nil, crypto.ErrWire
-		}
-		return req.Finish(ctx, reg, device)
 	}
 	return nil, crypto.ErrWire
 }

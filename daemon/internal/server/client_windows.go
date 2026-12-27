@@ -26,7 +26,7 @@ type client struct {
 	cacheEpoch atomic.Uint64
 
 	mu        sync.Mutex
-	downloads map[string]time.Time
+	downloads map[string]*download
 	uploads   map[string]*upload
 }
 type upload struct {
@@ -51,7 +51,7 @@ func (s *Server) client(ctx context.Context) *client {
 		}
 		c = &client{server: s, device: binding.DeviceID, media: s.engine.Connect(life, binding.DeviceID, media.Client{}),
 			outputs:   make(map[string]*delivery),
-			downloads: make(map[string]time.Time), uploads: make(map[string]*upload)}
+			downloads: make(map[string]*download), uploads: make(map[string]*upload)}
 		stop, drained := make(chan struct{}), make(chan struct{})
 		go c.watchAborts(stop, drained)
 		c.close = sync.OnceFunc(func() {
@@ -69,8 +69,8 @@ func (s *Server) client(ctx context.Context) *client {
 			}
 			c.uploads = nil
 			c.mu.Unlock()
-			for id := range c.downloads {
-				_ = s.registry.Release(c.device, id)
+			for _, d := range c.downloads {
+				_ = d.idle.Close()
 			}
 			s.mu.Lock()
 			delete(s.clients, conn)
@@ -111,18 +111,6 @@ func (s *Server) serveBusiness(w http.ResponseWriter, r *http.Request) {
 	})) {
 		w.WriteHeader(http.StatusForbidden)
 	}
-}
-
-func (c *client) download(id string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := time.Now()
-	for k, expiry := range c.downloads {
-		if !expiry.After(now) {
-			delete(c.downloads, k)
-		}
-	}
-	c.downloads[id] = now.Add(2 * time.Minute)
 }
 
 func (c *client) startUpload(req transfer.Upload) (transfer.Ready, error) {

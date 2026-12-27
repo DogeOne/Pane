@@ -181,8 +181,10 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		defer lease.Release()
 	}
 	var result any
-	var abortStart func()
+	var finish func(bool)
 	switch op {
+	case "files/download/chunk", "files/download/finish":
+		result, finish, err = c.download(ctx, op, m.Payload, interrupt)
 	case "media/probe":
 		src, e := crypto.DecodeWire[media.Source](raw)
 		if e != nil || !crypto.ValidID(src.FileID) {
@@ -214,17 +216,15 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		result, err = c.media.Position(player, p.SessionID, p.Timeline.Position)
 	default:
 		if strings.HasPrefix(op, "media/") {
-			result, abortStart, err = c.media.HandleForDelivery(ctx, player, m)
+			result, finish, err = c.media.HandleForDelivery(ctx, player, m)
 		} else {
 			result, err = c.file(ctx, op, m.Payload)
 		}
 	}
 	delivered := false
-	if abortStart != nil {
+	if finish != nil {
 		defer func() {
-			if !delivered || ctx.Err() != nil || epoch.Err() != nil {
-				abortStart()
-			}
+			finish(delivered && ctx.Err() == nil && epoch.Err() == nil)
 		}()
 	}
 	if output != nil {

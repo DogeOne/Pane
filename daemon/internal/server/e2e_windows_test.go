@@ -310,6 +310,7 @@ type blockedStream struct {
 	conn  *tls.Conn
 	id    string
 	first []byte
+	epoch string
 }
 
 func (p *phoneClient) stalled(src media.Source) *blockedStream {
@@ -321,7 +322,7 @@ func (s *blockedStream) request(stream uint32, path string, data []byte) {
 	t.Helper()
 	var b bytes.Buffer
 	enc := hpack.NewEncoder(&b)
-	for _, field := range []hpack.HeaderField{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "https"}, {Name: ":authority", Value: s.p.addr}, {Name: ":path", Value: "/v1/media/" + path}} {
+	for _, field := range []hpack.HeaderField{{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "https"}, {Name: ":authority", Value: s.p.addr}, {Name: ":path", Value: "/v1/" + path}} {
 		must(t, enc.WriteField(field))
 	}
 	must(t, s.WriteHeaders(http2.HeadersFrameParam{StreamID: stream, BlockFragment: b.Bytes(), EndHeaders: true}))
@@ -330,6 +331,11 @@ func (s *blockedStream) request(stream uint32, path string, data []byte) {
 
 // Hold a real HTTP/2 response at the 64-byte stream window.
 func (p *phoneClient) stall(path string, body any) *blockedStream {
+	p.t.Helper()
+	return p.stallRequest("media/"+path, scheduler.Playback, body)
+}
+
+func (p *phoneClient) stallRequest(path, lane string, body any) *blockedStream {
 	t := p.t
 	t.Helper()
 	conn, err := tls.Dial("tcp", p.addr, p.tls)
@@ -341,28 +347,35 @@ func (p *phoneClient) stall(path string, body any) *blockedStream {
 	fr := http2.NewFramer(conn, conn)
 	must(t, fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 64}))
 	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
-	data, id := wire(t, "playback", body)
-	s := &blockedStream{Framer: fr, p: p, conn: conn, id: id}
-	s.request(1, path, data)
+	s := &blockedStream{Framer: fr, p: p, conn: conn}
+	s.id, s.first = s.block(1, path, lane, body)
+	return s
+}
+
+func (s *blockedStream) block(streamID uint32, path, lane string, body any) (string, []byte) {
+	t := s.p.t
+	t.Helper()
+	must(t, s.conn.SetDeadline(time.Now().Add(30*time.Second)))
+	data, id := wire(t, lane, body)
+	s.request(streamID, path, data)
 	for {
-		frame, err := fr.ReadFrame()
+		frame, err := s.ReadFrame()
 		must(t, err)
 		switch f := frame.(type) {
 		case *http2.SettingsFrame:
 			if !f.IsAck() {
-				must(t, fr.WriteSettingsAck())
+				must(t, s.WriteSettingsAck())
 			}
 		case *http2.MetaHeadersFrame:
-			if f.PseudoValue("status") != "200" {
+			if f.StreamID != streamID || f.PseudoValue("status") != "200" {
 				t.Fatal("unexpected status", f.PseudoValue("status"))
 			}
 		case *http2.DataFrame:
-			if len(f.Data()) != 64 || f.StreamEnded() {
-				t.Fatal("expected incomplete range")
+			if f.StreamID != streamID || len(f.Data()) != 64 || f.StreamEnded() {
+				t.Fatal("expected incomplete response on stream", streamID)
 			}
-			s.first = bytes.Clone(f.Data())
-			must(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-			return s
+			must(t, s.conn.SetDeadline(time.Now().Add(5*time.Second)))
+			return id, bytes.Clone(f.Data())
 		case *http2.RSTStreamFrame:
 			t.Fatal("premature reset")
 		}
