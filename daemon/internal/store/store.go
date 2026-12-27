@@ -4,6 +4,7 @@ package store
 
 import (
 	"bytes"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"net/url"
@@ -38,6 +39,18 @@ CREATE TABLE IF NOT EXISTS signal_replay (
     PRIMARY KEY (sender_device_id, nonce)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS signal_expiry ON signal_replay(expires_at);
+CREATE TABLE IF NOT EXISTS shares (
+    share_id TEXT PRIMARY KEY, config BLOB NOT NULL, approval TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS playback_progress (
+    device_id TEXT NOT NULL, share_id TEXT NOT NULL, relative_path TEXT NOT NULL,
+    file_version_json BLOB NOT NULL, position_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL, PRIMARY KEY(device_id, share_id, relative_path)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS clear_device_progress AFTER UPDATE OF status ON devices
+WHEN NEW.status='revoked' BEGIN DELETE FROM playback_progress WHERE device_id=NEW.device_id; END;
+CREATE TRIGGER IF NOT EXISTS clear_share_progress AFTER DELETE ON shares
+BEGIN DELETE FROM playback_progress WHERE share_id=OLD.share_id; END;
 `
 
 type Store struct {
@@ -53,7 +66,18 @@ type Store struct {
 type subscription struct{ stop func() }
 
 func Open(path, localID string) (*Store, error) {
-	if !crypto.ValidID(localID) || path == "" {
+	if !crypto.ValidID(localID) {
+		return nil, crypto.ErrWire
+	}
+	return open(path, localID)
+}
+
+// OpenHost generates an opaque ID only on first use. An existing ID still
+// has to match the independently sealed anchor and the host private key.
+func OpenHost(path string) (*Store, error) { return open(path, "") }
+
+func open(path, localID string) (*Store, error) {
+	if path == "" {
 		return nil, crypto.ErrWire
 	}
 	abs, err := filepath.Abs(path)
@@ -100,6 +124,9 @@ func (s *Store) initialize(anchor trustAnchor) error {
 	err = tx.QueryRow("SELECT device_id, public_spki, sealed_private FROM local_identity").Scan(&id, &public, &sealed)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		if s.localID == "" {
+			s.localID = rand.Text()
+		}
 		// Lost identity material cannot be silently replaced under existing pins.
 		var existing bool
 		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM devices)").Scan(&existing); err != nil {
@@ -122,9 +149,10 @@ func (s *Store) initialize(anchor trustAnchor) error {
 		_, err = tx.Exec("INSERT INTO local_identity VALUES(1,?,?,?)", s.localID, s.identity.SPKI(), sealed)
 	case err != nil:
 		return err
-	case id != s.localID:
+	case !crypto.ValidID(id) || (s.localID != "" && id != s.localID):
 		return crypto.ErrIdentity
 	default:
+		s.localID = id
 		s.identity, err = anchor.load(id, public, sealed)
 	}
 	if err != nil {

@@ -23,6 +23,12 @@ func Search(ctx context.Context, r *files.Registry, device string, target files.
 	if err != nil {
 		return nil, err
 	}
+	return Recheck(ctx, r, device, policy, hits)
+}
+
+// Recheck exchanges each temporary search hit for a fresh grant only if
+// its path and the original policy are still current.
+func Recheck(ctx context.Context, r *files.Registry, device string, policy context.Context, hits []files.Entry) ([]files.Entry, error) {
 	out := make([]files.Entry, 0, len(hits))
 	for _, hit := range hits {
 		if ctx.Err() != nil || policy.Err() != nil {

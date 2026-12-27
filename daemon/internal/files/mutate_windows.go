@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
@@ -84,14 +85,19 @@ func (v *view) commit(fn func() error) error {
 	}
 	v.registry.mu.Lock()
 	defer v.registry.mu.Unlock()
-	if v.registry.generation != v.generation {
+	if v.registry.generation != v.generation || v.request != nil && v.request.Err() != nil {
 		return AccessDenied
 	}
 	return fn()
 }
 
 func (r *Registry) Mkdir(device string, dest Target) error {
+	return r.MkdirContext(context.Background(), device, dest)
+}
+
+func (r *Registry) MkdirContext(ctx context.Context, device string, dest Target) error {
 	v := r.begin(device)
+	v.request = ctx
 	defer v.close()
 	d, err := v.destination(dest, organize)
 	if err != nil {
@@ -122,13 +128,13 @@ func (r *Registry) Upload(device string, dest Target, src io.Reader, size int64,
 }
 
 func (r *Registry) Copy(device string, src, dest Target) error {
-	return r.organize(device, src, dest, false, false)
+	return r.Organize(context.Background(), device, "copy", src, dest)
 }
 func (r *Registry) Move(device string, src, dest Target) error {
-	return r.organize(device, src, dest, true, false)
+	return r.Organize(context.Background(), device, "move", src, dest)
 }
 func (r *Registry) Rename(device string, src, dest Target) error {
-	return r.organize(device, src, dest, true, true)
+	return r.Organize(context.Background(), device, "rename", src, dest)
 }
 
 func volume(path string) string {
@@ -136,8 +142,13 @@ func volume(path string) string {
 	return v
 }
 
-func (r *Registry) organize(device string, src, dest Target, move, renameOnly bool) error {
+func (r *Registry) Organize(ctx context.Context, device, op string, src, dest Target) error {
+	if op != "copy" && op != "move" && op != "rename" {
+		return InvalidPath
+	}
+	move, renameOnly := op != "copy", op == "rename"
 	v := r.begin(device)
+	v.request = ctx
 	defer v.close()
 	access := uint32(read)
 	if move {

@@ -15,6 +15,7 @@ import (
 )
 
 const lifetime = 2 * time.Minute
+const MaxLifetime = 5 * time.Minute
 
 var (
 	ErrInvite    = errors.New("unknown, expired or consumed invite")
@@ -62,9 +63,10 @@ type Confirmation struct {
 
 // Comparison is a local display value, never an authorization from the wire.
 type Comparison struct {
-	PhoneDeviceID    string
-	TranscriptDigest string
-	SAS              string
+	PhoneDeviceID    string `json:"phoneDeviceId"`
+	TranscriptDigest string `json:"transcriptDigest"`
+	SAS              string `json:"sas"`
+	InviteDigest     string `json:"inviteDigest"`
 }
 
 func (v Comparison) confirmed() Confirmation {
@@ -73,7 +75,7 @@ func (v Comparison) confirmed() Confirmation {
 
 func (i Invite) valid(now time.Time) bool {
 	expiry, err := crypto.ParseUTC(i.ExpiresAt)
-	if err != nil || !expiry.After(now) || expiry.After(now.Add(lifetime+30*time.Second)) ||
+	if err != nil || !expiry.After(now) || expiry.After(now.Add(MaxLifetime+30*time.Second)) ||
 		i.Kind != "invite" || !i.SingleUse || !crypto.ValidDigest(i.HostKeyFingerprint) || !crypto.ValidNonce(i.InviteToken) {
 		return false
 	}
@@ -110,5 +112,5 @@ func verify(r Response) (Comparison, error) {
 	}
 	digest := sha256.Sum256(canonical)
 	sas := fmt.Sprintf("%06d", binary.BigEndian.Uint32(digest[:4])%1000000)
-	return Comparison{c.PhoneDeviceID, hex.EncodeToString(digest[:]), sas}, nil
+	return Comparison{c.PhoneDeviceID, hex.EncodeToString(digest[:]), sas, c.InviteDigest}, nil
 }

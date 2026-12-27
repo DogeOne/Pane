@@ -67,6 +67,12 @@ type Lease struct {
 	release func() error
 }
 
+func (g *PowerGuard) Active() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.leases
+}
+
 func (l *Lease) Release() error { return l.release() }
 
 func (g *PowerGuard) Acquire(reason Reason) (*Lease, error) {

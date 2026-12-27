@@ -35,6 +35,7 @@ type token struct {
 type Registry struct {
 	mu          sync.Mutex
 	shares      map[string]*share
+	blocked     map[string]bool
 	tokens      map[string]token
 	readers     map[*readSession]struct{}
 	nextSession uint64
@@ -57,9 +58,24 @@ func NewRegistry() *Registry {
 // Add is a host administration operation. Keep a pinned os.Root and record
 // the identity found in an independent, component-by-component root walk.
 func (r *Registry) Add(id, host string, p Permissions) error {
+	return r.AddChecked(id, host, p, nil)
+}
+
+// Protect hides the daemon's own tree, including from a share of the
+// containing volume. The empty key cannot be addressed by a client.
+func (r *Registry) Protect(host string) error {
+	return r.add("", host, Permissions{}, nil)
+}
+
+// AddChecked verifies or persists the pinned root before publishing it.
+func (r *Registry) AddChecked(id, host string, p Permissions, check func(FileVersion) error) error {
 	if !opaque.MatchString(id) {
 		return InvalidPath
 	}
+	return r.add(id, host, p, check)
+}
+
+func (r *Registry) add(id, host string, p Permissions, check func(FileVersion) error) error {
 	var pins route
 	defer pins.close()
 	d, err := pins.root(host)
@@ -76,10 +92,18 @@ func (r *Registry) Add(id, host string, p Permissions) error {
 		return err
 	}
 	r.mu.Lock()
-	if _, ok := r.shares[id]; ok || r.shares == nil {
+	private := r.shares[""]
+	if _, ok := r.shares[id]; ok || r.shares == nil || private != nil && within(s.root.path, private.root.path) {
 		r.mu.Unlock()
 		root.Close()
 		return AccessDenied
+	}
+	if check != nil {
+		if err = check(d.version); err != nil {
+			r.mu.Unlock()
+			root.Close()
+			return err
+		}
 	}
 	s.lifetime, s.revoke = context.WithCancel(context.Background())
 	r.shares[id] = s
@@ -88,6 +112,9 @@ func (r *Registry) Add(id, host string, p Permissions) error {
 }
 
 func (r *Registry) Remove(id string) error {
+	if id == "" {
+		return AccessDenied
+	}
 	r.mu.Lock()
 	s := r.shares[id]
 	if s == nil {
@@ -122,6 +149,17 @@ func (r *Registry) RevokeDevice(device string) {
 		return
 	}
 	r.mu.Lock()
+	r.changed("", device)
+}
+
+// BlockDevice also rejects late starts from already dispatched requests.
+// Store tombstones prevent an ID from ever being paired again.
+func (r *Registry) BlockDevice(device string) {
+	r.mu.Lock()
+	if r.blocked == nil {
+		r.blocked = make(map[string]bool)
+	}
+	r.blocked[device] = true
 	r.changed("", device)
 }
 
@@ -190,6 +228,7 @@ func wire(err error) error {
 // never holds the registry lock. Check generation again before publishing.
 type view struct {
 	route
+	request    context.Context
 	registry   *Registry
 	generation uint64
 	shares     map[string]*share
@@ -200,13 +239,16 @@ type view struct {
 func (r *Registry) begin(device string) *view {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.blocked[device] {
+		device = ""
+	}
 	return &view{registry: r, generation: r.generation, shares: maps.Clone(r.shares), device: device, roots: make(map[*share]*node)}
 }
 
 func (v *view) current() bool {
 	v.registry.mu.Lock()
 	defer v.registry.mu.Unlock()
-	return v.generation == v.registry.generation
+	return v.generation == v.registry.generation && (v.request == nil || v.request.Err() == nil)
 }
 
 func (v *view) rootOf(s *share) (*node, error) {
@@ -250,6 +292,9 @@ func (r *Registry) Shares() []Share {
 	defer v.close()
 	var out []Share
 	for _, id := range slices.Sorted(maps.Keys(v.shares)) {
+		if id == "" {
+			continue
+		}
 		s := v.shares[id]
 		p, err := v.permissions(s, s.root.path, false)
 		if err == nil {

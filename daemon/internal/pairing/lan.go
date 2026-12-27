@@ -50,6 +50,11 @@ func reply[T any](w http.ResponseWriter, id string, payload T) {
 // the two operations below. The local callback must obtain the PC user's
 // comparison and explicit approval, independently of the incoming payload.
 func (h *Host) LANServer(approve func(context.Context, Comparison) (matched, confirmed bool)) (*http.Server, error) {
+	return h.LANServerWithResult(approve, nil)
+}
+
+// finished lets the local UI distinguish approval from a committed pairing.
+func (h *Host) LANServerWithResult(approve func(context.Context, Comparison) (matched, confirmed bool), finished func(Comparison, error)) (*http.Server, error) {
 	if approve == nil {
 		return nil, ErrApproval
 	}
@@ -89,6 +94,9 @@ func (h *Host) LANServer(approve func(context.Context, Comparison) (matched, con
 			}
 			matched, confirmed := approve(r.Context(), display)
 			confirmation, err := h.Confirm(display, matched, confirmed && r.Context().Err() == nil)
+			if finished != nil {
+				finished(display, err)
+			}
 			if err != nil {
 				break
 			}

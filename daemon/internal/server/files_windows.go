@@ -1,0 +1,194 @@
+package server
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"strconv"
+
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/files"
+	"pane/daemon/internal/idempotency"
+	"pane/daemon/internal/recycle"
+	"pane/daemon/internal/transfer"
+)
+
+type target struct {
+	ID    string `json:"fileId"`
+	Share string `json:"shareId"`
+	Path  string `json:"relativePath"`
+}
+
+func (t target) ref() files.Target {
+	if t.ID != "" {
+		return files.ID(t.ID)
+	}
+	return files.Path(t.Share, t.Path)
+}
+
+type page struct {
+	Kind    string        `json:"kind"`
+	Entries []files.Entry `json:"entries"`
+	Next    string        `json:"nextCursor,omitempty"`
+}
+
+func parse(data []byte, dst any) error {
+	if err := json.Unmarshal(data, dst, json.RejectUnknownMembers(true)); err != nil {
+		return crypto.ErrWire
+	}
+	return nil
+}
+
+// All payloads have already passed the embedded v1 schema, including
+// required fields, disjoint target alternatives and operation direction.
+func (c *client) file(ctx context.Context, op string, data []byte) (any, error) {
+	reg, device := c.server.registry, c.device
+	switch op {
+	case "files/browse", "files/search", "files/stat":
+		var req struct {
+			Kind   string `json:"kind"`
+			Target target `json:"target"`
+			Query  string `json:"query"`
+			Cursor string `json:"cursor"`
+		}
+		if parse(data, &req) != nil {
+			return nil, crypto.ErrWire
+		}
+		t := req.Target.ref()
+		if op == "files/stat" {
+			return reg.Stat(device, t)
+		}
+		const size = 256
+		var skip uint64
+		if req.Cursor != "" {
+			n, e := strconv.ParseUint(req.Cursor, 10, 48)
+			if e != nil {
+				return nil, crypto.ErrWire
+			}
+			skip = n
+		}
+		epoch := reg.Policy()
+		entries, err := reg.ListPage(ctx, device, t, req.Query, int(skip), size+1)
+		if err != nil {
+			return nil, err
+		}
+		result := page{Kind: "page"}
+		if len(entries) > size {
+			_ = reg.Release(device, entries[size].FileID)
+			entries = entries[:size]
+			result.Next = strconv.FormatUint(skip+size, 10)
+		}
+		if op == "files/search" {
+			entries, err = transfer.Recheck(ctx, reg, device, epoch, entries)
+		}
+		result.Entries = entries
+		return result, err
+	case "files/organize", "files/recycle":
+		return c.mutate(ctx, op, data)
+	case "files/upload/start":
+		var req transfer.Upload
+		if parse(data, &req) != nil {
+			return nil, crypto.ErrWire
+		}
+		if req.Collision != "keep_both" {
+			return nil, files.AccessDenied
+		}
+		return c.startUpload(req)
+	case "files/upload/chunk":
+		var req transfer.UploadChunk
+		if parse(data, &req) != nil {
+			return nil, crypto.ErrWire
+		}
+		u, err := c.upload(req.UploadID)
+		if err != nil {
+			return nil, err
+		}
+		return u.Write(device, req)
+	case "files/upload/commit":
+		var req transfer.Commit
+		if parse(data, &req) != nil {
+			return nil, crypto.ErrWire
+		}
+		u, err := c.upload(req.UploadID)
+		if err != nil {
+			return nil, err
+		}
+		return u.Commit(ctx, c.server.ledger, device, req, nil)
+	case "files/download/chunk":
+		var req transfer.Download
+		if parse(data, &req) != nil {
+			return nil, crypto.ErrWire
+		}
+		chunk, err := req.Read(ctx, reg, device)
+		if err == nil {
+			c.download(req.FileID)
+		}
+		return chunk, err
+	case "files/download/finish":
+		var req transfer.FinishDownload
+		if parse(data, &req) != nil {
+			return nil, crypto.ErrWire
+		}
+		return req.Finish(ctx, reg, device)
+	}
+	return nil, crypto.ErrWire
+}
+
+func (c *client) mutate(ctx context.Context, op string, data []byte) (any, error) {
+	var req struct {
+		Kind        string              `json:"kind"`
+		Source      jsontext.Value      `json:"source"`
+		Destination transfer.SharePath  `json:"destination"`
+		Target      jsontext.Value      `json:"target"`
+		Mode        string              `json:"mode"`
+		FailClosed  bool                `json:"failClosed"`
+		Binding     idempotency.Binding `json:"binding"`
+	}
+	if parse(data, &req) != nil {
+		return nil, crypto.ErrWire
+	}
+	reg, device, b := c.server.registry, c.device, req.Binding
+	args := map[string]any{}
+	body := idempotency.Body{Target: req.Destination, Arguments: args}
+	dest := files.Path(req.Destination.ShareID, req.Destination.RelativePath)
+	var src target
+	if op == "files/recycle" {
+		if parse(req.Target, &src) != nil {
+			return nil, crypto.ErrWire
+		}
+		body.Target = req.Target
+		args["mode"], args["failClosed"] = req.Mode, req.FailClosed
+	} else if len(req.Source) > 0 {
+		if parse(req.Source, &src) != nil {
+			return nil, crypto.ErrWire
+		}
+		args["source"] = req.Source
+	}
+	if err := reg.CheckMutation(device, b.OpType, src.ref(), dest); err != nil {
+		return nil, err
+	}
+	return c.server.ledger.Execute(ctx, device, b, body, nil, func(ctx context.Context) (idempotency.State, error) {
+		if err := ctx.Err(); err != nil {
+			return idempotency.Failed, err
+		}
+		var err error
+		switch b.OpType {
+		case "mkdir":
+			err = reg.MkdirContext(ctx, device, dest)
+		case "copy", "move", "rename":
+			err = reg.Organize(ctx, device, b.OpType, src.ref(), dest)
+		case "recycle":
+			_, err = recycle.Delete(reg, device, src.ref())
+		default:
+			err = crypto.ErrWire
+		}
+		if errors.Is(err, files.ErrCommitUnknown) {
+			return idempotency.Uncertain, err
+		}
+		if err != nil {
+			return idempotency.Failed, err
+		}
+		return idempotency.Succeeded, nil
+	})
+}

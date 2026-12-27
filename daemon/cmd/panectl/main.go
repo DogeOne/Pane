@@ -1,0 +1,159 @@
+// Command panectl administers the local user's running paned instance.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json/jsontext"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	qr "github.com/skip2/go-qrcode"
+	"pane/daemon/internal/admin"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/pairing"
+)
+
+const usage = `panectl [--data-dir DIR] status | devices | revoke DEVICE
+panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT] [--yes]
+panectl [--data-dir DIR] share list | remove SHARE
+panectl [--data-dir DIR] share add SHARE PATH [--browse --search --stat --preview --download --upload --organize --recycle]
+Only named permissions are enabled. Use --yes only in a controlled test.`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil && !errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	f := flag.NewFlagSet("panectl", flag.ContinueOnError)
+	f.SetOutput(out)
+	f.Usage = func() { fmt.Fprintln(out, usage) }
+	dir := f.String("data-dir", admin.DefaultDir(), "paned data directory")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	args = f.Args()
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	cmd := args[0]
+	var body any
+	switch {
+	case len(args) == 1 && (cmd == "devices" || cmd == "status"):
+	case len(args) == 2 && cmd == "revoke":
+		body = admin.ID{ID: args[1]}
+	case cmd == "pair":
+	case cmd == "share" && len(args) >= 2:
+		cmd += "/" + args[1]
+		switch {
+		case cmd == "share/list" && len(args) == 2:
+		case cmd == "share/remove" && len(args) == 3:
+			body = admin.ID{ID: args[2]}
+		case cmd == "share/add" && len(args) >= 4:
+			path, err := filepath.Abs(args[3])
+			if args[3] == "" || err != nil {
+				return errors.New("invalid share path")
+			}
+			req := admin.Share{ID: args[2], Path: path}
+			p := &req.Permissions
+			f := flag.NewFlagSet(cmd, flag.ContinueOnError)
+			f.SetOutput(out)
+			for name, field := range map[string]*bool{"browse": &p.Browse, "stat": &p.Stat, "search": &p.Search, "preview": &p.Preview, "upload": &p.Upload, "download": &p.Download, "organize": &p.Organize, "recycle": &p.Recycle} {
+				f.BoolVar(field, name, false, "enable "+name)
+			}
+			if err := f.Parse(args[4:]); err != nil {
+				return err
+			}
+			if f.NArg() != 0 {
+				return errors.New(usage)
+			}
+			body = req
+		default:
+			return errors.New(usage)
+		}
+	default:
+		return errors.New(usage)
+	}
+	c, err := admin.Dial(*dir)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if cmd == "pair" {
+		return pair(ctx, c, args[1:], in, out)
+	}
+	var result jsontext.Value
+	if err = c.Call(ctx, cmd, body, &result); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, string(result))
+	return err
+}
+
+func pair(ctx context.Context, c *admin.Client, args []string, in io.Reader, out io.Writer) error {
+	var req admin.InviteRequest
+	f := flag.NewFlagSet("pair", flag.ContinueOnError)
+	f.SetOutput(out)
+	f.StringVar(&req.TTL, "ttl", "5m", "invite lifetime, up to 5m")
+	f.StringVar(&req.Hint, "lan-hint", "", "host:port for phone pairing")
+	yes := f.Bool("yes", false, "approve automatically for scripted tests")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return errors.New(usage)
+	}
+	var invite pairing.Invite
+	if err := c.Call(ctx, "pair/invite", req, &invite); err != nil {
+		return err
+	}
+	data, err := crypto.Canonical(invite)
+	if err != nil {
+		return err
+	}
+	uri := "pane://pair?invite=" + crypto.Encode(data)
+	code, err := qr.New(uri, qr.Medium)
+	if err != nil {
+		return err
+	}
+	if _, err = fmt.Fprintf(out, "%s\n%s\n%s", data, uri, code.ToSmallString(false)); err != nil {
+		return err
+	}
+	var display pairing.Comparison
+	if err = c.Call(ctx, "pair/wait", admin.ID{ID: crypto.SHA256(data)}, &display); err != nil {
+		return err
+	}
+	if display.InviteDigest != crypto.SHA256(data) {
+		return pairing.ErrApproval
+	}
+	if _, err = fmt.Fprintf(out, "设备 %s  核对码 %s\n", display.PhoneDeviceID, display.SAS); err != nil {
+		return err
+	}
+	approve := *yes
+	if !approve {
+		fmt.Fprint(out, "核对码与手机一致并允许配对？ [y/N] ")
+		line, e := bufio.NewReader(in).ReadString('\n')
+		answer := strings.TrimSpace(line)
+		approve = e == nil && (strings.EqualFold(answer, "yes") || strings.EqualFold(answer, "y"))
+	}
+	if err = c.Call(ctx, "pair/decide", admin.Decision{Comparison: display, Approve: approve}, nil); err != nil {
+		return err
+	}
+	if !approve {
+		return pairing.ErrApproval
+	}
+	_, err = fmt.Fprintln(out, "Paired.")
+	return err
+}

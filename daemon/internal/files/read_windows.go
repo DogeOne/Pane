@@ -12,7 +12,7 @@ import (
 )
 
 func (r *Registry) Browse(ctx context.Context, device string, t Target) ([]Entry, error) {
-	return r.enumerate(ctx, device, t, "", nil)
+	return r.enumerate(ctx, device, t, "", nil, 0, 0)
 }
 
 // Search is a live traversal. An index can use SearchHit to recheck cached
@@ -21,7 +21,7 @@ func (r *Registry) Search(ctx context.Context, device string, t Target, query st
 	if query == "" {
 		return nil, InvalidPath
 	}
-	return r.enumerate(ctx, device, t, strings.ToLower(query), nil)
+	return r.enumerate(ctx, device, t, strings.ToLower(query), nil, 0, 0)
 }
 
 func (r *Registry) SearchHit(device string, t Target) (Entry, error) {
@@ -40,11 +40,20 @@ func (r *Registry) WalkSearch(ctx context.Context, device string, t Target, acce
 	if accept == nil {
 		return InvalidPath
 	}
-	_, err := r.enumerate(ctx, device, t, "", accept)
+	_, err := r.enumerate(ctx, device, t, "", accept, 0, 0)
 	return err
 }
 
-func (r *Registry) enumerate(ctx context.Context, device string, t Target, query string, accept func(string) error) ([]Entry, error) {
+// ListPage traverses live permissions on every call. A cursor skips matches
+// only, and cannot confer any access. Issue no grants for skipped objects.
+func (r *Registry) ListPage(ctx context.Context, device string, t Target, query string, skip, limit int) ([]Entry, error) {
+	if skip < 0 || limit <= 0 {
+		return nil, InvalidPath
+	}
+	return r.enumerate(ctx, device, t, strings.ToLower(query), nil, skip, limit)
+}
+
+func (r *Registry) enumerate(ctx context.Context, device string, t Target, query string, accept func(string) error, skip, limit int) ([]Entry, error) {
 	v := r.begin(device)
 	defer v.close()
 	op := browse
@@ -89,6 +98,9 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 				return AccessDenied
 			}
 			for _, name := range names {
+				if limit > 0 && len(out) >= limit {
+					return nil
+				}
 				if ctx.Err() != nil || !v.current() {
 					return AccessDenied
 				}
@@ -109,12 +121,16 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 						return err
 					}
 				} else if query == "" || strings.Contains(strings.ToLower(actual), query) {
-					entry, err := v.entry(o.owner, child)
-					if err != nil {
-						child.Close()
-						return err
+					if skip > 0 {
+						skip--
+					} else {
+						entry, err := v.entry(o.owner, child)
+						if err != nil {
+							child.Close()
+							return err
+						}
+						out = append(out, entry)
 					}
-					out = append(out, entry)
 				}
 				child.Close()
 				if op == search && child.dir() {

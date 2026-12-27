@@ -48,11 +48,18 @@ func (h *Host) prune(now time.Time) {
 }
 
 func (h *Host) CreateInvite(hints ...string) (Invite, error) {
+	return h.CreateInviteTTL(lifetime, hints...)
+}
+
+func (h *Host) CreateInviteTTL(ttl time.Duration, hints ...string) (Invite, error) {
+	if ttl <= 0 || ttl > MaxLifetime {
+		return Invite{}, ErrInvite
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
 	h.prune(now)
-	expiry := now.Add(lifetime)
+	expiry := now.Add(ttl)
 	i := Invite{"invite", h.db.Identity().Fingerprint(), crypto.Nonce(), expiry.UTC().Format(time.RFC3339Nano), hints, true}
 	if !i.valid(now) {
 		return Invite{}, ErrInvite

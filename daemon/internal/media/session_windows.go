@@ -87,6 +87,21 @@ func (p *Peer) Stop(playbackID string) {
 	}
 }
 
+// StopSession cannot stop a newer playback even when requests race.
+func (p *Peer) StopSession(playbackID, id string) error {
+	p.mu.Lock()
+	s := p.sessions[playbackID]
+	if s == nil || s.id != id {
+		p.mu.Unlock()
+		return ErrClosed
+	}
+	s.terminal = true
+	s.cancel(ErrClosed)
+	p.mu.Unlock()
+	<-s.done
+	return nil
+}
+
 // Mode is local state for the controller. The v1 segment schema has no
 // mode field, and a requested audio_only may have required video encoding.
 func (p *Peer) Mode(playbackID, sessionID string) (string, error) {
@@ -242,6 +257,14 @@ func (s *session) run(old *session) {
 	case <-time.After(seekDelay):
 	}
 	e := s.peer.engine
+	if begin := e.config.BeginPlayback; begin != nil {
+		release, err := begin()
+		if err != nil {
+			s.cancel(err)
+			return
+		}
+		defer release()
+	}
 	select {
 	case e.slots <- struct{}{}:
 	default:

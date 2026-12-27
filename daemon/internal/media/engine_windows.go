@@ -30,7 +30,11 @@ type Config struct {
 	IdleTimeout     time.Duration
 	DisableHardware bool
 	// Private, daemon-controlled parent required for session HLS.
-	TempRoot string
+	TempRoot  string
+	FFmpegDir string
+	// BeginPlayback holds a power request through the entire session,
+	// including pauses between pulls. It must return a matching release.
+	BeginPlayback func() (release func(), err error)
 }
 
 // Use one engine per daemon. All authenticated connections share its limit.
