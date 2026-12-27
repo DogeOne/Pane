@@ -1,4 +1,4 @@
-# Connect 自动开发任务清单（TASKS.md）
+# Pane 自动开发任务清单（TASKS.md）
 
 > 架构基线：[用手机访问和控制个人电脑.md](file:///D:/Agent/Agents-Shared/co-session/connect/用手机访问和控制个人电脑.md)（2026-12-27 审阅修订稿）
 > 审阅整合：已结合 **Astra 对 Neon 两轮架构审查的复核结论**，作为 P0 → P1 工程落地与验收约束。
@@ -19,7 +19,7 @@
 - **执行模式**：严格按本文件顺序逐项执行，所有开发与审查均通过独立 Orca worker 完成（禁止用普通子代理替代）。
 - **模型与推理等级**（`T01` 开发之后最低不得低于 `xhigh`，高危核心任务 `T02–T05` 开发使用 `max`）：
   - 开发 Worker：统一使用 `codex` / `gpt-6.3-astra`（`T02–T05` 使用 `max`，其余后续任务使用 `xhigh`）。
-  - 审查 Worker：使用 `antigravity` / `gemini-4-neon` 或 `codex` / `gpt-6.3-astra`（独立新 worker，统一使用 `xhigh`）。
+  - 审查 Worker：使用 `codex / gpt-6.3-astra`（独立新 worker，统一使用 `xhigh`；因 Orca `worker-start` 接口限制 `gemini-4-neon` 最高 `high`）。
 - **单任务闭环**：
   1. 在新子 worktree（`--worktree new-child`）启动开发 worker，完成实现、跑通指定验证命令并 `git commit`，汇报改动摘要与命令输出。
   2. 在**同一 worktree** 启动独立审查 worker，基于与 `master` 的 `git diff` 严格审查，只报真实缺陷并按 `Critical / Important / Minor` 分级，最终输出 `PASS` 或 `REJECT`。
@@ -51,7 +51,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-t01.ps1`
 
-- [ ] **T02｜Windows Go 后台底座：DPAPI 密钥保护、局域网配对、轮换信令频道与 mTLS/HTTP2 认证**（对应 P0-02，依赖 Go 1.24+）
+- [x] **T02｜Windows Go 后台底座：DPAPI 密钥保护、局域网配对、轮换信令频道与 mTLS/HTTP2 认证**（对应 P0-02，已合并 `d8b0cbf`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - 初始化 `daemon/go.mod`（Go 1.24+，采用零 CGO 纯 Go SQLite 如 `modernc.org/sqlite` 保证 Windows 可复现构建）；SQLite **严禁明文存放私钥**。
@@ -61,7 +61,17 @@
     - `internal/transport/mtls`：局域网 mTLS + HTTP/2 服务端，握手阶段核验客户端证书与已配对公钥的绑定；身份校验通过前拒绝一切业务请求；实现**立即撤权**（踢下线、取消进行中请求与传输、拒绝旧凭据与派生频道重连）。
     - 输出 `docs/p0/02-pairing-and-revocation.md`（覆盖过期二维码、未知设备、签名/指纹不匹配、重放攻击、传输中撤权与时钟偏差测试结果）。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/crypto/... ./internal/pairing/... ./internal/signaling/... ./internal/transport/mtls/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./cmd/connectd"`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/crypto/... ./internal/pairing/... ./internal/signaling/... ./internal/transport/mtls/... ./internal/store/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./..."`
+
+- [ ] **T02.5｜全面更名为 Pane（Go 模块、CLI、协议契约、域分离标识与文档全量同步）**（仓库已更名为 `DogeOne/Pane`）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
+  - **目标与交付物**：
+    - Go 模块路径 `connect/daemon` → `pane/daemon`，所有内部 import 同步更新；入口目录 `daemon/cmd/connectd` → `daemon/cmd/paned`。
+    - 协议契约 `shared/protocol/*.schema.json` 与 `shared/protocol/README.md`：`https://connect.invalid/protocol/v1/...` → `https://pane.invalid/protocol/v1/...`，标题/说明中的 `Connect` → `Pane`；同步更新 `scripts/verify-t01.ps1`。
+    - 代码内所有产品域分离前缀（如 DPAPI purpose、签名/审批/频道域前缀、`connectd` 描述、测试常量与报告 `README.md` / `daemon/README.md` / `android/README.md` / `docs/p0/*`）统一改为 `Pane` / `pane` / `paned`（保留历史架构文档的真实原始路径引用不变）。
+    - 全量回归 `scripts/verify-t01.ps1` 与全部 Go 测试、10 轮乱序测试及 `go build ./...`。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-t01.ps1; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; $env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./..."`
 
 - [ ] **T03｜Windows 共享目录安全边界、受限句柄访问与可恢复回收站机制**（对应 P0-06）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
@@ -79,18 +89,18 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/files/... ./internal/recycle/..."`
 
 - [ ] **T04｜幂等操作账本、文件变化校验、优先级队列调度与严格直连核验器**（对应 P0-03、P0-04、P0-08）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - `internal/idempotency`（P0-08）：SQLite 事务型幂等账本，按 `(device_id, idempotency_key)` 唯一约束先登记再执行；支持 payload 摘要校验（同号不同内容返回冲突拒绝）、TTL 过期禁重放、崩溃后未落盘外部操作标为 `uncertain`（“结果待核对”，严禁盲目重发）；实现审批单次领取状态机（绑定 `agent_instance / session_id / turn_id / approval_id / version / expires_at`）。
     - `internal/transfer`：文件标识（卷序列号 + FileID + 长度 + mtime）变更检测、临时文件断点续传与分块哈希校验、完整校验后再原子提交、源文件替换时立即中止旧传输/播放；提供大目录搜索基线与权限复核过滤（含 FTS5 + `ReadDirectoryChangesW` 增量索引模块与中文/部分文件名测试）。
-    - `internal/scheduler`（P0-04）：三级优先级调度器（控制/取消/授权/审批 > 播放片段 > 后台文件传输）、有界队列、RFC 8831 `<= 16 KiB` 分片（遵守协商更小上限）、`bufferedAmount` 高低水位背压与双向取消清理；附并发基准测试工具 `cmd/connect-bench`（对比局域网 HTTP/2 与 Pion WebRTC DataChannel 并发控制延迟与吞吐）。
+    - `internal/scheduler`（P0-04）：三级优先级调度器（控制/取消/授权/审批 > 播放片段 > 后台文件传输）、有界队列、RFC 8831 `<= 16 KiB` 分片（遵守协商更小上限）、`bufferedAmount` 高低水位背压与双向取消清理；附并发基准测试工具 `cmd/pane-bench`（对比局域网 HTTP/2 与 Pion WebRTC DataChannel 并发控制延迟与吞吐）。
     - `internal/netguard`（P0-03，落实约束 A2）：严格直连核验与换网暂停状态机——收集网卡、路由、代理环境变量/系统代理/WFP 重定向风险与 ICE 最终选中候选对（零 TURN、拒绝 `relay`、不启用 UPnP/PCP），**绝不单凭非 VPN/非 Wintun 网卡放行**，证据不足即暂停并输出脱敏诊断摘要（不记录完整路径、密钥、会话正文或信令原文）。
     - 输出 `docs/p0/03-direct-and-clash.md`、`docs/p0/04-playback-and-concurrency.md`、`docs/p0/08-idempotency-and-recovery.md`（区分自动化结果与需人工切换 Clash/异地网络的真机待测项）。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/idempotency/... ./internal/transfer/... ./internal/scheduler/... ./internal/netguard/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./cmd/connect-bench"`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/idempotency/... ./internal/transfer/... ./internal/scheduler/... ./internal/netguard/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./cmd/pane-bench"`
 
 - [ ] **T05｜媒体引擎：原画随机读接口、FFprobe/FFmpeg 实时转码会话与定位验证**（对应 P0-05，依赖 FFmpeg + FFprobe）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - `internal/media`：
       - 原画随机读服务：基于 `T03` 已验证句柄按 `file_id + file_version + offset + length` 提供字节区间读取，支持文件尾读取、即时取消与文件版本变化熔断。
@@ -102,32 +112,32 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/media/..."`
 
 - [ ] **T06｜Agent 适配器探测桩、直连事件序号账本与 Windows 电源生命周期守护**（对应 P0-07、P0-09、P0-10）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
-    - `internal/agent`（P0-07）：定义统一 Agent 能力模型（8 项能力 + 5 档实测状态标记）与适配器接口；实现 **Codex** 适配器探测（核验 App Server、线程与 `expectedTurnId` 轮次绑定，禁止私改桌面私有数据库，禁止用新建任务冒充续聊）与 **Antigravity** 适配器探测（核验 Sidecar `agentapi`，明确区分 ACP 不加载桌面历史会话）；提供探测命令行 `cmd/connect-agent-probe`，基于本机 `codex-cli 0.179.0` 与 `agy 1.6.1` 如实产出 `docs/p0/07-agent-adapters.md`（无法确认目标的写操作默认禁用并提供官方入口元数据）。
+    - `internal/agent`（P0-07）：定义统一 Agent 能力模型（8 项能力 + 5 档实测状态标记）与适配器接口；实现 **Codex** 适配器探测（核验 App Server、线程与 `expectedTurnId` 轮次绑定，禁止私改桌面私有数据库，禁止用新建任务冒充续聊）与 **Antigravity** 适配器探测（核验 Sidecar `agentapi`，明确区分 ACP 不加载桌面历史会话）；提供探测命令行 `cmd/pane-agent-probe`，基于本机 `codex-cli 0.179.0` 与 `agy 1.6.1` 如实产出 `docs/p0/07-agent-adapters.md`（无法确认目标的写操作默认禁用并提供官方入口元数据）。
     - `internal/events`（P0-09）：有期限的带单调序号事件存储、断线重连补取（`since_seq`）与去重、补收时重新核对审批权威状态（已处理/过期审批失效）；严禁接入第三方推送或通过信令通道转交通知。输出 `docs/p0/09-notifications.md`。
     - `internal/lifecycle`（P0-10）：在固定 OS 线程（`runtime.LockOSThread`）按需调用 `SetThreadExecutionState` 仅在活跃传输/播放/转码期间阻止空闲睡眠（不强制亮屏），空闲立即在同一线程释放；提供显示器/桌面可采集状态与电源策略诊断，输出 `docs/p0/10-lid-and-login.md`。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/agent/... ./internal/events/... ./internal/lifecycle/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./cmd/connect-agent-probe"`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/agent/... ./internal/events/... ./internal/lifecycle/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./cmd/pane-agent-probe"`
 
 ---
 
 ## 四、Phase 1（P1）：首个局域网试用版（Windows 守护进程 + Android 原生应用）
 
-- [ ] **T07｜Windows `connectd` / `connectctl` 局域网服务端完整集成与离线局域网端到端验证**（对应 P1 电脑端）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+- [ ] **T07｜Windows `paned` / `panectl` 局域网服务端完整集成与离线局域网端到端验证**（对应 P1 电脑端）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
-    - 整合 `T02`–`T06` 交付可执行程序 `daemon/cmd/connectd` 与本地管理 CLI `daemon/cmd/connectctl`：
+    - 整合 `T02`–`T06` 交付可执行程序 `daemon/cmd/paned` 与本地管理 CLI `daemon/cmd/panectl`：
       - 局域网 mDNS/DNS-SD 服务发布（仅发现元数据，无宽带断网可用）。
-      - 配对管理（`connectctl pair` 生成二维码与核对码并交互确认、`devices` 查看、`revoke` 立即撤权）。
-      - 共享目录管理（`connectctl share add/remove/list` 与权限位配置）。
+      - 配对管理（`panectl pair` 生成二维码与核对码并交互确认、`devices` 查看、`revoke` 立即撤权）。
+      - 共享目录管理（`panectl share add/remove/list` 与权限位配置）。
       - mTLS + HTTP/2 业务 API：设备握手与诊断、共享列表、目录浏览与搜索、文件信息与原画字节区间流、转码会话启停、断点续播位置读写、带序号事件拉取。
     - 编写端到端离线局域网集成测试（配对 → 确认 → mTLS 建连 → 浏览共享目录 → 原画随机读与拖动 → 续播位置保存 → 撤权后立即断开并拒连）。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -o ../build/connectd.exe ./cmd/connectd; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -o ../build/connectctl.exe ./cmd/connectctl"`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -o ../build/paned.exe ./cmd/paned; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -o ../build/panectl.exe ./cmd/panectl"`
 
-- [ ] **T08｜Android 工程底座：Keystore 身份、指纹门禁、Android 17+ 局域网权限与严格直连守卫**（对应 P1 手机端底座，落实约束 A1/A2/A5）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+- [ ] **T08｜Android 工程底座（Pane / `dev.pane.app`）：Keystore 身份、指纹门禁、Android 17+ 局域网权限与严格直连守卫**（对应 P1 手机端底座，落实约束 A1/A2/A5）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - 初始化 Kotlin + Jetpack Compose + Gradle Android 工程（`android/`），提供 `scripts/build-android.ps1` 自动指向本机 `JDK 17.0.4`（`D:\Program Files\Java\jdk-17.0.4`）与 `D:\Android\Sdk`（不修改系统全局环境变量）。
     - 实现 Android Keystore 长期设备身份密钥与加密配对库（SQLite 不存明文私钥），实现与电脑端一致的每设备轮换信令频道派生与时钟偏差窗口（约束 A1）。
@@ -139,7 +149,7 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest assembleDebug`
 
 - [ ] **T09｜Android 局域网试用版核心闭环：扫码配对、目录浏览、Media3 原画随机播与统一时间轴**（对应 P1 手机端功能，落实约束 A3/A6）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - Compose 页面与 ViewModel：
       - 扫码配对 / 手动输入邀请、核对码确认、撤权与重连处理、脱敏连接状态与诊断页（局域网 / 待核验暂停 / 离线与最后同步时间）。
@@ -152,10 +162,10 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
 - [ ] **T10｜双端协议联调回归、P0→P1 准入门禁核验与可复现产物打包**（对应 P0 汇总与 P1 交付门槛）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - 编写双端契约回归测试（Go 与 Kotlin 共用测试向量验证轮换信令频道派生、签名载荷、幂等摘要、原画区间协议一致性）与 `scripts/verify-all.ps1` 一键全量回归脚本。
-    - 构建可复现交付产物（`build/connectd.exe`、`build/connectctl.exe`、`build/connect-debug.apk` 及 SHA-256 校验清单）。
+    - 构建可复现交付产物（`build/paned.exe`、`build/panectl.exe`、`build/pane-debug.apk` 及 SHA-256 校验清单）。
     - 汇总 `docs/p0/SUMMARY.md`（P0 十项自动验证结果 + 准入门禁核对）与 `docs/p1/MANUAL-DEVICE-CHECKLIST.md`（真机实测清单：Android 实机、断宽带局域网、Android 17 局域网权限、Clash 开关切换、异地公网 IPv6/IPv4 直连、RTX 3080 实片转码、Codex/Antigravity 桌面实测、合盖与锁屏远控）。
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1`
