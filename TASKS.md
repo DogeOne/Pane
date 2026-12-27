@@ -111,7 +111,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/media/..."`
 
-- [ ] **T06｜Agent 适配器探测桩、直连事件序号账本与 Windows 电源生命周期守护**（对应 P0-07、P0-09、P0-10）
+- [x] **T06｜Agent 适配器探测桩、直连事件序号账本与 Windows 电源生命周期守护**（对应 P0-07、P0-09、P0-10，已合并 `3b27776`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - `internal/agent`（P0-07）：定义统一 Agent 能力模型（8 项能力 + 5 档实测状态标记）与适配器接口；实现 **Codex** 适配器探测（核验 App Server、线程与 `expectedTurnId` 轮次绑定，禁止私改桌面私有数据库，禁止用新建任务冒充续聊）与 **Antigravity** 适配器探测（核验 Sidecar `agentapi`，明确区分 ACP 不加载桌面历史会话）；提供探测命令行 `cmd/pane-agent-probe`，基于本机 `codex-cli 0.179.0` 与 `agy 1.6.1` 如实产出 `docs/p0/07-agent-adapters.md`（无法确认目标的写操作默认禁用并提供官方入口元数据）。
