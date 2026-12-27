@@ -1,0 +1,283 @@
+package files
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"io"
+	"os"
+	"runtime"
+	"strings"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+type destination struct {
+	parent *node
+	name   string
+	perms  Permissions
+	owner  *share
+}
+
+func (v *view) destination(t Target) (destination, error) {
+	if t.FileID != "" {
+		return destination{}, InvalidPath
+	}
+	s, rel, _, err := v.resolve(t, true)
+	if err != nil {
+		return destination{}, err
+	}
+	root, err := v.rootOf(s)
+	if err != nil {
+		return destination{}, err
+	}
+	i := strings.LastIndexByte(rel, '/') + 1
+	parent, err := v.walk(root, strings.TrimSuffix(rel[:i], "/"), list, shareRW)
+	if err != nil {
+		return destination{}, wire(err)
+	}
+	if !parent.dir() {
+		return destination{}, InvalidPath
+	}
+	name := rel[i:]
+	p, err := v.permissions(s, parent.path+`\`+name, true)
+	if err != nil {
+		return destination{}, err
+	}
+	// Inspect collisions so that aliased share roots, junctions and hard links
+	// are refused as such. The kernel still enforces no replacement at commit.
+	exists, err := parent.open(name, 0, shareAll, windows.FILE_OPEN, 0)
+	if err == nil {
+		exists.Close()
+		if _, err := v.permissions(s, exists.path, true); err != nil {
+			return destination{}, err
+		}
+		return destination{}, AccessDenied
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return destination{}, err
+	}
+	return destination{parent, name, p, s}, nil
+}
+
+// The final effect is serialized with share changes. No user-supplied stream
+// or lengthy copy is allowed under the lock.
+func (v *view) commit(fn func() error) error {
+	if err := v.stable(); err != nil {
+		return err
+	}
+	v.registry.mu.Lock()
+	defer v.registry.mu.Unlock()
+	if v.registry.generation != v.generation {
+		return AccessDenied
+	}
+	return fn()
+}
+
+func (r *Registry) Mkdir(device string, dest Target) error {
+	v := r.begin(device)
+	defer v.close()
+	d, err := v.destination(dest)
+	if err != nil {
+		return err
+	}
+	if !d.perms.Organize {
+		return AccessDenied
+	}
+	return v.commit(func() error {
+		n, err := d.parent.open(d.name, list, shareRW, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE)
+		if err != nil {
+			return wire(err)
+		}
+		return n.Close()
+	})
+}
+
+// Upload publishes a new name only after verifying size and SHA-256. Collision
+// resolution/overwrite approval belongs above this create-only primitive.
+func (r *Registry) Upload(device string, dest Target, src io.Reader, size int64, digest [sha256.Size]byte) error {
+	if size < 0 || src == nil {
+		return InvalidPath
+	}
+	v := r.begin(device)
+	defer v.close()
+	d, err := v.destination(dest)
+	if err != nil {
+		return err
+	}
+	if !d.perms.Upload {
+		return AccessDenied
+	}
+	return v.publish(d, src, size, &digest, nil, false)
+}
+
+func (r *Registry) Copy(device string, src, dest Target) error {
+	return r.organize(device, src, dest, false, false)
+}
+func (r *Registry) Move(device string, src, dest Target) error {
+	return r.organize(device, src, dest, true, false)
+}
+func (r *Registry) Rename(device string, src, dest Target) error {
+	return r.organize(device, src, dest, true, true)
+}
+
+func volume(path string) string {
+	v, _, _ := strings.Cut(path[len(`\\?\`):], `\`)
+	return v
+}
+
+func (r *Registry) organize(device string, src, dest Target, move, renameOnly bool) error {
+	v := r.begin(device)
+	defer v.close()
+	access := uint32(read)
+	if move {
+		access |= del
+	}
+	o, err := v.target(src, true, access, shareRead)
+	if err != nil {
+		return err
+	}
+	if !o.perms.Organize {
+		return AccessDenied
+	}
+	d, err := v.destination(dest)
+	if err != nil {
+		return err
+	}
+	if !d.perms.Organize || within(d.parent.path, o.path) {
+		return AccessDenied
+	}
+	sameVolume := volume(o.path) == volume(d.parent.path)
+	if move && sameVolume {
+		if o.dir() {
+			if _, err := v.tree(o); err != nil {
+				return err
+			}
+		}
+		return v.commit(func() error { return o.rename(d.parent, d.name) })
+	}
+	if renameOnly {
+		return AccessDenied
+	}
+	if o.dir() {
+		return v.copyDirectory(o, d, move)
+	}
+	// A plain byte-stream copy cannot preserve named streams. Never dispose
+	// a cross-volume source with other data attached.
+	if o.attrs&windows.FILE_ATTRIBUTE_ENCRYPTED != 0 {
+		return AccessDenied
+	}
+	if !o.singleStream() {
+		return ADS
+	}
+	return v.publish(d, o.File, o.version.Size, nil, o.node, move)
+}
+
+// FILE_STREAM_INFO starts with NextEntryOffset; the unnamed data stream
+// must be the only stream. A truncated or unsupported query fails closed.
+func (n *node) singleStream() bool {
+	defer runtime.KeepAlive(n)
+	var info struct {
+		Next, Length    uint32
+		Size, Allocated int64
+		Name            [128]uint16
+	}
+	err := windows.GetFileInformationByHandleEx(windows.Handle(n.Fd()), windows.FileStreamInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
+	if n.dir() {
+		return err == windows.ERROR_HANDLE_EOF || err == nil && info.Next == 0 && info.Length == 0
+	}
+	return err == nil && info.Next == 0 && info.Length == 14 && windows.UTF16ToString(info.Name[:7]) == "::$DATA"
+}
+
+type checkedWriter struct {
+	view      *view
+	w         io.Writer
+	remaining int64
+}
+
+func (w *checkedWriter) Write(p []byte) (int, error) {
+	if !w.view.current() {
+		return 0, AccessDenied
+	}
+	if int64(len(p)) > w.remaining {
+		return 0, DigestMismatch
+	}
+	w.remaining -= int64(len(p))
+	return w.w.Write(p)
+}
+
+// stage hashes the input and independently hashes the flushed file by the
+// same verified read/write handle. Restrict io.Copy to bounded chunks.
+func (v *view) stage(tmp *node, src io.Reader, size int64, expected *[sha256.Size]byte) error {
+	incoming := sha256.New()
+	output := &checkedWriter{v, io.MultiWriter(tmp.File, incoming), size}
+	count, err := io.Copy(output, struct{ io.Reader }{src})
+	if err != nil {
+		return Reject(err).Code
+	}
+	if count != size || expected != nil && !bytes.Equal(incoming.Sum(nil), expected[:]) {
+		return DigestMismatch
+	}
+	if tmp.Sync() != nil {
+		return AccessDenied
+	}
+	s, err := inspect(tmp.File)
+	if err != nil {
+		return err
+	}
+	if !s.samePlace(tmp.state) || s.version.Size != size {
+		return DigestMismatch
+	}
+	verified := sha256.New()
+	count, err = io.Copy(&checkedWriter{v, verified, size}, io.NewSectionReader(tmp.File, 0, size))
+	if err != nil {
+		return Reject(err).Code
+	}
+	if count != size || !bytes.Equal(incoming.Sum(nil), verified.Sum(nil)) {
+		return DigestMismatch
+	}
+	return nil
+}
+
+func (v *view) publish(d destination, src io.Reader, size int64, digest *[sha256.Size]byte, source *node, move bool) error {
+	tmp, err := d.parent.open(stagePrefix+rand.Text(), read|windows.FILE_WRITE_DATA|del, 0, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
+	if err != nil {
+		return wire(err)
+	}
+	published := false
+	defer func() {
+		if !published {
+			tmp.dispose()
+		}
+		tmp.Close()
+	}()
+	if err := v.stage(tmp, src, size, digest); err != nil {
+		return err
+	}
+	return v.commit(func() error {
+		if source != nil {
+			s, err := inspect(source.File)
+			if err != nil {
+				return err
+			}
+			if s.version != source.version || !s.samePlace(source.state) {
+				return VersionMismatch
+			}
+			if move && !source.singleStream() {
+				return ADS
+			}
+		}
+		if err := tmp.rename(d.parent, d.name); err != nil {
+			return err
+		}
+		published = true
+		// Destination is complete and still open exclusively. On any failure
+		// removing the original, keep the verified copy and signal failure.
+		if move {
+			return source.dispose()
+		}
+		return nil
+	})
+}
