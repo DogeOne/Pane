@@ -101,5 +101,5 @@ func (c Content) validate() (*sdpBinding, error) {
 	if c.SDP == "" || c.AnswerDigest != "" || c.Candidate != "" || c.SDPMid != "" || c.SDPMLineIndex != nil {
 		return nil, crypto.ErrWire
 	}
-	return checkSDP(c.SDP, fp)
+	return checkSDP(c.SDP, fp, c.Kind)
 }

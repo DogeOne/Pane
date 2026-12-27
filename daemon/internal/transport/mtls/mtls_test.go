@@ -17,6 +17,7 @@ import (
 	"connect/daemon/internal/pairing"
 	"connect/daemon/internal/signaling"
 	"connect/daemon/internal/store"
+	"connect/daemon/internal/store/storetest"
 )
 
 func check(t *testing.T, err error) {
@@ -192,8 +193,28 @@ func TestHandshakeRejectsUnknownMissingMismatchedAndChangedHostKey(t *testing.T)
 	f.expectDevice(t, client(t, renewed), "phone")
 }
 
+func (f *fixture) expectRejectedHandshake(t *testing.T, cfg *tls.Config) {
+	t.Helper()
+	// A TLS 1.3 client may finish its side before the server verifies
+	// the client certificate. No HTTP/2 SETTINGS may follow.
+	var timeout net.Error
+	raw, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", f.addr, cfg.Clone())
+	if err != nil {
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			t.Fatal("timed out waiting for handshake rejection", err)
+		}
+		return
+	}
+	defer raw.Close()
+	check(t, raw.SetReadDeadline(time.Now().Add(3*time.Second)))
+	n, err := raw.Read(make([]byte, 9))
+	if n != 0 || err == nil || (errors.As(err, &timeout) && timeout.Timeout()) {
+		t.Fatal("server failed to reject during handshake", n, err)
+	}
+}
+
 func TestTamperedBindingBlocksNewHandshakesAndExistingStreams(t *testing.T) {
-	for _, change := range []string{"replace SPKI and hash", "corrupt seal"} {
+	for _, change := range []string{"replace SPKI and hash", "corrupt seal", "machine scope", "missing approval", "invalid approval"} {
 		t.Run(change, func(t *testing.T) {
 			f := start(t)
 			key, _ := f.pair(t, "phone")
@@ -205,28 +226,25 @@ func TestTamperedBindingBlocksNewHandshakesAndExistingStreams(t *testing.T) {
 			db, err := sql.Open("sqlite", f.path)
 			check(t, err)
 			defer db.Close()
-			if change == "replace SPKI and hash" {
+			switch change {
+			case "replace SPKI and hash":
 				key, err = crypto.NewIdentity()
 				check(t, err)
 				_, err = db.Exec("UPDATE devices SET public_spki=?,fingerprint=?", key.SPKI(), key.Fingerprint())
-			} else {
+			case "corrupt seal":
 				_, err = db.Exec("UPDATE devices SET sealed_secret=zeroblob(80)")
+			case "machine scope":
+				sealed := storetest.MachineSeal(t, "pair/pc/"+pin+"/phone/"+key.Fingerprint())
+				_, err = db.Exec("UPDATE devices SET sealed_secret=?", sealed)
+			case "missing approval":
+				_, err = db.Exec("UPDATE devices SET approval=''")
+			case "invalid approval":
+				_, err = db.Exec("UPDATE devices SET approval=?", key.Sign(nil))
 			}
 			check(t, err)
 			changed, err := ClientTLSConfig(key, pin)
 			check(t, err)
-			// A TLS 1.3 client may finish its side before the server verifies
-			// the client certificate. No HTTP/2 SETTINGS may follow.
-			raw, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", f.addr, changed.Clone())
-			if err == nil {
-				defer raw.Close()
-				check(t, raw.SetReadDeadline(time.Now().Add(3*time.Second)))
-				n, err := raw.Read(make([]byte, 9))
-				var timeout net.Error
-				if n != 0 || err == nil || (errors.As(err, &timeout) && timeout.Timeout()) {
-					t.Fatal("server failed to reject during handshake", n, err)
-				}
-			}
+			f.expectRejectedHandshake(t, changed)
 			f.expectDenied(t, client(t, changed))
 			f.expectDenied(t, existing)
 		})

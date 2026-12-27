@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"connect/daemon/internal/crypto"
+	"connect/daemon/internal/store/storetest"
 )
 
 func TestBindingsAndStorageIntegrity(t *testing.T) {
@@ -41,6 +42,10 @@ func TestBindingsAndStorageIntegrity(t *testing.T) {
 	if err := s.RevokeDevice("a"); err != nil {
 		t.Fatal(err)
 	}
+	var cleared bool
+	if err := s.db.QueryRow("SELECT sealed_secret IS NULL AND approval='' FROM devices WHERE device_id='a'").Scan(&cleared); err != nil || !cleared {
+		t.Fatal("revocation left approval material in the row", err)
+	}
 	if err := s.Pair("c", a.SPKI(), secret(), time.Now()); err == nil {
 		t.Fatal("reused revoked pin")
 	}
@@ -62,7 +67,7 @@ func TestBindingsAndStorageIntegrity(t *testing.T) {
 }
 
 func TestEveryPeerLookupAuthenticatesSealedBinding(t *testing.T) {
-	for _, change := range []string{"replace SPKI and hash", "corrupt seal", "rename device"} {
+	for _, change := range []string{"replace SPKI and hash", "corrupt seal", "rename device", "machine scope", "missing approval", "invalid approval"} {
 		t.Run(change, func(t *testing.T) {
 			s, err := Open(filepath.Join(t.TempDir(), "peer.db"), "pc")
 			if err != nil {
@@ -83,6 +88,13 @@ func TestEveryPeerLookupAuthenticatesSealedBinding(t *testing.T) {
 			case "rename device":
 				id = "other"
 				_, err = s.db.Exec("UPDATE devices SET device_id=?", id)
+			case "machine scope":
+				sealed := storetest.MachineSeal(t, s.purpose(id, peer.Fingerprint()))
+				_, err = s.db.Exec("UPDATE devices SET sealed_secret=?", sealed)
+			case "missing approval":
+				_, err = s.db.Exec("UPDATE devices SET approval=''")
+			case "invalid approval":
+				_, err = s.db.Exec("UPDATE devices SET approval=?", peer.Sign(nil))
 			}
 			if err != nil {
 				t.Fatal(err)

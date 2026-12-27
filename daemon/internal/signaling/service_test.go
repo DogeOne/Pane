@@ -13,6 +13,7 @@ import (
 
 	"connect/daemon/internal/crypto"
 	"connect/daemon/internal/store"
+	"connect/daemon/internal/store/storetest"
 )
 
 func check(t *testing.T, err error) {
@@ -113,6 +114,7 @@ func (f *fixture) answerContent(t *testing.T, o SignedSignal) Content {
 
 func (f *fixture) candidateContent(t *testing.T, o, a SignedSignal) Content {
 	c := f.base("candidate")
+	c.DTLSFingerprints = o.Content.DTLSFingerprints
 	c.OfferDigest, c.AnswerDigest = digest(t, o), digest(t, a)
 	c.OfferNonce, c.AnswerNonce = o.Content.OfferNonce, a.Content.AnswerNonce
 	c.Candidate = "candidate:9 1 udp 1234 192.0.2.4 12345 typ host"
@@ -389,23 +391,34 @@ func (f *fixture) editPC(t *testing.T, stmt string, args ...any) {
 }
 
 func TestSignalRejectsTamperedBinding(t *testing.T) {
-	for _, change := range []string{"replace SPKI and hash", "corrupt seal"} {
+	for _, change := range []string{"replace SPKI and hash", "corrupt seal", "machine scope", "missing approval", "invalid approval"} {
 		t.Run(change, func(t *testing.T) {
 			f := setup(t)
 			o := send(t, f.phone, f.pc, f.offerContent())
 			send(t, f.pc, f.phone, f.answerContent(t, o))
 			signer := f.phone
-			if change == "replace SPKI and hash" {
+			switch change {
+			case "replace SPKI and hash":
 				signer = f.open(t, "replacement")
 				key := signer.db.Identity()
 				f.editPC(t, "UPDATE devices SET public_spki=?,fingerprint=?", key.SPKI(), key.Fingerprint())
-			} else {
+			case "corrupt seal":
 				f.editPC(t, "UPDATE devices SET sealed_secret=zeroblob(80)")
+			case "machine scope":
+				purpose := "pair/pc/" + f.pc.db.Identity().Fingerprint() + "/phone/" + f.phone.db.Identity().Fingerprint()
+				f.editPC(t, "UPDATE devices SET sealed_secret=?", storetest.MachineSeal(t, purpose))
+			case "missing approval":
+				f.editPC(t, "UPDATE devices SET approval=''")
+			case "invalid approval":
+				f.editPC(t, "UPDATE devices SET approval=?", f.phone.db.Identity().Sign(nil))
 			}
 			c := f.offerContent()
 			c.SessionID = "new"
 			if _, err := f.pc.Verify("phone", wire(t, signed(t, signer, c))); !errors.Is(err, crypto.ErrProtection) {
 				t.Errorf("received signed offer: %v", err)
+			}
+			if seen, err := f.pc.db.Seen("phone", c.Nonce, f.now); err != nil || seen {
+				t.Errorf("invalid approval consumed a nonce: %v", err)
 			}
 			if err := f.pc.VerifyHandshakeDTLSFingerprint("session", Initiator, f.offerDER); !errors.Is(err, crypto.ErrProtection) {
 				t.Errorf("DTLS: %v", err)

@@ -2,9 +2,12 @@ package signaling
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"maps"
+	"net/mail"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -61,12 +64,15 @@ func fingerprint(attribute string) (string, error) {
 type mediaSection struct {
 	kind, protocol, mid string
 	rejected            bool
+	bundleOnly          bool
+	bundleTag           string // First MID in this section's group, empty for independent media.
 }
 
 type sdpBinding struct {
 	declared  pins           // The complete signed set, also required on candidates.
 	effective pins           // The common set actually offered for DTLS.
 	media     []mediaSection // Indexed by the original m-line order, including rejections.
+	bundles   [][]int        // Media indices in each group's preference order.
 }
 
 // RFC 8866 sections 5 and 9 specify the field order. Connect requires at
@@ -78,7 +84,58 @@ var (
 	origin     = regexp.MustCompile(`^[^\x00-\x20\x7f]+ [0-9]+ [0-9]+ (.+)$`)
 	timing     = regexp.MustCompile(`^(0|[1-9][0-9]{9,}) (0|[1-9][0-9]{9,})$`)
 	hostname   = regexp.MustCompile(`^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*\.?$`)
+	digits     = regexp.MustCompile("^[0-9]+$")
+	repeatTime = regexp.MustCompile("^[1-9][0-9]*[dhms]?( [0-9]+[dhms]?){2,}$")
+	zone       = regexp.MustCompile("^[1-9][0-9]{9,} -?[0-9]+[dhms]?( [1-9][0-9]{9,} -?[0-9]+[dhms]?)*$")
+	phone      = regexp.MustCompile(`^(\+?[0-9][ 0-9-]+( *\([^()<>]+\))?|[^()<>]+<\+?[0-9][ 0-9-]+>)$`)
+	uriChars   = regexp.MustCompile(`^([a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=-]|%[a-fA-F0-9]{2})+$`)
 )
+
+func validURI(value string) bool {
+	// RFC 3986 URI references can be relative. net/url also accepts raw
+	// spaces and malformed escapes in a query, so check the octets first.
+	if !uriChars.MatchString(value) || strings.Count(value, "#") > 1 {
+		return false
+	}
+	_, err := url.Parse(value)
+	return err == nil
+}
+
+// RFC 8866 section 9. Free-form text (s= and i=) is covered by the line
+// check. A repeat needs a positive interval, duration and at least one offset.
+func validOptionalField(field byte, value string) bool {
+	switch field {
+	case 'u':
+		return validURI(value)
+	case 'e':
+		_, err := mail.ParseAddress(value)
+		return err == nil
+	case 'p':
+		return phone.MatchString(value)
+	case 'b':
+		kind, amount, ok := strings.Cut(value, ":")
+		return ok && token.MatchString(kind) && digits.MatchString(amount)
+	case 'r':
+		return repeatTime.MatchString(value)
+	case 'z':
+		return zone.MatchString(value)
+	case 'k':
+		// Legacy key syntax only. Never use this field for key material.
+		method, key, _ := strings.Cut(value, ":")
+		switch method {
+		case "prompt":
+			return value == "prompt"
+		case "clear":
+			return key != ""
+		case "base64":
+			_, err := base64.StdEncoding.Strict().DecodeString(key)
+			return key != "" && err == nil
+		case "uri":
+			return validURI(key)
+		}
+	}
+	return false
+}
 
 func validAddress(value string) bool {
 	fields := strings.Split(value, " ")
@@ -126,6 +183,7 @@ type sdpScope struct {
 	mediaSection
 	connected bool
 	pins      pins
+	groups    [][]string // Session level only. Resolve MIDs after parsing the m-lines.
 }
 
 func (s *sdpScope) attribute(value string, all pins) error {
@@ -134,6 +192,27 @@ func (s *sdpScope) attribute(value string, all pins) error {
 		return ErrSDP
 	}
 	switch strings.ToLower(name) {
+	case "group":
+		if name != "group" || s.kind != "" {
+			return ErrSDP
+		}
+		fields := strings.Split(arg, " ")
+		for _, field := range fields {
+			if !token.MatchString(field) {
+				return ErrSDP
+			}
+		}
+		if fields[0] == "BUNDLE" {
+			if len(fields) < 2 {
+				return ErrSDP
+			}
+			s.groups = append(s.groups, fields[1:])
+		}
+	case "bundle-only":
+		if name != "bundle-only" || hasValue || s.kind == "" || s.bundleOnly || !s.rejected {
+			return ErrSDP
+		}
+		s.bundleOnly = true
 	case "mid":
 		if name != "mid" || s.kind == "" || s.mid != "" || !token.MatchString(arg) {
 			return ErrSDP
@@ -159,7 +238,7 @@ func (s *sdpScope) attribute(value string, all pins) error {
 	return nil
 }
 
-func checkSDP(sdp string, want pins) (*sdpBinding, error) {
+func checkSDP(sdp string, want pins, kind string) (*sdpBinding, error) {
 	var session sdpScope
 	var media []sdpScope
 	current := &session
@@ -191,6 +270,10 @@ func checkSDP(sdp string, want pins) (*sdpBinding, error) {
 			if !timing.MatchString(value) {
 				return nil, ErrSDP
 			}
+		case 'u', 'e', 'p', 'b', 'r', 'z', 'k':
+			if !validOptionalField(line[0], value) {
+				return nil, ErrSDP
+			}
 		case 'm':
 			m, err := parseMedia(value)
 			if err != nil {
@@ -210,26 +293,44 @@ func checkSDP(sdp string, want pins) (*sdpBinding, error) {
 	if !maps.Equal(all, want) {
 		return nil, ErrFingerprint
 	}
+	return session.bindMedia(media, want, kind)
+}
+
+func (session *sdpScope) bindMedia(media []sdpScope, want pins, kind string) (*sdpBinding, error) {
 	binding := &sdpBinding{declared: want}
-	mids := make(map[string]bool)
-	inherited := false
-	for _, m := range media {
-		if (!session.connected && !m.connected) || mids[m.mid] {
+	mids := make(map[string]int)
+	for i, m := range media {
+		if !session.connected && !m.connected {
 			return nil, ErrSDP
 		}
 		// A section without a MID cannot be the target of a v1 candidate.
 		if m.mid != "" {
-			mids[m.mid] = true
+			if _, exists := mids[m.mid]; exists {
+				return nil, ErrSDP
+			}
+			mids[m.mid] = i
 		}
 		binding.media = append(binding.media, m.mediaSection)
+	}
+	if err := binding.bindGroups(session.groups, mids, kind == "offer"); err != nil {
+		return nil, err
+	}
+	inherited := false
+	for i, m := range binding.media {
 		if m.rejected {
 			continue
 		}
 		// RFC 8122 section 5: media pins replace session defaults. Our
 		// session-level DTLS gate requires agreement across active media
 		// (RFC 9429 section 5.2.1), never the union of unrelated pins.
-		effective := m.pins
+		effective := media[i].pins
 		if len(effective) == 0 {
+			// The tag is itself checked as an active transport, including
+			// its media override. Do not apply a different session default
+			// to members that share it (RFC 9143 section 7.1.3).
+			if m.bundleTag != "" && m.bundleTag != m.mid && (kind == "answer" || m.bundleOnly) {
+				continue
+			}
 			// Compare the shared default only once, even with many m-lines.
 			if inherited {
 				continue
@@ -248,6 +349,31 @@ func checkSDP(sdp string, want pins) (*sdpBinding, error) {
 	return binding, nil
 }
 
+func (b *sdpBinding) bindGroups(groups [][]string, mids map[string]int, offer bool) error {
+	for _, group := range groups {
+		tag, ok := mids[group[0]]
+		if !ok || b.media[tag].rejected {
+			return ErrSDP
+		}
+		indices := make([]int, len(group))
+		for j, mid := range group {
+			i, ok := mids[mid]
+			if !ok || b.media[i].bundleTag != "" {
+				return ErrSDP
+			}
+			b.media[i].bundleTag = b.media[tag].mid
+			// RFC 9143 sections 6 and 7.2. Only a grouped bundle-only
+			// offer can negotiate a zero-port section. Answers cannot.
+			if offer && b.media[i].bundleOnly {
+				b.media[i].rejected = false
+			}
+			indices[j] = i
+		}
+		b.bundles = append(b.bundles, indices)
+	}
+	return nil
+}
+
 // Matching m-lines preserve the negotiated indices. The answer can reject
 // a section but cannot activate one that the offer already rejected.
 func (a *sdpBinding) answers(o *sdpBinding) bool {
@@ -257,6 +383,34 @@ func (a *sdpBinding) answers(o *sdpBinding) bool {
 	for i, answer := range a.media {
 		offer := o.media[i]
 		if answer.mid != offer.mid || answer.kind != offer.kind || answer.protocol != offer.protocol || (offer.rejected && !answer.rejected) {
+			return false
+		}
+		if answer.bundleTag != "" && offer.bundleTag == "" {
+			return false
+		}
+		if offer.bundleOnly && !answer.rejected && answer.bundleTag == "" {
+			return false
+		}
+	}
+	// RFC 9143 sections 7.3.1 and 7.4. An answer can keep a subset of
+	// each group. Its tag must be the first retained nonzero-port MID in
+	// offer preference order, which can differ from m-line order.
+	for _, group := range o.bundles {
+		var selected, expected string
+		for _, i := range group {
+			member := a.media[i]
+			if member.rejected || member.bundleTag == "" {
+				continue
+			}
+			if selected != "" && selected != member.bundleTag {
+				return false
+			}
+			selected = member.bundleTag
+			if expected == "" && !o.media[i].bundleOnly {
+				expected = member.mid
+			}
+		}
+		if selected != expected {
 			return false
 		}
 	}

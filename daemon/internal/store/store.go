@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS local_identity (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS devices (
     device_id TEXT PRIMARY KEY, public_spki BLOB NOT NULL UNIQUE,
-    fingerprint TEXT NOT NULL UNIQUE, sealed_secret BLOB,
+    fingerprint TEXT NOT NULL UNIQUE, sealed_secret BLOB, approval TEXT NOT NULL DEFAULT '',
     paired_at INTEGER NOT NULL, revoked_at INTEGER, status TEXT NOT NULL,
     CHECK ((status='active' AND revoked_at IS NULL AND sealed_secret IS NOT NULL) OR
            (status='revoked' AND revoked_at IS NOT NULL AND sealed_secret IS NULL))
@@ -60,6 +60,10 @@ func Open(path, localID string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	anchor, err := prepareAnchor(abs)
+	if err != nil {
+		return nil, err
+	}
 	file := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(abs)}
 	db, err := sql.Open("sqlite", file.String()+"?_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_txlock=immediate")
 	if err != nil {
@@ -67,14 +71,14 @@ func Open(path, localID string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, localID: localID, live: make(map[string]map[*subscription]struct{})}
-	if err := s.initialize(); err != nil {
+	if err := s.initialize(anchor); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) initialize() error {
+func (s *Store) initialize(anchor trustAnchor) error {
 	var mode string
 	if err := s.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
 		return err
@@ -112,13 +116,16 @@ func (s *Store) initialize() error {
 		if err != nil {
 			return err
 		}
+		if err := anchor.create(s.localID, s.identity.SPKI()); err != nil {
+			return err
+		}
 		_, err = tx.Exec("INSERT INTO local_identity VALUES(1,?,?,?)", s.localID, s.identity.SPKI(), sealed)
 	case err != nil:
 		return err
 	case id != s.localID:
 		return crypto.ErrIdentity
 	default:
-		s.identity, err = crypto.OpenIdentity(id, public, sealed)
+		s.identity, err = anchor.load(id, public, sealed)
 	}
 	if err != nil {
 		return err
@@ -150,6 +157,20 @@ func (s *Store) purpose(id, fingerprint string) string {
 	return "pair/" + s.localID + "/" + s.identity.Fingerprint() + "/" + id + "/" + fingerprint
 }
 
+// The seal protects confidentiality. Only the anchored host can authorize
+// this exact ciphertext and peer, even if DPAPI can decrypt other scopes.
+func (s *Store) approvalPayload(id, fingerprint string, sealed []byte) ([]byte, error) {
+	data, err := crypto.Canonical(map[string]string{
+		"hostDeviceId": s.localID, "hostSPKIHash": s.identity.Fingerprint(),
+		"peerDeviceId": id, "peerSPKIHash": fingerprint,
+		"sealedPairingSecretHash": crypto.SHA256(sealed),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte("connect/v1/store/approval\x00"), data...), nil
+}
+
 // Pair inserts a fresh binding after local approval. Never replace a pin or
 // reactivate a tombstone, even if the old key is presented under another ID.
 func (s *Store) Pair(id string, spki, secret []byte, now time.Time) error {
@@ -167,8 +188,12 @@ func (s *Store) Pair(id string, spki, secret []byte, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`INSERT INTO devices(device_id,public_spki,fingerprint,sealed_secret,paired_at,status)
-        VALUES(?,?,?,?,?,'active')`, id, spki, fingerprint, sealed, now.UnixNano())
+	data, err := s.approvalPayload(id, fingerprint, sealed)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO devices(device_id,public_spki,fingerprint,sealed_secret,approval,paired_at,status)
+        VALUES(?,?,?,?,?,?,'active')`, id, spki, fingerprint, sealed, s.identity.Sign(data), now.UnixNano())
 	if err == nil {
 		s.peerRevision.Add(1)
 	}
@@ -180,14 +205,15 @@ func (s *Store) Pair(id string, spki, secret []byte, now time.Time) error {
 func (s *Store) PeerRevision() uint64 { return s.peerRevision.Load() }
 
 const active = " status='active' AND revoked_at IS NULL "
-const peerSelect = "SELECT device_id,public_spki,fingerprint,sealed_secret FROM devices WHERE " + active
+const peerSelect = "SELECT device_id,public_spki,fingerprint,sealed_secret,approval FROM devices WHERE " + active
 
-// Read all fields in one SQLite snapshot. The DPAPI purpose binds both
-// identities and both IDs. A matching hash in an untrusted row is insufficient.
+// Check approval and DPAPI against the same SQLite snapshot. Neither the
+// database nor a successful unseal is by itself evidence of local approval.
 func (s *Store) readBinding(row *sql.Row) (Peer, []byte, error) {
 	var p Peer
 	var sealed []byte
-	err := row.Scan(&p.ID, &p.SPKI, &p.Fingerprint, &sealed)
+	var approval string
+	err := row.Scan(&p.ID, &p.SPKI, &p.Fingerprint, &sealed, &approval)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Peer{}, nil, ErrInactive
 	}
@@ -199,6 +225,10 @@ func (s *Store) readBinding(row *sql.Row) (Peer, []byte, error) {
 	}
 	if _, err = crypto.ParseIdentity(p.SPKI); err != nil {
 		return Peer{}, nil, err
+	}
+	data, err := s.approvalPayload(p.ID, p.Fingerprint, sealed)
+	if err != nil || !crypto.Verify(s.identity.SPKI(), data, approval) {
+		return Peer{}, nil, crypto.ErrProtection
 	}
 	secret, err := crypto.Unseal(s.purpose(p.ID, p.Fingerprint), sealed)
 	if err != nil || len(secret) != 32 {
@@ -273,7 +303,7 @@ func (s *Store) Track(id string, stop func()) (release func(), err error) {
 func (s *Store) RevokeDevice(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec("UPDATE devices SET status='revoked', revoked_at=?, sealed_secret=NULL WHERE "+active+"AND device_id=?", time.Now().UnixNano(), id)
+	res, err := s.db.Exec("UPDATE devices SET status='revoked', revoked_at=?, sealed_secret=NULL, approval='' WHERE "+active+"AND device_id=?", time.Now().UnixNano(), id)
 	if err != nil {
 		return err
 	}

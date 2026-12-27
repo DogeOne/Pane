@@ -128,7 +128,12 @@ func (s *Service) accept(sig SignedSignal, peer string) error {
 			return ErrSession
 		}
 		if c.Kind == "answer" {
-			if n.answer.sender != "" || c.RecipientDeviceID != n.offer.sender || !binding.answers(n.offer.binding) {
+			if n.answer.sender != "" || c.RecipientDeviceID != n.offer.sender {
+				return ErrSession
+			}
+			// Fingerprint inheritance is valid only within a group that
+			// both descriptions negotiated. Check it before RecordNonce.
+			if !binding.answers(n.offer.binding) {
 				return ErrSession
 			}
 			n.answer = description{c.SenderDeviceID, c.AnswerNonce, digest, binding}
