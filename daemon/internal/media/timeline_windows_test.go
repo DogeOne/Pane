@@ -112,6 +112,72 @@ func TestPrerollSeeks(t *testing.T) {
 	}
 }
 
+func TestFirstFrameOffsets(t *testing.T) {
+	for _, name := range []string{"delayed.mp4", "vfr.mp4"} {
+		t.Run(name, func(t *testing.T) {
+			b := newBench(t, func(t *testing.T, dir string) string {
+				args := []string{"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=5",
+					"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5"}
+				if name == "delayed.mp4" {
+					args = append([]string{"-itsoffset", "0.64"}, args...)
+					args = append(args, "-t", "5")
+				} else {
+					// Frame 24 spans 960..1960 ms across the missing frames.
+					args = append(args, "-vf", "select='not(between(n,25,48))'")
+				}
+				tool(t, "ffmpeg", append(args, "-fps_mode:v", "vfr", "-c:v", "libx264",
+					"-preset", "ultrafast", "-g", "25", "-sc_threshold", "0", "-c:a", "aac", filepath.Join(dir, name))...)
+				return name
+			}, Config{DisableHardware: true})
+			info, err := b.Inspect(t.Context(), b.src)
+			must(t, err)
+			start, _ := millis(info.Video.StartTime)
+			if info.DurationMs != 5000 || name == "delayed.mp4" && start-info.StartMs != 640 || name == "vfr.mp4" && !info.VFR {
+				t.Fatalf("unexpected fixture %+v", info)
+			}
+			for _, target := range []int64{0, 1250, 2000} {
+				for _, delivery := range []Delivery{FMP4(), HLS()} {
+					req := request(b.src, target)
+					req.Delivery = delivery
+					c := captureStream(t, b, req)
+					tracks := measure(t, c.data, c.ext).Streams
+					video, vOK := millis(tracks[0].StartTime)
+					audio, aOK := millis(tracks[1].StartTime)
+					if !vOK || !aOK {
+						t.Fatal("missing track PTS")
+					}
+					if c.ext == "ts" {
+						video -= 1000
+						audio -= 1000
+					}
+					want := max(0, start-info.StartMs-target)
+					if name == "vfr.mp4" && target == 1250 {
+						want = 1960 - target
+					}
+					closeMS(t, video, want, 40)
+					closeMS(t, audio, 0, 30)
+					t.Logf("%s target=%d first video/audio=%d/%d ms, EOS=%d", c.ext, target, video, audio, c.timeline.WindowEnd)
+				}
+			}
+		})
+	}
+}
+
+func TestFirstFrameAfterInputSeek(t *testing.T) {
+	s := session{inputStart: 1000, req: StartPlayback{Target: 3000}, info: Info{StartMs: 30000, Video: Track{StartTime: "33.640", Rate: "25/1"}}}
+	if !s.validFirst(640) || s.validFirst(1161) {
+		t.Fatal("lost distinction between source offset and missed GOP")
+	}
+	s.inputStart = 0
+	if !s.validFirst(1161) || s.validFirst(-1) {
+		t.Fatal("full decode rejected a valid held-frame gap or accepted a negative timestamp")
+	}
+	s.encoder = "copy"
+	if !s.validFirst(0) || s.validFirst(640) {
+		t.Fatal("copy requires exact alignment")
+	}
+}
+
 func TestAudioTail(t *testing.T) {
 	b := newBench(t, shortMovie("mp4", false, 3, 5), Config{DisableHardware: true})
 	for _, delivery := range []Delivery{FMP4(), HLS()} {

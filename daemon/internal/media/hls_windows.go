@@ -111,7 +111,7 @@ func (s *session) hls(before, after []string) (err error) {
 		"-segment_format_options", "mpegts_copyts=1:avoid_negative_ts=disabled:pes_payload_size=0",
 		"-initial_offset", "1", "-avoid_negative_ts", "disabled", "-segment_list", "pipe:1", "-segment_list_type", "csv",
 		filepath.Join(dir, "part%d.ts"))
-	s.hlsWindow = hlsWindow{data: make(map[string][]byte), consumed: make(map[string]bool)}
+	s.hlsWindow = hlsWindow{data: make(map[string][]byte), consumed: make(map[string]bool), reading: make(map[string]int)}
 	gated := pacedInput{s.src.reader, s}
 	return e.feed(s.ctx, s.src, gated, "ffmpeg", before, after, func(r io.Reader) error {
 		scanner := bufio.NewScanner(r)
@@ -152,15 +152,30 @@ func (s *session) hls(before, after []string) (err error) {
 	})
 }
 
-// Window fields are protected by session.mu. A segment becomes eligible
-// for eviction only after a successful GET. IDs never depend on slice length.
+// Window fields are protected by session.mu. Only completed GETs and
+// segments skipped by the playhead are eligible for eviction.
 type hlsWindow struct {
 	ready     []ReadySegment
 	data      map[string][]byte
 	consumed  map[string]bool
+	reading   map[string]int
 	liveBytes int
 	nextID    uint64
 	blocked   chan struct{}
+}
+
+func (w *hlsWindow) wakeProducerLocked() {
+	if w.blocked != nil {
+		close(w.blocked)
+		w.blocked = nil
+	}
+}
+
+// SegmentStart is the start of the segment covering the last accepted
+// playhead. Re-evaluate on every wake, including after a rewind.
+func (s *session) evictableLocked(part ReadySegment) bool {
+	id := part.SegmentID
+	return s.reading[id] == 0 && (s.consumed[id] || part.Start < s.timeline.SegmentStart)
 }
 
 type pacedInput struct {
@@ -207,11 +222,11 @@ func (s *session) appendHLS(data []byte, start, end int64) error {
 		live := s.liveBytes + len(data)
 		drop := 0
 		for live > limit || len(s.ready)-drop >= 4096 {
-			id := s.ready[drop].SegmentID
-			if !s.consumed[id] {
+			part := s.ready[drop]
+			if !s.evictableLocked(part) {
 				break
 			}
-			live -= len(s.data[id])
+			live -= len(s.data[part.SegmentID])
 			drop++
 		}
 		if live <= limit && len(s.ready)-drop < 4096 {
@@ -281,22 +296,26 @@ var ErrNotReady = errors.New("segment not in the ready playlist")
 func (s *session) get(ctx context.Context, id string) (HLSSegment, error) {
 	s.mu.Lock()
 	data, ok := s.data[id]
-	s.mu.Unlock()
 	if !ok {
+		s.mu.Unlock()
 		return HLSSegment{}, ErrNotReady
 	}
+	s.reading[id]++
+	s.mu.Unlock()
 	out := HLSSegment{"hls_segment", s.id, id, crypto.Encode(data)}
-	if err := s.check(ctx); err != nil {
-		return HLSSegment{}, err
-	}
+	err := s.check(ctx)
 	s.mu.Lock()
-	if _, present := s.data[id]; present {
+	if err == nil {
 		s.consumed[id] = true
-		if s.blocked != nil {
-			close(s.blocked)
-			s.blocked = nil
-		}
+	}
+	s.reading[id]--
+	if s.reading[id] == 0 {
+		delete(s.reading, id)
+		s.wakeProducerLocked()
 	}
 	s.mu.Unlock()
+	if err != nil {
+		return HLSSegment{}, err
+	}
 	return out, context.Cause(s.ctx)
 }

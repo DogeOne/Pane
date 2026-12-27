@@ -98,7 +98,14 @@ func (s *session) validFirst(start int64) bool {
 	if s.encoder == "copy" {
 		return start == 0
 	}
-	return start >= 0 && start <= max(100, 2*s.frameMs())
+	// A full decode can legitimately have an audio lead or a held VFR
+	// frame spanning the trim. Only an input seek can miss a prior GOP.
+	if start < 0 {
+		return false
+	}
+	videoStart, _ := millis(s.info.Video.StartTime)
+	expected := max(0, videoStart-s.info.StartMs-s.req.Target)
+	return s.inputStart == 0 || start <= expected+max(100, 2*s.frameMs())
 }
 
 func (s *session) encode(t selection, encoder string) error {
@@ -136,6 +143,7 @@ func (s *session) encode(t selection, encoder string) error {
 }
 
 func (s *session) attempt(t selection, early int64, pad bool) error {
+	s.inputStart = early
 	before := []string{"-nostdin"}
 	if early > 0 {
 		before = append(before, "-ss", seconds(early))

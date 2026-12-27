@@ -40,6 +40,8 @@ type Engine struct {
 	slots    chan struct{}
 	probing  chan struct{}
 	hardware *Encoders
+	pinsMu   sync.Mutex
+	pins     map[grantKey]*source
 	// Test observers only see resource identities, never URLs or command lines.
 	observeProcess  func(string, uint32)
 	observeListener func(string)
@@ -55,7 +57,8 @@ func New(r *files.Registry, c Config) *Engine {
 	if c.IdleTimeout <= 0 {
 		c.IdleTimeout = 30 * time.Second
 	}
-	return &Engine{registry: r, config: c, slots: make(chan struct{}, c.MaxConcurrent), probing: make(chan struct{}, 1)}
+	return &Engine{registry: r, config: c, pins: make(map[grantKey]*source),
+		slots: make(chan struct{}, c.MaxConcurrent), probing: make(chan struct{}, 1)}
 }
 
 // Client is local negotiation state. Missing capability or bandwidth evidence
@@ -66,29 +69,33 @@ type Client struct {
 }
 
 type Peer struct {
-	engine     *Engine
-	device     string
-	client     Client
-	ctx        context.Context
-	cancel     context.CancelFunc
-	mu         sync.Mutex
-	wg         sync.WaitGroup
-	calls      map[string]context.CancelFunc
-	startOrder uint64
-	preparing  map[*pendingStart]struct{}
-	sessions   map[string]*session // keyed by the connection-local playback ID
-	pinsMu     sync.Mutex
-	pins       map[string]*source
-	aborts     chan Abort
+	engine      *Engine
+	device      string
+	client      Client
+	ctx         context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex
+	wg          sync.WaitGroup
+	calls       map[string]context.CancelFunc
+	startOrder  uint64
+	latestOrder map[string]uint64
+	preparing   map[*pendingStart]struct{}
+	sessions    map[string]*session // keyed by the connection-local playback ID
+	aborts      chan Abort
 }
 
-// Connect binds the pin and session lifetime to a connection, not to the
-// first HTTP request. Close waits for running jobs and all their I/O.
+// Connect scopes playback and individual requests to this connection. A
+// device may have several live peers using the same registry grant.
 func (e *Engine) Connect(connection context.Context, device string, client Client) *Peer {
 	ctx, cancel := context.WithCancel(connection)
-	return &Peer{engine: e, device: device, client: client, ctx: ctx, cancel: cancel,
+	p := &Peer{engine: e, device: device, client: client, ctx: ctx, cancel: cancel,
 		calls: make(map[string]context.CancelFunc), sessions: make(map[string]*session), preparing: make(map[*pendingStart]struct{}),
-		pins: make(map[string]*source), aborts: make(chan Abort, 64)}
+		latestOrder: make(map[string]uint64), aborts: make(chan Abort, 64)}
+	p.wg.Go(func() {
+		<-ctx.Done()
+		p.releaseGrants()
+	})
+	return p
 }
 
 func (p *Peer) Close() {
@@ -138,29 +145,46 @@ func (p *Peer) begin(ctx context.Context, id string) (context.Context, func(), e
 func (p *Peer) Cancel(id string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	for prep := range p.preparing {
+		if prep.requestID == id {
+			prep.stop(ErrClosed)
+		}
+	}
 	if cancel := p.calls[id]; cancel != nil {
 		cancel()
 	}
 	for _, s := range p.sessions {
 		if s.requestID == id {
+			s.terminal = true
 			s.cancel(context.Canceled)
 		}
 	}
 }
 
-type source struct {
-	// reader, ctx and err are published together by closing ready.
-	reader *files.VerifiedReader
-	ctx    context.Context
-	err    error
-	ready  chan struct{}
-	// Protected by Peer.pinsMu. A Stop requests release after the last user.
-	users            int
-	release, retired bool
+type grantKey struct{ device, id string }
+
+// A peer keeps an idle reference across ordinary range reads. A terminal
+// release drops it once all concurrent requests and players have drained.
+type grantOwner struct {
+	users   int
+	release bool
 }
 
-// A grant has a single opener independent of any requesting context. Never
-// hold the map lock over filesystem operations or while waiting for that pin.
+type source struct {
+	key         grantKey
+	ctx         context.Context
+	cancel      context.CancelCauseFunc
+	ready, done chan struct{}
+	// Published together on ready. Only the engine closes the grant.
+	reader *files.VerifiedReader
+	err    error
+	// Protected by Engine.pinsMu.
+	owners  map[*Peer]*grantOwner
+	retired bool
+}
+
+// The files registry shares a single writer-excluding pin per device and
+// file ID. Its lifetime cannot be tied to the peer that happened to open it.
 func (p *Peer) pin(ctx context.Context, ref Source) (*source, error) {
 	if !crypto.ValidID(ref.FileID) || ref.Version.Size < 0 {
 		return nil, crypto.ErrWire
@@ -168,19 +192,30 @@ func (p *Peer) pin(ctx context.Context, ref Source) (*source, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
-	p.pinsMu.Lock()
-	src := p.pins[ref.FileID]
+	e := p.engine
+	key := grantKey{p.device, ref.FileID}
+	e.pinsMu.Lock()
+	if p.ctx.Err() != nil {
+		e.pinsMu.Unlock()
+		return nil, context.Canceled
+	}
+	src := e.pins[key]
 	if src == nil {
-		src = &source{ready: make(chan struct{})}
-		p.pins[ref.FileID] = src
-		p.wg.Go(func() { p.openSource(ref, src) })
+		life, cancel := context.WithCancelCause(context.Background())
+		src = &source{key: key, ctx: life, cancel: cancel, ready: make(chan struct{}),
+			done: make(chan struct{}), owners: make(map[*Peer]*grantOwner)}
+		e.pins[key] = src
+		go e.openSource(src, ref.Version)
 	}
 	if src.retired {
-		p.pinsMu.Unlock()
+		e.pinsMu.Unlock()
 		return nil, files.VersionMismatch
 	}
-	src.users++
-	p.pinsMu.Unlock()
+	if src.owners[p] == nil {
+		src.owners[p] = &grantOwner{}
+	}
+	src.owners[p].users++
+	e.pinsMu.Unlock()
 
 	var err error
 	select {
@@ -193,57 +228,84 @@ func (p *Peer) pin(ctx context.Context, ref Source) (*source, error) {
 		case src.err != nil:
 			err = src.err
 		case src.reader.Version() != ref.Version:
-			_ = src.reader.Close()
+			_ = src.reader.Close() // invalidate every peer on this grant
 			err = files.VersionMismatch
 		default:
 			err = src.check(ctx)
 		}
 	}
 	if err != nil {
-		p.unpin(ref.FileID, src, context.Cause(ctx) == ErrClosed)
+		p.unpin(src, context.Cause(ctx) == ErrClosed)
 		return nil, err
 	}
 	return src, nil
 }
 
-func (p *Peer) unpin(id string, src *source, terminal bool) {
-	p.pinsMu.Lock()
-	src.users--
-	src.release = src.release || terminal
-	closePin := src.users == 0 && src.release && p.pins[id] == src
-	if closePin {
-		src.retired = true
-		// Leave this entry installed until its handle is actually closed.
-		// A concurrent request cannot open a second pin for a retiring ID.
+// Called with pinsMu. Keep a retiring grant in the map through actual
+// handle closure. Never wait for a share check or reader while locked.
+func (p *Peer) releaseLocked(src *source) bool {
+	owner := src.owners[p]
+	if owner == nil || !owner.release || owner.users != 0 {
+		return false
 	}
-	p.pinsMu.Unlock()
-	if closePin {
-		// Only a terminal Stop can request release while authorization
-		// itself is pending. Individual waiters never wait here on Cancel.
-		<-src.ready
-		if src.reader != nil {
-			_ = src.reader.Close()
-		}
+	delete(src.owners, p)
+	if len(src.owners) != 0 || p.engine.pins[src.key] != src {
+		return false
+	}
+	src.retired = true
+	src.cancel(ErrClosed)
+	return true
+}
+
+func (p *Peer) unpin(src *source, terminal bool) {
+	e := p.engine
+	e.pinsMu.Lock()
+	owner := src.owners[p]
+	owner.users--
+	owner.release = owner.release || terminal
+	closing := p.releaseLocked(src)
+	e.pinsMu.Unlock()
+	if closing {
+		<-src.done
 	}
 }
 
-func (p *Peer) openSource(ref Source, src *source) {
-	reader, err := p.engine.registry.OpenVerifiedReader(p.ctx, p.device, files.ID(ref.FileID), files.Preview, &ref.Version)
+func (p *Peer) releaseGrants() {
+	e := p.engine
+	e.pinsMu.Lock()
+	var closing []*source
+	for _, src := range e.pins {
+		if owner := src.owners[p]; owner != nil {
+			owner.release = true
+			if p.releaseLocked(src) {
+				closing = append(closing, src)
+			}
+		}
+	}
+	e.pinsMu.Unlock()
+	for _, src := range closing {
+		<-src.done
+	}
+}
+
+func (e *Engine) openSource(src *source, version files.FileVersion) {
+	defer close(src.done)
+	key := src.key
+	reader, err := e.registry.OpenVerifiedReader(src.ctx, key.device, files.ID(key.id), files.Preview, &version)
 	if err != nil {
 		if err == files.VersionMismatch {
-			_ = p.engine.registry.Release(p.device, ref.FileID)
+			_ = e.registry.Release(key.device, key.id)
 		}
 		src.err = files.VersionMismatch
-		p.pinsMu.Lock()
-		delete(p.pins, ref.FileID)
-		p.pinsMu.Unlock()
+		src.cancel(src.err)
+		e.pinsMu.Lock()
+		delete(e.pins, key)
+		e.pinsMu.Unlock()
 		close(src.ready)
 		return
 	}
-	lifetime, cancel := context.WithCancelCause(p.ctx)
-	src.reader, src.ctx = reader, lifetime
+	src.reader = reader
 	close(src.ready)
-	// Check attribute-only writes while the player is paused.
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 watch:
@@ -251,25 +313,31 @@ watch:
 		select {
 		case <-reader.Done():
 			break watch
+		case <-src.ctx.Done():
+			break watch
 		case <-tick.C:
-			if src.check(lifetime) != nil {
+			if src.check(src.ctx) != nil {
 				break watch
 			}
 		}
 	}
-	cancel(files.VersionMismatch)
+	src.cancel(files.VersionMismatch)
 	_ = reader.Close()
-	p.pinsMu.Lock()
-	delete(p.pins, ref.FileID)
-	retired := src.retired
-	p.pinsMu.Unlock()
-	if !retired && p.ctx.Err() == nil {
-		select {
-		case p.aborts <- abort(ref.FileID):
-		default:
-			p.cancel()
+	e.pinsMu.Lock()
+	delete(e.pins, key)
+	if !src.retired {
+		for peer := range src.owners {
+			if peer.ctx.Err() != nil {
+				continue
+			}
+			select {
+			case peer.aborts <- abort(key.id):
+			default:
+				peer.cancel()
+			}
 		}
 	}
+	e.pinsMu.Unlock()
 }
 
 // Check even after encoding, before publishing cached/transcoded bytes. The
@@ -289,7 +357,7 @@ func (p *Peer) read(ctx context.Context, req OriginalRange) (OriginalBytes, erro
 	if err != nil {
 		return OriginalBytes{}, err
 	}
-	defer p.unpin(req.FileID, src, false)
+	defer p.unpin(src, false)
 	size := req.Version.Size
 	offset := req.Offset
 	if req.Kind == "tail_read" {
@@ -313,7 +381,7 @@ func (p *Peer) read(ctx context.Context, req OriginalRange) (OriginalBytes, erro
 		// the same pin. Its context must have the lifetime of the grant.
 		var got int
 		if n == 0 {
-			got, err = p.engine.registry.ReadRange(p.ctx, p.device, req.FileID, req.Version, offset, part)
+			got, err = p.engine.registry.ReadRange(src.ctx, p.device, req.FileID, req.Version, offset, part)
 		} else {
 			got, err = src.reader.ReadAt(part, offset+int64(n))
 		}

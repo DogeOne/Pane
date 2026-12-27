@@ -51,8 +51,8 @@ func TestOriginal(t *testing.T) {
 	abandon := message(t, "cancel", Cancel{"cancel", "pending"})
 	done := make(chan error, 1)
 	func() {
-		b.pinsMu.Lock()
-		defer b.pinsMu.Unlock()
+		b.engine.pinsMu.Lock()
+		defer b.engine.pinsMu.Unlock()
 		go func() {
 			_, err := b.Handle(t.Context(), "player", pending)
 			done <- err
@@ -157,6 +157,7 @@ func TestFeeder(t *testing.T) {
 	b := newBench(t, small, Config{})
 	src, err := b.pin(t.Context(), b.src)
 	must(t, err)
+	defer b.unpin(src, false)
 	if src.reader.ExternalReopen() != files.ExternalReopenUnsafe {
 		t.Fatal("unsafe path reopen")
 	}

@@ -20,14 +20,111 @@ func TestHLSHighBitrate(t *testing.T) {
 	if os.Getenv("PANE_HLS_STRESS") != "1" {
 		t.Skip("set PANE_HLS_STRESS=1 for the 42 s 32 Mbit/s run")
 	}
-	testWindow(t, func(t *testing.T, root string) string {
+	high := func(t *testing.T, root string) string {
 		tool(t, "ffmpeg", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=42",
 			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=42",
 			"-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-sc_threshold", "0",
 			"-b:v", "32M", "-maxrate", "32M", "-minrate", "32M", "-bufsize", "4M",
 			"-x264-params", "nal-hrd=cbr:force-cfr=1", "-c:a", "pcm_s16le", filepath.Join(root, "high.mkv"))
 		return "high.mkv"
-	}, 128<<20, 42, false)
+	}
+	t.Run("continuous", func(t *testing.T) { testWindow(t, high, 128<<20, 42, false) })
+	t.Run("skip", func(t *testing.T) { testSkipWindow(t, high, 128<<20, 42, true) })
+}
+
+func TestHLSForwardSkip(t *testing.T) {
+	for _, action := range []string{"seek", "position"} {
+		t.Run(action, func(t *testing.T) {
+			testSkipWindow(t, shortMovie("mp4", false, 7, 7), 360<<10, 7, action == "seek")
+		})
+	}
+}
+
+func TestHLSInFlightEviction(t *testing.T) {
+	s := session{timeline: Timeline{Position: 2100, SegmentStart: 2000}}
+	s.reading = map[string]int{"s1": 1}
+	skipped := ReadySegment{"s1", 1000, 1000, true}
+	covering := ReadySegment{"s2", 2000, 1000, true}
+	if s.evictableLocked(skipped) || s.evictableLocked(covering) {
+		t.Fatal("in-flight GET or covering segment evicted")
+	}
+	delete(s.reading, "s1")
+	if !s.evictableLocked(skipped) {
+		t.Fatal("skipped segment remained pinned")
+	}
+	s.timeline.SegmentStart = 1000
+	if s.evictableLocked(skipped) {
+		t.Fatal("rewind retained stale eviction eligibility")
+	}
+}
+
+func testSkipWindow(t *testing.T, makeFile func(*testing.T, string) string, budget, parts int, seek bool) {
+	b := newBench(t, makeFile, Config{DisableHardware: true, HLSWindowBytes: budget})
+	req := request(b.src, 0)
+	req.Delivery, req.Mode, req.Quality = HLS(), "audio_only", "original"
+	first := call[Playlist](t, b.Peer, req)
+	s := b.lookup("player", first.SessionID)
+	if s == nil || s.encoder != "copy" {
+		t.Fatal("missing live stream copy")
+	}
+	fetch := func(id string) {
+		part := call[HLSSegment](t, b.Peer, HLSGet{"hls_get", s.id, id})
+		if part.SegmentID != id || len(part.Data) == 0 {
+			t.Fatal("missing " + id)
+		}
+	}
+	fetch("s0")
+	// The small case must be blocked on s1 before the seek. The stress
+	// case skips s1 as soon as s2 appears, well before reaching the cap.
+	pressure := parts == 7
+	waitUntil(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.data["s2"] != nil && (!pressure || s.blocked != nil && s.ready[0].SegmentID == "s1")
+	})
+	var pos Position
+	if seek {
+		v, err := b.Seek(t.Context(), "player", s.id, "forward", 2100)
+		must(t, err)
+		pos = v.(Position)
+	} else {
+		var err error
+		pos, err = b.Position("player", s.id, 2100)
+		must(t, err)
+	}
+	if pos.SessionID != s.id || pos.Timeline.Position != 2100 || pos.Timeline.SegmentStart != 2000 {
+		t.Fatal(pos)
+	}
+	if pressure {
+		// Nothing has fetched s2 yet. The position update alone must
+		// unblock the producer and keep the covering segment available.
+		waitUntil(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.timeline.WindowStart == 2000 && s.data["s2"] != nil
+		})
+	}
+	for n := 2; n < parts; n++ {
+		id := fmt.Sprintf("s%d", n)
+		waitUntil(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.data[id] != nil || s.ctx.Err() != nil
+		})
+		must(t, s.ctx.Err())
+		fetch(id)
+	}
+	waitUntil(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.eos || s.ctx.Err() != nil
+	})
+	list, err := b.Playlist("player", s.id)
+	must(t, err)
+	if list.Timeline.WindowStart < 2000 || list.Timeline.WindowEnd != int64(parts)*1000 || list.Timeline.WindowEnd != list.Timeline.Duration {
+		t.Fatal(list.Timeline)
+	}
+	t.Logf("fetched s0, moved to 2100 ms, fetched s2..s%d without s1, final window %d..%d ms", parts-1, list.Timeline.WindowStart, list.Timeline.WindowEnd)
 }
 
 func testWindow(t *testing.T, makeFile func(*testing.T, string) string, budget, parts int, stall bool) {
@@ -137,10 +234,12 @@ func TestCancelWaitingForPin(t *testing.T) {
 	b := newBench(t, small, Config{})
 	// Model an in-progress authorization, withholding its completion
 	// until the waiter has actually returned.
-	opening := &source{ready: make(chan struct{}), users: 1}
-	b.pinsMu.Lock()
-	b.pins[b.src.FileID] = opening
-	b.pinsMu.Unlock()
+	key := grantKey{b.device, b.src.FileID}
+	owner := &grantOwner{users: 1}
+	opening := &source{key: key, ready: make(chan struct{}), owners: map[*Peer]*grantOwner{b.Peer: owner}}
+	b.engine.pinsMu.Lock()
+	b.engine.pins[key] = opening
+	b.engine.pinsMu.Unlock()
 	pending := message(t, "pending", TailRead{"tail_read", b.src, 2})
 	done := make(chan error, 1)
 	go func() {
@@ -148,9 +247,9 @@ func TestCancelWaitingForPin(t *testing.T) {
 		done <- err
 	}()
 	waitUntil(t, func() bool {
-		b.pinsMu.Lock()
-		defer b.pinsMu.Unlock()
-		return opening.users == 2
+		b.engine.pinsMu.Lock()
+		defer b.engine.pinsMu.Unlock()
+		return owner.users == 2
 	})
 	b.Cancel("pending")
 	select {
@@ -161,10 +260,10 @@ func TestCancelWaitingForPin(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("waiter did not cancel")
 	}
-	b.pinsMu.Lock()
-	users := opening.users
-	delete(b.pins, b.src.FileID)
-	b.pinsMu.Unlock()
+	b.engine.pinsMu.Lock()
+	users := owner.users
+	delete(b.engine.pins, key)
+	b.engine.pinsMu.Unlock()
 	if users != 1 {
 		t.Fatal("other consumer lost its pin")
 	}
