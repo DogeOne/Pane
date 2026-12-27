@@ -1,0 +1,171 @@
+# Connect 自动开发任务清单（TASKS.md）
+
+> 架构基线：[用手机访问和控制个人电脑.md](file:///D:/Agent/Agents-Shared/co-session/connect/用手机访问和控制个人电脑.md)（2026-12-27 审阅修订稿）
+> 审阅整合：已结合 **Astra 对 Neon 两轮架构审查的复核结论**，作为 P0 → P1 工程落地与验收约束。
+
+## 一、结合 Astra 审查的关键架构约束（全体 Worker 必须遵守）
+
+| 编号 | 来源结论 | 强制工程要求 |
+| --- | --- | --- |
+| A1 | **采纳：每台设备独立配对密钥派生轮换信令频道**（Neon 复审 #1） | 双方基于每台设备独立的长期配对密钥（与设备身份密钥分离）派生短期轮换信令频道 ID；必须支持**时钟偏差容忍窗口**（如 `t-1 / t / t+1` 三个时间桶）；频道名不授予任何权限；撤权后该设备派生的频道与旧凭据必须立即失效并断开连接。 |
+| A2 | **拒绝过强结论：保留严格直连“证据不足即暂停”**（修正 Neon 复审 #2） | **禁止**把 Android `!TRANSPORT_VPN` 或 Windows “非 Wintun 出口网卡”单独当作直连硬证明。保留 fail-closed 原则：结合网卡/路由、代理与重定向风险信号、ICE 最终选中候选对（拒绝 `relay`、不配 TURN、不开 UPnP/PCP）综合判定；证据不足即暂停传输并明确诊断提示，不提供默认跳过通道。 |
+| A3 | **采纳一致性要求，不锁定旧实现：统一原片时间轴与系统播控**（修正 Neon 复审 #3） | 应用内控制与 `MediaSession` 系统播控必须共享**原片时间轴**，仅在跨窗口跳转时重建转码会话，切换画质后保持进度与跳转一致；优先评估官方推荐的 `ForwardingSimpleBasePlayer`（不强绑旧 `ForwardingPlayer`，也不把 PiP 进度条当作必然存在）。 |
+| A4 | **保留 Windows 文件安全保守边界**（修正 Neon 复审对共享句柄的过度自信） | 持有只读共享句柄可降低风险，但**不足以单独证明**外部进程（如 FFmpeg）按路径重开后仍指向已授权对象（依微软 `CreateFileW` 共享与 `FILE_RENAME_INFORMATION` 规则）。检查与读写必须尽量复用同一已打开句柄；外部进程需读取时优先通过已验证句柄/管道传入，若必须按路径重开且无法保证对象身份与授权，**保守拒绝并停止**。 |
+| A5 | **补齐高优遗漏：Android 17 (API 37+) 局域网访问权限**（Astra 新增） | 本机 Android SDK 已含 `android-37.0`。必须显式规划 targetSdk 策略与 Android 17+ 局域网权限状态机（申请、拒绝、运行时撤销、降级至系统设备选择器或手动引导与诊断），覆盖 mDNS 发现和直连局域网 IP 两条路径。 |
+| A6 | **保持转码协议分离与非预填 HLS 兜底**（否定 Neon 初审瑕疵） | 原画直放使用自定义字节区间 `DataSource`；实时转码/仅转音频优先顺序分段 MP4（`fMP4`），兜底方案采用按会话 HLS，清单**只列已生成可立即下载的片段**（RFC 8216 §6.2.1），跳出窗口重建会话，严禁按 `ffprobe` 时长预填整部影片的虚拟清单。 |
+
+## 二、Orca Orchestration 执行规范与安全闸门
+
+- **执行模式**：严格按本文件顺序逐项执行，所有开发与审查均通过独立 Orca worker 完成（禁止用普通子代理替代）。
+- **模型与推理等级**（最低不得低于 `high`）：
+  - 开发 Worker：统一使用 `codex` / `gpt-6.3-astra`（按任务复杂度选择 `high` 或 `xhigh`）。
+  - 审查 Worker：使用 `antigravity` / `gemini-4-neon` 或 `codex` / `gpt-6.3-astra`（独立新 worker，按任务选择 `high` 或 `xhigh`）。
+- **单任务闭环**：
+  1. 在新子 worktree（`--worktree new-child`）启动开发 worker，完成实现、跑通指定验证命令并 `git commit`，汇报改动摘要与命令输出。
+  2. 在**同一 worktree** 启动独立审查 worker，基于与 `master` 的 `git diff` 严格审查，只报真实缺陷并按 `Critical / Important / Minor` 分级，最终输出 `PASS` 或 `REJECT`。
+  3. 若 `REJECT`（存在 `Critical` 或 `Important`）：用 `orchestration send` 发回原开发 worker 原地修复、重新验证并 commit，再复审；单分支最多返工 2 轮，超过 2 轮立即暂停汇报用户。
+  4. 若 `PASS`：总控回到 `master` 执行 `git merge --no-ff`，在 `master` 上重新执行该任务验证命令确认全绿，勾选本清单对应项并提交，随后清理该 worktree，继续下一项。
+- **安全闸门（触发立即暂停询问用户）**：
+  - `git merge` 出现冲突且无法 100% 安全判定
+  - 单分支返工超过 2 轮仍未通过
+  - 需要安装/修改未授权系统工具链或敏感配置、删除重要数据、或 `git push` 到远程仓库
+
+---
+
+## 三、Phase 0（P0）：可行性验证底座与安全/协议基线
+
+> 说明：本机当前已确认 `JDK 17.0.4`（`D:\Program Files\Java\jdk-17.0.4`）、`Android SDK`（`D:\Android\Sdk`，含 `android-35 / 36 / 37.0` 与 `build-tools 36.0.0`）、`RTX 3080 Laptop GPU`、`codex-cli 0.179.0`、`agy 1.6.1`。**Go 1.24+ 尚未安装，且 WinGet 的 FFmpeg/FFprobe 软链目标缺失**；`T02` 及后续 Go/媒体任务开始前需先经用户确认补齐工具链。
+
+- [ ] **T01｜仓库底座、双端共享协议契约与 P0-01 环境依赖核验**（对应 P0-01）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (high)`
+  - **目标与交付物**：
+    - 初始化仓库结构：`daemon/`、`android/`、`shared/protocol/`、`scripts/`、`docs/p0/`、`.gitignore`、`README.md`。
+    - 在 `shared/protocol/` 沉淀机器可校验的 JSON Schema / 协议契约文档：
+      - 消息封装与优先级车道（控制/取消/授权/审批 > 播放片段 > 后台大文件；RFC 8831 单条消息含应用头 `<= 16 KiB` 分片约束）
+      - 配对、mTLS 身份绑定、每设备独立配对密钥轮换信令频道（含时钟偏差窗口与撤权语义，约束 A1）
+      - 幂等请求契约（`idempotencyKey`、payload 摘要、TTL、待核对状态、审批版本绑定）
+      - 文件浏览/区间读取/传输/回收/搜索契约，以及原画随机读 vs 实时转码（fMP4 + 非预填 HLS 兜底，约束 A6）契约
+      - Agent 能力矩阵与带序号直连本地通知事件契约
+    - 编写 `scripts/check-env.ps1`（只读探测本机 JDK、Android SDK 含 API 35/36/37、Go、FFmpeg/FFprobe、GPU/NVENC、ADB 设备、Codex/Antigravity CLI，支持 `-Json` 输出，脱敏且不改系统配置）和 `scripts/verify-t01.ps1`（校验仓库目录、所有协议 JSON 语法及必填字段、运行环境探测并核对报告一致性）。
+    - 输出实测环境基线报告 `docs/p0/01-build-and-deps.md`，明确版本、来源、分发/许可注意事项、当前缺失项及可复现构建方案。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-t01.ps1`
+
+- [ ] **T02｜Windows Go 后台底座：DPAPI 密钥保护、局域网配对、轮换信令频道与 mTLS/HTTP2 认证**（对应 P0-02，依赖 Go 1.24+）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **目标与交付物**：
+    - 初始化 `daemon/go.mod`（Go 1.24+，采用零 CGO 纯 Go SQLite 如 `modernc.org/sqlite` 保证 Windows 可复现构建）；SQLite **严禁明文存放私钥**。
+    - `internal/crypto`：Windows DPAPI（`CryptProtectData` / `CryptUnprotectData`，当前用户范围）封装，分离管理长期设备身份密钥、每设备独立配对密钥与临时传输证书。
+    - `internal/pairing`：离线局域网一次性短时邀请二维码载荷、双向私钥持有证明、SAS 核对码、电脑端确认门禁；邀请使用后或超时立即作废。
+    - `internal/signaling`：落实约束 A1——基于每设备独立配对密钥派生短期轮换信令频道 ID，支持时钟偏差容忍窗口（`t-1 / t / t+1`）与限流，频道名不授予任何权限；实现不可信信令下的 WebRTC offer/answer/candidate 长期密钥验签（覆盖双方身份、角色、会话 ID、新鲜随机数、有效期、防重放缓存与全部 DTLS 证书指纹，RFC 8827 §5.1.1）。
+    - `internal/transport/mtls`：局域网 mTLS + HTTP/2 服务端，握手阶段核验客户端证书与已配对公钥的绑定；身份校验通过前拒绝一切业务请求；实现**立即撤权**（踢下线、取消进行中请求与传输、拒绝旧凭据与派生频道重连）。
+    - 输出 `docs/p0/02-pairing-and-revocation.md`（覆盖过期二维码、未知设备、签名/指纹不匹配、重放攻击、传输中撤权与时钟偏差测试结果）。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/crypto/... ./internal/pairing/... ./internal/signaling/... ./internal/transport/mtls/...; go build ./cmd/connectd"`
+
+- [ ] **T03｜Windows 共享目录安全边界、受限句柄访问与可恢复回收站机制**（对应 P0-06）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
+  - **目标与交付物**：
+    - `internal/files`：共享根注册与权限判定（整盘/指定目录、分操作授权；**共享范围重叠时取更严格权限**；移除共享后立即中止读取并屏蔽索引/收藏）。
+    - 基于 Go 1.24+ `os.Root` 与 Windows 句柄检查（`CreateFileW`、`FILE_ID_INFO` / `BY_HANDLE_FILE_INFORMATION`、`GetFinalPathNameByHandleW`、重解析点属性）：
+      - 核验共享根本身，逐级拒绝未经许可的重解析点（符号链接、目录联接、挂载点）。
+      - 拒绝设备路径、保留设备名（`CON/NUL/AUX/PRN/COM1-9/LPT1-9`）和 NTFS 备用数据流（ADS）。
+      - 按实际打开对象核对短文件名（8.3）；首版对**多硬链接文件（`nNumberOfLinks > 1`）**无法证明跨目录授权时保守拒绝。
+      - 检查与读写复用同一已打开句柄防 TOCTOU；跨目录操作同验源/目标；跨卷移动先复制并校验再移除源文件。
+      - **落实约束 A4**：为外部读取进程（FFmpeg/ffprobe）提供受控句柄/管道读取封装；不把“仅持有只读共享句柄”视为按路径重开的安全保证，无法保持对象身份与授权时保守拒绝。
+    - `internal/recycle`：基于 Windows Shell `IFileOperation` + `FOFX_RECYCLEONDELETE` + `IFileOperationProgressSink`（`PreDeleteItem` 可取消、`PostDeleteItem` 核验结果），执行前检查回收可恢复性，无法保证可恢复（禁回收站、超配额、超长路径、移动盘等）时**执行前拒绝且严禁降级为永久删除**。
+    - 在隔离临时测试目录内完成目录联接、硬链接、ADS、保留名、路径替换、只读目标、重叠共享及实际回收+还原核验测试，输出 `docs/p0/06-file-boundary-and-recycle.md`。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/files/... ./internal/recycle/..."`
+
+- [ ] **T04｜幂等操作账本、文件变化校验、优先级队列调度与严格直连核验器**（对应 P0-03、P0-04、P0-08）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **目标与交付物**：
+    - `internal/idempotency`（P0-08）：SQLite 事务型幂等账本，按 `(device_id, idempotency_key)` 唯一约束先登记再执行；支持 payload 摘要校验（同号不同内容返回冲突拒绝）、TTL 过期禁重放、崩溃后未落盘外部操作标为 `uncertain`（“结果待核对”，严禁盲目重发）；实现审批单次领取状态机（绑定 `agent_instance / session_id / turn_id / approval_id / version / expires_at`）。
+    - `internal/transfer`：文件标识（卷序列号 + FileID + 长度 + mtime）变更检测、临时文件断点续传与分块哈希校验、完整校验后再原子提交、源文件替换时立即中止旧传输/播放；提供大目录搜索基线与权限复核过滤（含 FTS5 + `ReadDirectoryChangesW` 增量索引模块与中文/部分文件名测试）。
+    - `internal/scheduler`（P0-04）：三级优先级调度器（控制/取消/授权/审批 > 播放片段 > 后台文件传输）、有界队列、RFC 8831 `<= 16 KiB` 分片（遵守协商更小上限）、`bufferedAmount` 高低水位背压与双向取消清理；附并发基准测试工具 `cmd/connect-bench`（对比局域网 HTTP/2 与 Pion WebRTC DataChannel 并发控制延迟与吞吐）。
+    - `internal/netguard`（P0-03，落实约束 A2）：严格直连核验与换网暂停状态机——收集网卡、路由、代理环境变量/系统代理/WFP 重定向风险与 ICE 最终选中候选对（零 TURN、拒绝 `relay`、不启用 UPnP/PCP），**绝不单凭非 VPN/非 Wintun 网卡放行**，证据不足即暂停并输出脱敏诊断摘要（不记录完整路径、密钥、会话正文或信令原文）。
+    - 输出 `docs/p0/03-direct-and-clash.md`、`docs/p0/04-playback-and-concurrency.md`、`docs/p0/08-idempotency-and-recovery.md`（区分自动化结果与需人工切换 Clash/异地网络的真机待测项）。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/idempotency/... ./internal/transfer/... ./internal/scheduler/... ./internal/netguard/...; go build ./cmd/connect-bench"`
+
+- [ ] **T05｜媒体引擎：原画随机读接口、FFprobe/FFmpeg 实时转码会话与定位验证**（对应 P0-05，依赖 FFmpeg + FFprobe）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (high)`
+  - **目标与交付物**：
+    - `internal/media`：
+      - 原画随机读服务：基于 `T03` 已验证句柄按 `file_id + file_version + offset + length` 提供字节区间读取，支持文件尾读取、即时取消与文件版本变化熔断。
+      - `ffprobe` 媒体探测与 `FFmpeg` 实时转码/仅转音频会话管理：遵循约束 A4（受控输入边界，拒绝不安全路径重开）与约束 A6（优先顺序 `fMP4` 初始化段 + 带原片时间戳媒体段；实现按会话 HLS 兜底，清单**仅列出已可下载片段**，跨窗口重建会话，禁止预填整片虚拟清单）。
+      - 仅在画面兼容、带宽允许、无需烧录字幕且能对齐起点时拷贝视频只转音频；处理关键帧预滚偏差并在无法同步时降级完整转码；文本字幕独立提取供端侧渲染，位图字幕（PGS/VobSub）绝不当作文本转换。
+      - 硬件 NVENC 自动探测与软件档位回退；单播放单活跃转码、整机默认并发上限 `1`；连续拖动仅处理最后一次有效定位，关闭/超时/断开/切画质后确认 `0` 进程与临时文件泄漏。
+    - 自动化合成样片验证测试（长关键帧间隔、VFR、非零起始时间戳、多音轨、文本字幕；覆盖直跳最后 10%、连续拖动 3 次、切画质、进程回收），输出 `docs/p0/05-transcode-and-seek.md`。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/media/..."`
+
+- [ ] **T06｜Agent 适配器探测桩、直连事件序号账本与 Windows 电源生命周期守护**（对应 P0-07、P0-09、P0-10）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (high)`
+  - **目标与交付物**：
+    - `internal/agent`（P0-07）：定义统一 Agent 能力模型（8 项能力 + 5 档实测状态标记）与适配器接口；实现 **Codex** 适配器探测（核验 App Server、线程与 `expectedTurnId` 轮次绑定，禁止私改桌面私有数据库，禁止用新建任务冒充续聊）与 **Antigravity** 适配器探测（核验 Sidecar `agentapi`，明确区分 ACP 不加载桌面历史会话）；提供探测命令行 `cmd/connect-agent-probe`，基于本机 `codex-cli 0.179.0` 与 `agy 1.6.1` 如实产出 `docs/p0/07-agent-adapters.md`（无法确认目标的写操作默认禁用并提供官方入口元数据）。
+    - `internal/events`（P0-09）：有期限的带单调序号事件存储、断线重连补取（`since_seq`）与去重、补收时重新核对审批权威状态（已处理/过期审批失效）；严禁接入第三方推送或通过信令通道转交通知。输出 `docs/p0/09-notifications.md`。
+    - `internal/lifecycle`（P0-10）：在固定 OS 线程（`runtime.LockOSThread`）按需调用 `SetThreadExecutionState` 仅在活跃传输/播放/转码期间阻止空闲睡眠（不强制亮屏），空闲立即在同一线程释放；提供显示器/桌面可采集状态与电源策略诊断，输出 `docs/p0/10-lid-and-login.md`。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/agent/... ./internal/events/... ./internal/lifecycle/...; go build ./cmd/connect-agent-probe"`
+
+---
+
+## 四、Phase 1（P1）：首个局域网试用版（Windows 守护进程 + Android 原生应用）
+
+- [ ] **T07｜Windows `connectd` / `connectctl` 局域网服务端完整集成与离线局域网端到端验证**（对应 P1 电脑端）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **目标与交付物**：
+    - 整合 `T02`–`T06` 交付可执行程序 `daemon/cmd/connectd` 与本地管理 CLI `daemon/cmd/connectctl`：
+      - 局域网 mDNS/DNS-SD 服务发布（仅发现元数据，无宽带断网可用）。
+      - 配对管理（`connectctl pair` 生成二维码与核对码并交互确认、`devices` 查看、`revoke` 立即撤权）。
+      - 共享目录管理（`connectctl share add/remove/list` 与权限位配置）。
+      - mTLS + HTTP/2 业务 API：设备握手与诊断、共享列表、目录浏览与搜索、文件信息与原画字节区间流、转码会话启停、断点续播位置读写、带序号事件拉取。
+    - 编写端到端离线局域网集成测试（配对 → 确认 → mTLS 建连 → 浏览共享目录 → 原画随机读与拖动 → 续播位置保存 → 撤权后立即断开并拒连）。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./...; go build -o ../build/connectd.exe ./cmd/connectd; go build -o ../build/connectctl.exe ./cmd/connectctl"`
+
+- [ ] **T08｜Android 工程底座：Keystore 身份、指纹门禁、Android 17+ 局域网权限与严格直连守卫**（对应 P1 手机端底座，落实约束 A1/A2/A5）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **目标与交付物**：
+    - 初始化 Kotlin + Jetpack Compose + Gradle Android 工程（`android/`），提供 `scripts/build-android.ps1` 自动指向本机 `JDK 17.0.4`（`D:\Program Files\Java\jdk-17.0.4`）与 `D:\Android\Sdk`（不修改系统全局环境变量）。
+    - 实现 Android Keystore 长期设备身份密钥与加密配对库（SQLite 不存明文私钥），实现与电脑端一致的每设备轮换信令频道派生与时钟偏差窗口（约束 A1）。
+    - 实现 `BiometricPrompt` 本人验证门禁：打开应用默认指纹验证；删除文件/Agent 审批/进入远控执行前二次指纹确认（仅对当次目标生效，取消即中止）；降低安全保护级别前先验证本人。
+    - **落实约束 A5（Android 17 / API 37+ 局域网权限）**：在 `AndroidManifest` 与权限控制器中完整支持 targetSdk 策略、Android 17+ 局域网访问权限申请/拒绝/撤销状态机、NSD/mDNS 发现与手动本地地址回退及清晰诊断提示。
+    - **落实约束 A2（严格直连守卫）**：不申请 `VpnService` 权限；监听网络与 VPN 状态变化并先暂停发送，绝不把 `!TRANSPORT_VPN` 单独当成直连证明，证据不足保持暂停并提示。
+    - 实现基于已配对公钥绑定的 mTLS + HTTP/2 客户端、Room 本地状态（配置、收藏、续播、幂等请求号、最后同步时间），配套完备 JVM 单元测试。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest assembleDebug`
+
+- [ ] **T09｜Android 局域网试用版核心闭环：扫码配对、目录浏览、Media3 原画随机播与统一时间轴**（对应 P1 手机端功能，落实约束 A3/A6）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **目标与交付物**：
+    - Compose 页面与 ViewModel：
+      - 扫码配对 / 手动输入邀请、核对码确认、撤权与重连处理、脱敏连接状态与诊断页（局域网 / 待核验暂停 / 离线与最后同步时间）。
+      - 授权共享目录浏览、文件详情、空态/无权/断线降级提示（断线绝不自动跳转外部应用）。
+    - **Media3 播放器**：
+      - 自定义原画字节区间 `DataSource`（按 `fileId + version + offset + length` 取流，支持文件尾读取、拖动即时取消旧请求、源文件变化熔断提示）。
+      - **落实约束 A3**：基于 `ForwardingSimpleBasePlayer` 思路构建统一原片时间轴与 `MediaSession` 播控封装，确保应用内进度条与系统播控统一原片时间轴、跨窗口才重建转码会话、切换画质后进度与跳转一致；支持断点续播、全屏/横竖屏、手势调亮度/音量/进度、0.5–3x 倍速、画中画入口（不假设 PiP 必带进度条）与锁屏后台声音（`mediaPlayback` 前台服务）。
+    - 编写自定义 `DataSource`、统一时间轴与跳转窗口、续播持久化、断线/撤权状态机单元测试，并跑通 lint 与 Debug APK 构建。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
+
+- [ ] **T10｜双端协议联调回归、P0→P1 准入门禁核验与可复现产物打包**（对应 P0 汇总与 P1 交付门槛）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **目标与交付物**：
+    - 编写双端契约回归测试（Go 与 Kotlin 共用测试向量验证轮换信令频道派生、签名载荷、幂等摘要、原画区间协议一致性）与 `scripts/verify-all.ps1` 一键全量回归脚本。
+    - 构建可复现交付产物（`build/connectd.exe`、`build/connectctl.exe`、`build/connect-debug.apk` 及 SHA-256 校验清单）。
+    - 汇总 `docs/p0/SUMMARY.md`（P0 十项自动验证结果 + 准入门禁核对）与 `docs/p1/MANUAL-DEVICE-CHECKLIST.md`（真机实测清单：Android 实机、断宽带局域网、Android 17 局域网权限、Clash 开关切换、异地公网 IPv6/IPv4 直连、RTX 3080 实片转码、Codex/Antigravity 桌面实测、合盖与锁屏远控）。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1`
+
+---
+
+## 五、后续阶段路线图（P2–P6，待 P0/P1 真机验收通过后展开子任务）
+
+- **P2 文件管理**：全文/增量搜索、预览、收藏、上传重名保留/覆盖确认、新建/复制/移动/重命名/可恢复回收、跨卷移动与断点续传复测。
+- **P3 视频播放**：9 组播放器体验全量验收、自动/手动画质切换、长片与 4K/HDR/复杂 ASS/PGS 字幕实机验收。
+- **P4 Agent 中心**：Codex + Antigravity 各 8 项共 16 项能力实机验收、直连本地通知与断线重连补收去重、不可写项外部入口引导。
+- **P5 远程桌面**：第三方远控实测选型（Sunshine+Moonlight / Chrome 远控 / 向日葵）、亮屏/熄屏/合盖/锁屏/重启未登录验收与虚拟显示器评估。
+- **P6 联调发布**：内外网直连全量验收、换网/故障恢复/脱敏诊断、Release APK + Windows 安装包与实测限制清单。
