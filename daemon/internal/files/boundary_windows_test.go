@@ -264,23 +264,18 @@ func TestPathReplacementAndVersion(t *testing.T) {
 	reader, err := r.OpenVerifiedReader(t.Context(), device, ID(entry.FileID), Preview, &entry.Version)
 	must(t, err)
 	defer reader.Close()
-	must(t, os.Rename(path, path+".old"))
-	must(t, os.WriteFile(path, []byte("replaced"), 0600))
+	if err := os.Rename(path, path+".old"); err == nil {
+		t.Fatal("live reader allowed path replacement")
+	}
 	raw, err := io.ReadAll(reader.target.File)
 	must(t, err)
 	if string(raw) != "original" {
 		t.Fatal("handle followed replacement")
 	}
 	b := make([]byte, 8)
-	n, err := reader.ReadAt(b, 0)
-	if err != VersionMismatch || n != 0 {
-		t.Fatalf("moved object not stopped, n=%d err=%v", n, err)
-	}
-	select {
-	case <-reader.Done():
-	default:
-		t.Fatal("stream not cancelled on version change")
-	}
+	must(t, reader.Close())
+	must(t, os.Rename(path, path+".old"))
+	must(t, os.WriteFile(path, []byte("replaced"), 0600))
 	_, err = r.ReadRange(t.Context(), device, entry.FileID, entry.Version, 0, b)
 	want(t, err, VersionMismatch)
 	_, err = r.OpenVerifiedReader(t.Context(), device, item, Preview, &entry.Version)

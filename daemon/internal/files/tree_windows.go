@@ -35,13 +35,16 @@ func (s *stagedTree) finish(keep bool) {
 // the exclusive top directory, close its children immediately before the
 // no-replace rename, and only reacquire matching objects on rollback.
 func (s *stagedTree) publish(parent *node, name string) error {
+	if err := s.sources.stable(); err != nil {
+		return err
+	}
 	root := s.copies.nodes[0]
 	children := s.copies.nodes[1:]
 	for _, child := range children {
 		child.Close()
 	}
 	s.copies.nodes = s.copies.nodes[:1]
-	err := root.rename(parent, name)
+	err := root.renameHandle(parent, name)
 	if err == nil {
 		return nil
 	}
@@ -128,6 +131,9 @@ func (v *view) stageTree(o object, tree treeInfo, parent *node, move, private bo
 		if err != nil {
 			return nil, err
 		}
+		if current.readOnlyFile() {
+			return nil, AccessDenied
+		}
 		if current != expected {
 			return nil, VersionMismatch
 		}
@@ -167,13 +173,12 @@ func (v *view) copyDirectory(o object, d destination, move bool) error {
 	}
 	published := false
 	defer func() { s.finish(published) }()
-	if err := s.sources.stable(); err != nil {
-		return err
-	}
 	if err := s.copies.stable(); err != nil {
 		return err
 	}
-	if err := v.commit(func() error { return s.publish(d.parent, d.name) }); err != nil {
+	if err := v.commit(func() error {
+		return s.publish(d.parent, d.name)
+	}); err != nil {
 		return err
 	}
 	published = true
@@ -186,6 +191,9 @@ func (v *view) copyDirectory(o object, d destination, move bool) error {
 		return err
 	}
 	return v.commit(func() error {
+		if err := s.sources.stable(); err != nil {
+			return err
+		}
 		for i := len(s.sources.nodes) - 1; i >= 0; i-- {
 			n := s.sources.nodes[i]
 			if err := n.dispose(); err != nil {
@@ -208,7 +216,13 @@ func (v *view) verifyPublished(s *stagedTree, d destination, sourceRoot string) 
 	dirs := map[string]*node{sourceRoot: root}
 	for _, src := range s.sources.nodes {
 		original, err := inspect(src.File)
-		if err != nil || original != src.state || !src.singleStream() {
+		if err != nil {
+			return err
+		}
+		if original.readOnlyFile() {
+			return AccessDenied
+		}
+		if original != src.state || !src.singleStream() {
 			return VersionMismatch
 		}
 		path, name := split(src.path)

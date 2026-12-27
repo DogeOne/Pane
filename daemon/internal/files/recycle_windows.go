@@ -29,6 +29,9 @@ func (v *view) tree(o object) (treeInfo, error) {
 		if !v.current() {
 			return AccessDenied
 		}
+		if n.readOnlyFile() {
+			return AccessDenied
+		}
 		info.entries = append(info.entries, n.state)
 		info.longest = max(info.longest, len(utf16.Encode([]rune(n.path[len(o.path):]))))
 		if !n.singleStream() {
@@ -89,8 +92,9 @@ func (a treeInfo) matches(b treeInfo) bool {
 	return true
 }
 
-// RecycleTarget exists only during WithRecycleTarget. The Shell adapter is
-// the sole trusted consumer of its local path. Never serialize it to a peer.
+// RecycleTarget is a sealed capability for the low-level Shell adapter.
+// Only isolated tests currently issue one. A live share cannot bind a path
+// across Shell execution.
 type RecycleTarget struct {
 	view      *view
 	item      object
@@ -109,32 +113,38 @@ func (t *RecycleTarget) PathLength() int {
 	return len(utf16.Encode([]rune(t.original))) + t.tree.longest
 }
 
-func (r *Registry) WithRecycleTarget(device string, target Target, fn func(*RecycleTarget) error) error {
+// WithRecycleTarget validates the live request but never submits it. Shell
+// requires delete sharing, which would permit a file to be renamed between
+// PreDeleteItem and execution. No directory handle freezes child creation.
+// A receipt or a rollback copy cannot authorize an unchecked replacement.
+func (r *Registry) WithRecycleTarget(device string, target Target, _ func(*RecycleTarget) error) error {
 	v := r.begin(device)
 	defer v.close()
-	// Require DELETE access. Shell needs share-delete even before PreDeleteItem.
-	o, err := v.target(target, true, read|del, shareRead|windows.FILE_SHARE_DELETE)
+	_, err := v.recycleCandidate(target, shareRead)
 	if err != nil {
 		return err
 	}
-	if !o.perms.Recycle {
-		return AccessDenied
+	return RecycleUnavailable
+}
+
+func (v *view) recycleCandidate(target Target, sharing uint32) (*RecycleTarget, error) {
+	o, err := v.target(target, recycle, read|del, sharing)
+	if err != nil {
+		return nil, err
 	}
 	rel := strings.TrimPrefix(o.path, `\\?\`+volume(o.path))
 	if within(rel, `\$Recycle.Bin`) {
-		return RecycleUnavailable
+		return nil, RecycleUnavailable
 	}
 	tree, err := v.tree(o)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if !v.current() {
+		return nil, AccessDenied
 	}
 	original := strings.ToUpper(o.owner.host[:2]) + rel
-	if !v.current() {
-		return AccessDenied
-	}
-	t := &RecycleTarget{view: v, item: o, tree: tree, original: original}
-	defer t.finish()
-	return fn(t)
+	return &RecycleTarget{view: v, item: o, tree: tree, original: original}, nil
 }
 
 // Protect runs after the policy gate and before submitting anything to the
@@ -215,8 +225,8 @@ func (t *RecycleTarget) Arm(shellPath string) error {
 	rel := filepath.ToSlash(strings.TrimPrefix(o.path, o.owner.root.path+`\`))
 	v := t.view.registry.begin(t.view.device)
 	defer v.close()
-	again, err := v.target(Path(o.owner.ShareID, rel), true, read, shareAll)
-	if err != nil || !again.perms.Recycle || !again.samePlace(o.state) {
+	again, err := v.target(Path(o.owner.ShareID, rel), recycle, read, shareAll)
+	if err != nil || !again.samePlace(o.state) {
 		return RecycleUnavailable
 	}
 	info, err := v.tree(again)
@@ -343,7 +353,7 @@ func (r *Registry) Restore(device string, dest Target, rec *Receipt) error {
 	}
 	v := r.begin(device)
 	defer v.close()
-	d, err := v.destination(dest)
+	d, err := v.destination(dest, organize)
 	if err != nil {
 		return err
 	}
@@ -360,7 +370,7 @@ func (r *Registry) Restore(device string, dest Target, rec *Receipt) error {
 		return VersionMismatch
 	}
 	return v.commit(func() error {
-		if err := data.rename(d.parent, d.name); err != nil {
+		if err := data.renameHandle(d.parent, d.name); err != nil {
 			return err
 		}
 		return meta.dispose()

@@ -69,6 +69,7 @@ type sink struct {
 	pin                           runtime.Pinner
 	target                        *files.RecycleTarget
 	probe                         probe
+	allowed                       func() bool
 	pre, post                     bool
 	preFlags, postFlags, deleteHR uint32
 	receipt                       *files.Receipt
@@ -102,7 +103,7 @@ func recycling(f uint32) bool {
 
 func preDelete(s *sink, f uint32, item *shellItem) uintptr {
 	s.preFlags = f
-	if s.pre || !recycling(f) || item == nil || gate(s.probe, s.target) != nil || s.target.Arm(item.path()) != nil {
+	if s.pre || !recycling(f) || item == nil || gate(s.probe, s.target) != nil || s.allowed != nil && !s.allowed() || s.target.Arm(item.path()) != nil {
 		return eAbort
 	}
 	s.pre = true
@@ -146,25 +147,41 @@ var (
 	}
 )
 
-// Delete runs exactly one IFileOperation on a locked STA. No COM interface
-// escapes the apartment. A failure after submission requires reconciliation,
-// never a retry or fallback to a filesystem delete.
+// Delete is the share-level entry point. The registry cannot currently
+// prove live path binding, so it refuses before invoking the callback.
 func Delete(reg *files.Registry, device string, target files.Target) (*files.Receipt, error) {
-	return run(reg, device, target, &sink{probe: systemProbe{}})
+	var result Result
+	err := reg.WithRecycleTarget(device, target, func(t *files.RecycleTarget) error {
+		var err error
+		result, err = Perform(t, nil)
+		return err
+	})
+	return result.Receipt, err
 }
 
-func run(reg *files.Registry, device string, target files.Target, s *sink) (*files.Receipt, error) {
-	err := reg.WithRecycleTarget(device, target, func(t *files.RecycleTarget) error {
-		s.target = t
-		result := make(chan error, 1)
-		go func() {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			result <- s.perform()
-		}()
-		return <-result
-	})
-	return s.receipt, err
+// Result records the callbacks for reconciliation. Only a verified
+// PostDeleteItem can issue a receipt.
+type Result struct {
+	PreFlags, PostFlags, DeleteHR uint32
+	Receipt                       *files.Receipt
+}
+
+// Perform requires a sealed target. Only the isolated fixture tests can
+// issue one. An optional additional authorization check can veto an
+// operation but can never override the system policy.
+func Perform(t *files.RecycleTarget, allowed func() bool) (Result, error) {
+	if t == nil || t.Path() == "" {
+		return Result{}, files.RecycleUnavailable
+	}
+	s := &sink{target: t, probe: systemProbe{}, allowed: allowed}
+	result := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		result <- s.perform()
+	}()
+	err := <-result
+	return Result{s.preFlags, s.postFlags, s.deleteHR, s.receipt}, err
 }
 
 func (s *sink) perform() error {
@@ -173,8 +190,11 @@ func (s *sink) perform() error {
 		return files.RecycleUnavailable
 	} // S_FALSE also requires uninitialization.
 	defer windows.CoUninitialize()
-	if err := gate(s.probe, s.target); err != nil {
-		return err
+	return withReservation(s.probe, s.target, s.submit)
+}
+func (s *sink) submit() error {
+	if s.allowed != nil && !s.allowed() {
+		return files.RecycleUnavailable
 	}
 	if err := s.target.Protect(); err != nil {
 		return err

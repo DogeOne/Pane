@@ -56,9 +56,9 @@ func TestOrganizeAndPublish(t *testing.T) {
 		t.Fatal("source not moved")
 	}
 	must(t, r.Copy(device, copied, upload))
-	must(t, r.Rename(device, Path("main", "nested"), Path("main", "folder")))
-	assertFile(t, filepath.Join(dir, "folder", "input"), payload)
-	must(t, r.Copy(device, Path("main", "folder"), Path("second", "tree")))
+	want(t, r.Rename(device, Path("main", "nested"), Path("main", "folder")), AccessDenied)
+	assertFile(t, filepath.Join(dir, "nested", "input"), payload)
+	must(t, r.Copy(device, Path("main", "nested"), Path("second", "tree")))
 	assertFile(t, filepath.Join(dest, "tree", "input"), payload)
 	results, err := r.Search(t.Context(), device, Path("main", ""), "INPU")
 	must(t, err)
@@ -170,9 +170,9 @@ func TestCrossVolumeMoveCommit(t *testing.T) {
 	move := func(sum [32]byte) error {
 		v := r.begin(device)
 		defer v.close()
-		o, err := v.target(Path("main", "input"), true, read|del, shareRead)
+		o, err := v.target(Path("main", "input"), organize, read|del, shareRead)
 		must(t, err)
-		d, err := v.destination(Path("main", "output"))
+		d, err := v.destination(Path("main", "output"), organize)
 		must(t, err)
 		return v.publish(d, o.File, o.version.Size, &sum, o.node, true)
 	}

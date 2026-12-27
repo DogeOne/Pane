@@ -24,6 +24,7 @@ type share struct {
 type token struct {
 	device, shareID, rel, path string
 	version                    FileVersion
+	changeTime                 int64
 	expires                    time.Time
 }
 
@@ -234,7 +235,7 @@ func (r *Registry) Shares() []Share {
 	return out
 }
 
-func (v *view) resolve(t Target, mutation bool) (*share, string, *token, error) {
+func (v *view) resolve(t Target, op operation) (*share, string, *token, error) {
 	if v.device == "" {
 		return nil, "", nil, AccessDenied
 	}
@@ -260,12 +261,24 @@ func (v *view) resolve(t Target, mutation bool) (*share, string, *token, error) 
 	if !opaque.MatchString(t.ShareID) {
 		return nil, "", nil, InvalidPath
 	}
-	if err := validate(t.RelativePath, mutation); err != nil {
-		return nil, "", nil, err
-	}
 	s := v.shares[t.ShareID]
 	if s == nil {
 		return nil, "", nil, AccessDenied
+	}
+	if err := validate(t.RelativePath, op.mutation()); err != nil {
+		// A malformed leaf must not bypass a denied parent. walkChecked
+		// validates each segment before the kernel can see it. Keep the
+		// lexical error even if an authorized prefix does not exist.
+		if err == ADS || err == ReservedDOSDevice {
+			root, rootErr := v.rootOf(s)
+			if rootErr != nil {
+				return nil, "", nil, AccessDenied
+			}
+			if _, walkErr := v.walkChecked(root, t.RelativePath, 0, shareAll, v.descend(s, op)); walkErr == AccessDenied {
+				return nil, "", nil, AccessDenied
+			}
+		}
+		return nil, "", nil, err
 	}
 	return s, t.RelativePath, bound, nil
 }
@@ -273,11 +286,63 @@ func (v *view) resolve(t Target, mutation bool) (*share, string, *token, error) 
 type object struct {
 	*node
 	owner *share
-	perms Permissions
 }
 
-func (v *view) target(t Target, mutation bool, access, shareMode uint32) (object, error) {
-	s, rel, tok, err := v.resolve(t, mutation)
+type operation uint8
+
+const (
+	browse operation = iota
+	search
+	stat
+	preview
+	download
+	upload
+	organize
+	recycle
+)
+
+func (op operation) mutation() bool { return op == organize || op == recycle || op == upload }
+
+func (op operation) allowed(p Permissions) bool {
+	switch op {
+	case browse:
+		return p.Browse
+	case search:
+		return p.Search
+	case stat:
+		return p.Stat
+	case preview:
+		return p.Preview
+	case download:
+		return p.Download
+	case upload:
+		return p.Upload
+	case organize:
+		return p.Organize
+	case recycle:
+		return p.Recycle
+	}
+	return false
+}
+
+// Only open a child after its canonical parent has admitted this operation.
+// Guard both passes of a delete-capable open and both mutation endpoints.
+func (v *view) descend(s *share, op operation) func(*node) error {
+	return func(d *node) error {
+		p, err := v.permissions(s, d.path, false)
+		if err != nil {
+			return err
+		}
+		if !op.allowed(p) || !v.current() {
+			return AccessDenied
+		}
+		return nil
+	}
+}
+
+func (v *view) target(t Target, op operation, access, shareMode uint32) (object, error) {
+	mutation := op.mutation()
+	s, rel, tok, err := v.resolve(t, op)
 	if err != nil {
 		return object{}, err
 	}
@@ -290,7 +355,7 @@ func (v *view) target(t Target, mutation bool, access, shareMode uint32) (object
 	// Inspect the actual mutation handle independently and require the same ID.
 	var candidate *node
 	if mutation && access&del != 0 {
-		candidate, err = v.walk(root, rel, 0, shareAll)
+		candidate, err = v.walkChecked(root, rel, 0, shareAll, v.descend(s, op))
 		if err != nil {
 			return object{}, wire(err)
 		}
@@ -298,7 +363,7 @@ func (v *view) target(t Target, mutation bool, access, shareMode uint32) (object
 			return object{}, err
 		}
 	}
-	n, err := v.walk(root, rel, access, shareMode)
+	n, err := v.walkChecked(root, rel, access, shareMode, v.descend(s, op))
 	if err != nil {
 		if tok != nil && errors.Is(err, os.ErrNotExist) {
 			return object{}, VersionMismatch
@@ -308,7 +373,8 @@ func (v *view) target(t Target, mutation bool, access, shareMode uint32) (object
 	if candidate != nil && !candidate.samePlace(n.state) {
 		return object{}, VersionMismatch
 	}
-	if tok != nil && (tok.path != n.path || !tok.version.sameObject(n.version)) {
+	if tok != nil && (tok.path != n.path || !tok.version.sameObject(n.version) ||
+		!n.dir() && (tok.version != n.version || tok.changeTime != n.changeTime)) {
 		return object{}, VersionMismatch
 	}
 	if mutation {
@@ -322,10 +388,10 @@ func (v *view) target(t Target, mutation bool, access, shareMode uint32) (object
 	if err != nil {
 		return object{}, err
 	}
-	if mutation && n.readOnly() && !n.dir() {
+	if !op.allowed(p) || mutation && n.readOnlyFile() {
 		return object{}, AccessDenied
 	}
-	return object{n, s, p}, nil
+	return object{n, s}, nil
 }
 
 const tokenTTL = 2 * time.Minute
@@ -354,19 +420,16 @@ func (v *view) entry(s *share, n *node) (Entry, error) {
 		}
 	}
 	expires := now.Add(tokenTTL)
-	r.tokens[id] = token{v.device, s.ShareID, rel, n.path, n.version, expires}
+	r.tokens[id] = token{v.device, s.ShareID, rel, n.path, n.version, n.changeTime, expires}
 	return Entry{"entry", id, expires, name, n.version, n.dir()}, nil
 }
 
 func (r *Registry) Stat(device string, t Target) (Entry, error) {
 	v := r.begin(device)
 	defer v.close()
-	o, err := v.target(t, false, windows.FILE_READ_ATTRIBUTES, shareAll)
+	o, err := v.target(t, stat, windows.FILE_READ_ATTRIBUTES, shareAll)
 	if err != nil {
 		return Entry{}, err
-	}
-	if !o.perms.Stat {
-		return Entry{}, AccessDenied
 	}
 	return v.entry(o.owner, o.node)
 }

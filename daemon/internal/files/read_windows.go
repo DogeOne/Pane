@@ -27,12 +27,9 @@ func (r *Registry) Search(ctx context.Context, device string, t Target, query st
 func (r *Registry) SearchHit(device string, t Target) (Entry, error) {
 	v := r.begin(device)
 	defer v.close()
-	o, err := v.target(t, false, 0, shareAll)
+	o, err := v.target(t, search, 0, shareAll)
 	if err != nil {
 		return Entry{}, err
-	}
-	if !o.perms.Search {
-		return Entry{}, AccessDenied
 	}
 	return v.entry(o.owner, o.node)
 }
@@ -40,17 +37,15 @@ func (r *Registry) SearchHit(device string, t Target) (Entry, error) {
 func (r *Registry) enumerate(ctx context.Context, device string, t Target, query string) ([]Entry, error) {
 	v := r.begin(device)
 	defer v.close()
-	o, err := v.target(t, false, list, shareRW)
+	op := browse
+	if query != "" {
+		op = search
+	}
+	o, err := v.target(t, op, list, shareRW)
 	if err != nil {
 		return nil, err
 	}
-	allow := func(p Permissions) bool {
-		if query != "" {
-			return p.Search
-		}
-		return p.Browse
-	}
-	if !o.dir() || !allow(o.perms) {
+	if !o.dir() {
 		return nil, AccessDenied
 	}
 	var out []Entry
@@ -77,7 +72,7 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 				} // no name, metadata or token for unsafe children
 				p, err := v.permissions(o.owner, child.path, false)
 				_, actual := split(child.path)
-				if err != nil || !allow(p) || actual != name {
+				if err != nil || !op.allowed(p) || actual != name {
 					child.Close()
 					continue
 				}
@@ -138,11 +133,17 @@ func (r *VerifiedReader) ExternalReopen() error { return ExternalReopenUnsafe }
 func (r *Registry) OpenVerifiedReader(ctx context.Context, device string, t Target, mode ReadMode, expected *FileVersion) (*VerifiedReader, error) {
 	v := r.begin(device)
 	defer v.close()
-	o, err := v.target(t, false, read, shareAll)
+	op := preview
+	if mode == Download {
+		op = download
+	} else if mode != Preview {
+		return nil, AccessDenied
+	}
+	o, err := v.target(t, op, read, shareRead)
 	if err != nil {
 		return nil, err
 	}
-	if o.dir() || !(mode == Preview && o.perms.Preview || mode == Download && o.perms.Download) {
+	if o.dir() {
 		return nil, AccessDenied
 	}
 	if expected != nil && o.version != *expected {
@@ -196,7 +197,7 @@ func (r *VerifiedReader) check() error {
 		return AccessDenied
 	}
 	s, err := inspect(r.target.File)
-	if err == nil && (!s.samePlace(r.target.state) || s.version != r.target.version) {
+	if err == nil && (!s.samePlace(r.target.state) || s.version != r.target.version || s.changeTime != r.target.changeTime) {
 		err = VersionMismatch
 	}
 	if err != nil {

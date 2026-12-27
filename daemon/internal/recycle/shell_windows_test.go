@@ -1,15 +1,10 @@
 package recycle
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
-	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
-	"golang.org/x/sys/windows"
 	"pane/daemon/internal/files"
 )
 
@@ -33,90 +28,75 @@ func fixture(t *testing.T) (*files.Registry, string) {
 	return reg, dir
 }
 
-func binDir(t *testing.T, dir string) string {
-	t.Helper()
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	must(t, err)
-	return filepath.Join(filepath.VolumeName(dir)+`\`, "$Recycle.Bin", user.User.Sid.String())
+func TestPostDeleteRequiresBinItem(t *testing.T) {
+	s := &sink{pre: true}
+	item := &shellItem{}
+	if postDelete(s, tsfDeleteRecycleIfPossible, item, 0, nil) != eAbort ||
+		postDelete(s, tsfDeleteRecycleIfPossible, item, 0x80004005, item) != eAbort ||
+		postDelete(s, 0, item, 0, item) != eAbort || s.post || s.receipt != nil {
+		t.Fatal("accepted an unconfirmed deletion")
+	}
 }
 
-func binNames(t *testing.T, dir, suffix string) []string {
-	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(binDir(t, dir), "$?*"+suffix))
-	must(t, err)
-	return matches
-}
-
-func TestShellRoundTrip(t *testing.T) {
-	t.Run("File", func(t *testing.T) { roundTrip(t, false) })
-	t.Run("Directory", func(t *testing.T) { roundTrip(t, true) })
-}
-
-func roundTrip(t *testing.T, directory bool) {
+func TestAuthorizationBeforeShell(t *testing.T) {
 	reg, dir := fixture(t)
-	if !strings.EqualFold(filepath.VolumeName(dir), "D:") {
-		t.Skip("requires the isolated D: test area")
+	path := filepath.Join(dir, "file")
+	data := []byte("original")
+	must(t, os.WriteFile(path, data, 0600))
+	stat, err := os.Stat(path)
+	must(t, err)
+	root, err := reg.Stat(device, files.Path("bin", ""))
+	must(t, err)
+	for _, target := range []files.Target{files.Path("bin", ""), files.ID(root.FileID)} {
+		if _, err := Delete(reg, device, target); err != files.InvalidPath {
+			t.Fatalf("root: %v", err)
+		}
 	}
-	suffix := ".p" + rand.Text()[:12]
-	name := "recycle-" + rand.Text()[:8] + suffix
-	path := filepath.Join(dir, name)
-	target := files.Path("bin", name)
-	data := []byte("Pane P0-06 verified recycle round trip\n")
-	before := sha256.Sum256(data)
-	file := path
-	if directory {
-		file = filepath.Join(path, "nested", "item")
-		must(t, os.MkdirAll(filepath.Dir(file), 0700))
+	must(t, reg.Add("deny", dir, files.Permissions{Stat: true}))
+	if _, err := Delete(reg, device, files.Path("bin", "file")); err != files.AccessDenied {
+		t.Fatalf("authorization: %v", err)
 	}
-	must(t, os.WriteFile(file, data, 0600))
-	if len(binNames(t, dir, suffix)) != 0 {
-		t.Fatal("test suffix collision")
-	}
-	s := &sink{probe: systemProbe{}}
-	receipt, err := run(reg, device, target, s)
-	t.Logf("PreDeleteItem flags=%#x authorized=%t, PostDeleteItem flags=%#x hrDelete=%#x confirmed=%t",
-		s.preFlags, s.pre, s.postFlags, s.deleteHR, s.post)
-	matches := binNames(t, dir, suffix)
-	// Retain the exact identity and path checks even during test cleanup if
-	// Shell reported an unexpected status after completing the move.
-	if receipt == nil && s.pre {
-		for _, candidate := range matches {
-			if strings.HasPrefix(filepath.Base(candidate), "$R") {
-				receipt, _ = s.target.Confirm(candidate)
+	unchanged(t, path, stat, data)
+}
+
+func TestLiveShareRecycleNeverCallsShell(t *testing.T) {
+	for _, directory := range []bool{false, true} {
+		name := "file"
+		if directory {
+			name = "folder"
+		}
+		t.Run(name, func(t *testing.T) {
+			reg, dir := fixture(t)
+			file := filepath.Join(dir, name)
+			if directory {
+				file = filepath.Join(file, "inner", "child")
+				must(t, os.MkdirAll(filepath.Dir(file), 0700))
 			}
-		}
+			data := []byte("live content")
+			must(t, os.WriteFile(file, data, 0600))
+			old, err := os.Stat(file)
+			must(t, err)
+			source := files.Path("bin", name)
+			entry, err := reg.Stat(device, source)
+			must(t, err)
+			calls := 0
+			for _, target := range []files.Target{source, files.ID(entry.FileID)} {
+				err := reg.WithRecycleTarget(device, target, func(*files.RecycleTarget) error { calls++; return nil })
+				if err != files.RecycleUnavailable || calls != 0 {
+					t.Fatalf("err=%v, Shell submissions=%d", err, calls)
+				}
+				receipt, err := Delete(reg, device, target)
+				if err != files.RecycleUnavailable || receipt != nil {
+					t.Fatalf("unexpected delete result: %v, %v", receipt, err)
+				}
+				unchanged(t, file, old, data)
+			}
+			entries, err := os.ReadDir(dir)
+			must(t, err)
+			if len(entries) != 1 || entries[0].Name() != name {
+				t.Fatal("live refusal touched directory")
+			}
+			t.Logf("Shell submissions=%d, original identity, timestamp and bytes unchanged", calls)
+		})
 	}
-	if receipt != nil {
-		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
-			t.Error("original path still present")
-		}
-		if len(matches) != 2 {
-			t.Errorf("expected one $I/$R pair, got %d", len(matches))
-		}
-		if err := Restore(reg, "other", target, receipt); err != files.AccessDenied {
-			t.Errorf("wrong device got %v", err)
-		}
-		if err := Restore(reg, device, files.Path("bin", "elsewhere"), receipt); err != files.AccessDenied {
-			t.Errorf("wrong destination got %v", err)
-		}
-		must(t, Restore(reg, device, target, receipt))
-	}
-	if got := len(binNames(t, dir, suffix)); got != 0 {
-		t.Fatalf("test bin residue %d, suffix %s", got, suffix)
-	}
-	must(t, err)
-	if !s.pre || !s.post || receipt == nil {
-		t.Fatal("missing confirmation")
-	}
-	contents, err := os.ReadDir(dir)
-	must(t, err)
-	if len(contents) != 1 {
-		t.Fatalf("found %d files after restore", len(contents))
-	}
-	restored, err := os.ReadFile(file)
-	must(t, err)
-	if sha256.Sum256(restored) != before {
-		t.Fatal("restored bytes differ")
-	}
-	t.Logf("verified original absent, restored SHA-256 %x, test bin residue=0", before)
 }

@@ -2,12 +2,12 @@ package recycle
 
 import (
 	"bytes"
-	"crypto/rand"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
 	"pane/daemon/internal/files"
@@ -28,6 +28,16 @@ func unchanged(t *testing.T, path string, old os.FileInfo, want []byte) {
 	}
 }
 
+type testTarget struct {
+	name  string
+	bytes int64
+}
+
+func (t testTarget) Path() string    { return t.name }
+func (t testTarget) Volume() string  { return "Volume{isolated}" }
+func (t testTarget) PathLength() int { return len(utf16.Encode([]rune(t.name))) }
+func (t testTarget) Size() int64     { return t.bytes }
+
 func TestRefuseBeforeShell(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -47,7 +57,7 @@ func TestRefuseBeforeShell(t *testing.T) {
 		{"ProbeFailure", func(p *policy) {}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reg, dir := fixture(t)
+			_, dir := fixture(t)
 			rel := "file"
 			data := []byte("must survive")
 			if tc.name == "LongPath" {
@@ -55,11 +65,12 @@ func TestRefuseBeforeShell(t *testing.T) {
 					rel = strings.Repeat("x", 48) + "/" + rel
 				}
 			}
-			if tc.name == "OverQuota" || tc.name == "DirectoryOverQuota" {
+			if tc.name == "OverQuota" {
 				data = bytes.Repeat([]byte("x"), (1<<20)+1)
 			}
 			file := rel
 			if tc.name == "DirectoryOverQuota" {
+				data = bytes.Repeat([]byte("x"), 600<<10)
 				file = rel + "/nested/child"
 			}
 			path := filepath.Join(dir, file)
@@ -67,8 +78,17 @@ func TestRefuseBeforeShell(t *testing.T) {
 			must(t, os.WriteFile(path, data, 0600))
 			orig, err := os.Stat(path)
 			must(t, err)
+			target := testTarget{filepath.Join(dir, rel), orig.Size()}
+			if tc.name == "DirectoryOverQuota" {
+				other := filepath.Join(dir, rel, "sibling")
+				must(t, os.WriteFile(other, data, 0600))
+				sibling, err := os.Stat(other)
+				must(t, err)
+				target.bytes += sibling.Size()
+				defer unchanged(t, other, sibling, data)
+			}
 			called := false
-			s := &sink{probe: policyFunc(func(d, v string) (policy, error) {
+			p := policyFunc(func(d, v string) (policy, error) {
 				called = true
 				p := policy{driveType: windows.DRIVE_FIXED, filesystem: "NTFS", maxCapacityMB: 64}
 				tc.change(&p)
@@ -76,10 +96,9 @@ func TestRefuseBeforeShell(t *testing.T) {
 					return p, os.ErrPermission
 				}
 				return p, nil
-			})}
-			rec, err := run(reg, device, files.Path("bin", rel), s)
-			if !errors.Is(err, files.RecycleUnavailable) || rec != nil || s.vtable != nil ||
-				called != (tc.name != "LongPath") {
+			})
+			err = withReservation(p, target, func() error { t.Fatal("Shell invoked"); return nil })
+			if !errors.Is(err, files.RecycleUnavailable) || called != (tc.name != "LongPath") {
 				t.Fatalf("not refused before Shell: %v", err)
 			}
 			unchanged(t, path, orig, data)
@@ -88,86 +107,61 @@ func TestRefuseBeforeShell(t *testing.T) {
 }
 
 func TestPreDeleteNonRecycleAbort(t *testing.T) {
-	reg, dir := fixture(t)
+	_, dir := fixture(t)
 	data := []byte("predelete")
 	path := filepath.Join(dir, "item")
 	must(t, os.WriteFile(path, data, 0600))
 	old, err := os.Stat(path)
 	must(t, err)
-	err = reg.WithRecycleTarget(device, files.Path("bin", "item"), func(target *files.RecycleTarget) error {
-		s := &sink{target: target}
-		for _, flags := range []uint32{0, 2, tsfMoveAsCopyDelete, tsfDeleteRecycleIfPossible | tsfMoveAsCopyDelete} {
-			if hr := preDelete(s, flags, &shellItem{}); hr != eAbort || s.pre {
-				t.Fatalf("unsafe flags %#x hr=%#x", flags, hr)
-			}
+	s := &sink{}
+	for _, flags := range []uint32{0, 2, tsfMoveAsCopyDelete, tsfDeleteRecycleIfPossible | tsfMoveAsCopyDelete} {
+		if hr := preDelete(s, flags, &shellItem{}); hr != eAbort || s.pre {
+			t.Fatalf("unsafe flags %#x hr=%#x", flags, hr)
 		}
-		return files.RecycleUnavailable
-	})
-	if err != files.RecycleUnavailable {
-		t.Fatalf("got %v", err)
 	}
 	unchanged(t, path, old, data)
 }
 
-func TestPreDeleteRecheckCancelsRealShell(t *testing.T) {
-	reg, dir := fixture(t)
-	if !strings.EqualFold(filepath.VolumeName(dir), "D:") {
-		t.Skip("requires the isolated D: test area")
+func TestConcurrentQuotaReservation(t *testing.T) {
+	dir := t.TempDir()
+	const size = 600 << 10
+	first := testTarget{filepath.Join(dir, "first"), size}
+	second := testTarget{filepath.Join(dir, "second"), size}
+	for _, target := range []testTarget{first, second} {
+		must(t, os.WriteFile(target.name, make([]byte, size), 0600))
 	}
-	suffix := ".p" + rand.Text()[:12]
-	name := "refuse" + suffix
-	data := []byte("the original")
-	path := filepath.Join(dir, name)
-	must(t, os.WriteFile(path, data, 0600))
-	orig, err := os.Stat(path)
-	must(t, err)
+	p := policyFunc(func(string, string) (policy, error) {
+		return policy{driveType: windows.DRIVE_FIXED, filesystem: "NTFS", maxCapacityMB: 1}, nil
+	})
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- withReservation(p, first, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("first reservation failed: %v", err)
+	case <-entered:
+	}
 	calls := 0
-	s := &sink{probe: policyFunc(func(d, v string) (policy, error) {
-		p, err := systemProbe{}.inspect(d, v)
-		calls++
-		if calls > 1 {
-			p.nukeOnDelete = true
-		} // policy tightens between queue and PreDeleteItem
-		return p, err
-	})}
-	rec, err := run(reg, device, files.Path("bin", name), s)
-	if err != files.RecycleUnavailable || rec != nil || calls != 2 || !recycling(s.preFlags) || s.pre || s.post {
-		t.Fatalf("expected real callback cancellation, calls=%d pre=%#x err=%v", calls, s.preFlags, err)
+	submit := func() error { calls++; return nil }
+	err := withReservation(p, second, submit)
+	close(release)
+	must(t, <-done)
+	if err != files.RecycleUnavailable || calls != 0 {
+		t.Fatalf("quota overcommit: calls=%d err=%v", calls, err)
 	}
-	unchanged(t, path, orig, data)
-	if len(binNames(t, dir, suffix)) != 0 {
-		t.Fatal("aborted operation created bin item")
+	must(t, withReservation(p, second, submit))
+	if calls != 1 {
+		t.Fatal("reservation not released on completion")
 	}
-	t.Logf("PreDeleteItem flags=%#x, policy change cancelled, original unchanged", s.preFlags)
-}
-
-func TestPostDeleteRequiresBinItem(t *testing.T) {
-	s := &sink{pre: true}
-	item := &shellItem{}
-	if postDelete(s, tsfDeleteRecycleIfPossible, item, 0, nil) != eAbort ||
-		postDelete(s, tsfDeleteRecycleIfPossible, item, 0x80004005, item) != eAbort ||
-		postDelete(s, 0, item, 0, item) != eAbort || s.post || s.receipt != nil {
-		t.Fatal("accepted an unconfirmed deletion")
+	if err := withReservation(p, first, func() error { return files.RecycleUnavailable }); err != files.RecycleUnavailable {
+		t.Fatalf("cancel: %v", err)
 	}
-}
-
-func TestAuthorizationBeforeShell(t *testing.T) {
-	reg, dir := fixture(t)
-	path := filepath.Join(dir, "file")
-	data := []byte("original")
-	must(t, os.WriteFile(path, data, 0600))
-	stat, err := os.Stat(path)
-	must(t, err)
-	root, err := reg.Stat(device, files.Path("bin", ""))
-	must(t, err)
-	for _, target := range []files.Target{files.Path("bin", ""), files.ID(root.FileID)} {
-		if _, err := Delete(reg, device, target); err != files.InvalidPath {
-			t.Fatalf("root: %v", err)
-		}
-	}
-	must(t, reg.Add("deny", dir, files.Permissions{Stat: true}))
-	if _, err := Delete(reg, device, files.Path("bin", "file")); err != files.AccessDenied {
-		t.Fatalf("authorization: %v", err)
-	}
-	unchanged(t, path, stat, data)
+	must(t, withReservation(p, second, submit))
+	t.Log("1 MiB budget, competing 600 KiB target refused while held, admitted after release")
 }

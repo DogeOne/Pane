@@ -1,12 +1,13 @@
-// Package recycle implements the recoverable-delete effect. Invoke it only
-// after fresh user confirmation and durable reservation of the operation.
-// There is deliberately no permanent-delete or retry path.
+// Package recycle tests recoverable deletion through the Windows Shell.
+// Live shares refuse submission until object and tree binding can be proven.
+// There is no permanent-delete or retry path.
 package recycle
 
 import (
 	"errors"
 	"math"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -26,7 +27,37 @@ type probe interface {
 	inspect(drive, volume string) (policy, error)
 }
 
-func gate(p probe, t *files.RecycleTarget) error {
+type quotaTarget interface {
+	Path() string
+	Volume() string
+	PathLength() int
+	Size() int64
+}
+
+type binKey struct{ sid, volume string }
+
+// Serialize the final quota check and Shell completion for each user's
+// volume. Refuse contention instead of waiting on a potentially reentrant
+// COM thread. No registry or global mutex is held across the callback.
+var activeBins sync.Map
+
+func withReservation(p probe, t quotaTarget, run func() error) error {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return files.RecycleUnavailable
+	}
+	key := binKey{user.User.Sid.String(), strings.ToUpper(t.Volume())}
+	if _, busy := activeBins.LoadOrStore(key, struct{}{}); busy {
+		return files.RecycleUnavailable
+	}
+	defer activeBins.Delete(key)
+	if err := gate(p, t); err != nil {
+		return err
+	}
+	return run()
+}
+
+func gate(p probe, t quotaTarget) error {
 	if t.PathLength() >= windows.MAX_PATH || t.Size() < 0 {
 		return files.RecycleUnavailable
 	}

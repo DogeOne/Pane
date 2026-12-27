@@ -21,13 +21,16 @@ const (
 )
 
 type state struct {
-	path    string // normalized \\?\Volume{GUID}\... without a trailing separator
-	version FileVersion
-	attrs   uint32
+	path       string // normalized \\?\Volume{GUID}\... without a trailing separator
+	version    FileVersion
+	attrs      uint32
+	changeTime int64 // NTFS metadata change stamp, never part of the wire tuple
 }
 
-func (s state) dir() bool      { return s.attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 }
-func (s state) readOnly() bool { return s.attrs&windows.FILE_ATTRIBUTE_READONLY != 0 }
+func (s state) dir() bool { return s.attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 }
+func (s state) readOnlyFile() bool {
+	return !s.dir() && s.attrs&windows.FILE_ATTRIBUTE_READONLY != 0
+}
 func (s state) samePlace(t state) bool {
 	return s.path == t.path && s.version.sameObject(t.version)
 }
@@ -84,6 +87,15 @@ func inspect(f *os.File) (state, error) {
 		id.FileID == [16]byte{} {
 		return state{}, AccessDenied
 	}
+	// LastWriteTime can be restored independently of FileBasicInfo.ChangeTime.
+	var basic struct {
+		Creation, Access, Write, Change int64
+		Attributes                      uint32
+		_                               uint32
+	}
+	if windows.GetFileInformationByHandleEx(h, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic))) != nil || basic.Change == 0 {
+		return state{}, AccessDenied
+	}
 	name, err := finalName(h)
 	if err != nil {
 		return state{}, err
@@ -92,7 +104,7 @@ func inspect(f *os.File) (state, error) {
 	if v.Size < 0 {
 		return state{}, AccessDenied
 	}
-	return state{name, v, info.FileAttributes}, nil
+	return state{name, v, info.FileAttributes, basic.Change}, nil
 }
 
 func checked(f *os.File) (*node, error) {
@@ -137,6 +149,9 @@ func (r *route) stable() error {
 		if err != nil {
 			return err
 		}
+		if s.readOnlyFile() {
+			return AccessDenied
+		}
 		if !s.samePlace(n.state) {
 			return VersionMismatch
 		}
@@ -179,7 +194,16 @@ func (r *route) root(path string) (*node, error) {
 }
 
 func (r *route) walk(d *node, rel string, access, share uint32) (*node, error) {
+	return r.walkChecked(d, rel, access, share, nil)
+}
+
+func (r *route) walkChecked(d *node, rel string, access, share uint32, before func(*node) error) (*node, error) {
 	for rel != "" {
+		if before != nil {
+			if err := before(d); err != nil {
+				return nil, err
+			}
+		}
 		seg, rest, more := strings.Cut(rel, "/")
 		a, s := access, share
 		if more {
@@ -251,15 +275,27 @@ func split(full string) (string, string) {
 	return full[:i], full[i+1:]
 }
 
-// FILE_RENAME_INFORMATION with ReplaceIfExists=false. Both endpoints are
-// handles. The only string the kernel resolves is the new single leaf.
+// A live directory can acquire a new child even with a deny-delete
+// handle. No scan, including an empty result, authorizes a tree rename.
 func (n *node) rename(parent *node, name string) error {
+	if n.dir() {
+		return AccessDenied
+	}
+	return n.renameHandle(parent, name)
+}
+
+// FILE_RENAME_INFORMATION with ReplaceIfExists=false. Directory callers
+// are restricted to our staging objects and verified bin receipts.
+func (n *node) renameHandle(parent *node, name string) error {
 	if strings.Contains(name, "/") || validate(name, true) != nil {
 		return InvalidPath
 	}
 	current, err := inspect(n.File)
 	if err != nil {
 		return err
+	}
+	if current.readOnlyFile() {
+		return AccessDenied
 	}
 	if !current.samePlace(n.state) {
 		return VersionMismatch
@@ -291,6 +327,9 @@ func (n *node) dispose() error {
 	current, err := inspect(n.File)
 	if err != nil {
 		return err
+	}
+	if current.readOnlyFile() {
+		return AccessDenied
 	}
 	if !current.samePlace(n.state) {
 		return VersionMismatch

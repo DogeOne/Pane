@@ -21,11 +21,11 @@ type destination struct {
 	owner  *share
 }
 
-func (v *view) destination(t Target) (destination, error) {
+func (v *view) destination(t Target, op operation) (destination, error) {
 	if t.FileID != "" {
 		return destination{}, InvalidPath
 	}
-	s, rel, _, err := v.resolve(t, true)
+	s, rel, _, err := v.resolve(t, op)
 	if err != nil {
 		return destination{}, err
 	}
@@ -34,7 +34,7 @@ func (v *view) destination(t Target) (destination, error) {
 		return destination{}, err
 	}
 	i := strings.LastIndexByte(rel, '/') + 1
-	parent, err := v.walk(root, strings.TrimSuffix(rel[:i], "/"), list, shareRW)
+	parent, err := v.walkChecked(root, strings.TrimSuffix(rel[:i], "/"), list, shareRW, v.descend(s, op))
 	if err != nil {
 		return destination{}, wire(err)
 	}
@@ -45,6 +45,9 @@ func (v *view) destination(t Target) (destination, error) {
 	p, err := v.permissions(s, parent.path+`\`+name, true)
 	if err != nil {
 		return destination{}, err
+	}
+	if !op.allowed(p) {
+		return destination{}, AccessDenied
 	}
 	// Inspect collisions so that aliased share roots, junctions and hard links
 	// are refused as such. The kernel still enforces no replacement at commit.
@@ -79,12 +82,9 @@ func (v *view) commit(fn func() error) error {
 func (r *Registry) Mkdir(device string, dest Target) error {
 	v := r.begin(device)
 	defer v.close()
-	d, err := v.destination(dest)
+	d, err := v.destination(dest, organize)
 	if err != nil {
 		return err
-	}
-	if !d.perms.Organize {
-		return AccessDenied
 	}
 	return v.commit(func() error {
 		n, err := d.parent.open(d.name, list, shareRW, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE)
@@ -103,12 +103,9 @@ func (r *Registry) Upload(device string, dest Target, src io.Reader, size int64,
 	}
 	v := r.begin(device)
 	defer v.close()
-	d, err := v.destination(dest)
+	d, err := v.destination(dest, upload)
 	if err != nil {
 		return err
-	}
-	if !d.perms.Upload {
-		return AccessDenied
 	}
 	return v.publish(d, src, size, &digest, nil, false)
 }
@@ -135,34 +132,28 @@ func (r *Registry) organize(device string, src, dest Target, move, renameOnly bo
 	if move {
 		access |= del
 	}
-	o, err := v.target(src, true, access, shareRead)
+	o, err := v.target(src, organize, access, shareRead)
 	if err != nil {
 		return err
 	}
-	if !o.perms.Organize {
-		return AccessDenied
-	}
-	d, err := v.destination(dest)
+	d, err := v.destination(dest, organize)
 	if err != nil {
 		return err
 	}
-	if !d.perms.Organize || within(d.parent.path, o.path) {
+	// A live tree can change membership even after the last traversal.
+	// Refuse both a whole-tree rename and a partial cross-volume move.
+	if move && o.dir() || within(d.parent.path, o.path) {
 		return AccessDenied
 	}
 	sameVolume := volume(o.path) == volume(d.parent.path)
 	if move && sameVolume {
-		if o.dir() {
-			if _, err := v.tree(o); err != nil {
-				return err
-			}
-		}
 		return v.commit(func() error { return o.rename(d.parent, d.name) })
 	}
 	if renameOnly {
 		return AccessDenied
 	}
 	if o.dir() {
-		return v.copyDirectory(o, d, move)
+		return v.copyDirectory(o, d, false)
 	}
 	// A plain byte-stream copy cannot preserve named streams. Never dispose
 	// a cross-volume source with other data attached.
@@ -261,6 +252,9 @@ func (v *view) publish(d destination, src io.Reader, size int64, digest *[sha256
 			s, err := inspect(source.File)
 			if err != nil {
 				return err
+			}
+			if s.readOnlyFile() {
+				return AccessDenied
 			}
 			if s.version != source.version || !s.samePlace(source.state) {
 				return VersionMismatch

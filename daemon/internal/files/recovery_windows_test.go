@@ -5,7 +5,23 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
+
+// WithIsolatedRecycleTarget exists only in the files test binary. The
+// external integration tests can exercise real Shell calls on t.TempDir
+// fixtures without adding an opt-in or a bypass to a production registry.
+func (r *Registry) WithIsolatedRecycleTarget(device string, target Target, fn func(*RecycleTarget) error) error {
+	v := r.begin(device)
+	defer v.close()
+	rt, err := v.recycleCandidate(target, shareRead|windows.FILE_SHARE_DELETE)
+	if err != nil {
+		return err
+	}
+	defer rt.finish()
+	return fn(rt)
+}
 
 func TestUnconfirmedRecycleRollback(t *testing.T) {
 	for _, folder := range []bool{false, true} {
@@ -26,7 +42,7 @@ func TestUnconfirmedRecycleRollback(t *testing.T) {
 			data := []byte("independent rollback")
 			must(t, os.MkdirAll(filepath.Dir(file), 0700))
 			must(t, os.WriteFile(file, data, 0600))
-			err := r.WithRecycleTarget(device, Path("main", name), func(rt *RecycleTarget) error {
+			err := r.WithIsolatedRecycleTarget(device, Path("main", name), func(rt *RecycleTarget) error {
 				must(t, rt.Protect())
 				// Even with broad permissions, neither the private copy nor any of
 				// its children are visible in browse results or usable as a target.
@@ -62,7 +78,7 @@ func TestRecycleRechecksIdentity(t *testing.T) {
 	}
 	src := filepath.Join(dir, "input")
 	must(t, os.WriteFile(src, []byte("original"), 0600))
-	err := r.WithRecycleTarget(device, Path("main", "input"), func(rt *RecycleTarget) error {
+	err := r.WithIsolatedRecycleTarget(device, Path("main", "input"), func(rt *RecycleTarget) error {
 		must(t, rt.Protect())
 		must(t, os.Rename(src, src+".old"))
 		must(t, os.WriteFile(src, []byte("replaced"), 0600))
@@ -78,6 +94,8 @@ func TestRecycleRechecksIdentity(t *testing.T) {
 	}
 }
 
+// Check the lower-level copy/verification routine on an isolated tree.
+// Registry.Move refuses live directories, including across volumes.
 func TestCrossVolumeDirectoryCommit(t *testing.T) {
 	r, dir := fixture(t)
 	src := filepath.Join(dir, "input")
@@ -87,9 +105,9 @@ func TestCrossVolumeDirectoryCommit(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(src, "sub", "file"), data, 0600))
 	v := r.begin(device)
 	defer v.close()
-	o, err := v.target(Path("main", "input"), true, read|del, shareRead)
+	o, err := v.target(Path("main", "input"), organize, read|del, shareRead)
 	must(t, err)
-	d, err := v.destination(Path("main", "output"))
+	d, err := v.destination(Path("main", "output"), organize)
 	must(t, err)
 	must(t, v.copyDirectory(o, d, true))
 	v.close()
