@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://connect.invalid/protocol/v1/agent-events.schema.json",
+  "title": "Connect v1 agent capabilities, direct events and diagnostics",
+  "type": "object",
+  "oneOf": [
+    {"$ref": "#/$defs/matrix"},
+    {"$ref": "#/$defs/notification"},
+    {"$ref": "#/$defs/catchUp"},
+    {"$ref": "#/$defs/connection"}
+  ],
+  "$defs": {
+    "capabilityStatus": {"enum": ["native_app", "official_entry", "remote_desktop", "failed", "unverified"]},
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "limitations",
+        "list_sessions",
+        "live_progress",
+        "continue_session",
+        "notifications",
+        "approval",
+        "create_task",
+        "interrupt",
+        "send_attachment"
+      ],
+      "properties": {
+        "version": {"type": "string", "minLength": 1},
+        "limitations": {"type": "string"},
+        "list_sessions": {"$ref": "#/$defs/capabilityStatus"},
+        "live_progress": {"$ref": "#/$defs/capabilityStatus"},
+        "continue_session": {"$ref": "#/$defs/capabilityStatus"},
+        "notifications": {"$ref": "#/$defs/capabilityStatus"},
+        "approval": {"$ref": "#/$defs/capabilityStatus"},
+        "create_task": {"$ref": "#/$defs/capabilityStatus"},
+        "interrupt": {"$ref": "#/$defs/capabilityStatus"},
+        "send_attachment": {"$ref": "#/$defs/capabilityStatus"}
+      }
+    },
+    "matrix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "codex", "antigravity"],
+      "properties": {
+        "kind": {"const": "capabilities"},
+        "codex": {"$ref": "#/$defs/capabilities"},
+        "antigravity": {"$ref": "#/$defs/capabilities"}
+      }
+    },
+    "notification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "seq",
+        "eventId",
+        "agent",
+        "occurredAt",
+        "dedupeKey",
+        "eventType",
+        "delivery",
+        "thirdPartyPush",
+        "signalingRelay"
+      ],
+      "properties": {
+        "kind": {"const": "notification"},
+        "seq": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "eventId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "agent": {"enum": ["codex", "antigravity"]},
+        "occurredAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "dedupeKey": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "eventType": {"enum": ["completed", "awaiting_reply", "awaiting_approval"]},
+        "approvalRef": {"$ref": "idempotency.schema.json#/$defs/approvalTarget"},
+        "delivery": {"const": "direct_only"},
+        "thirdPartyPush": {"const": false},
+        "signalingRelay": {"const": false}
+      },
+      "if": {"properties": {"eventType": {"const": "awaiting_approval"}}},
+      "then": {"required": ["approvalRef"]},
+      "else": {"not": {"required": ["approvalRef"]}}
+    },
+    "catchUp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sinceSeq"],
+      "properties": {
+        "kind": {"const": "catch_up"},
+        "sinceSeq": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      }
+    },
+    "lanPermission": {
+      "description": "A5 Android 17 API 37+ ACCESS_LOCAL_NETWORK covers mDNS and direct LAN IP. Stop on denial or runtime revocation. Offer a scoped system picker or manual guidance.",
+      "enum": [
+        "not_required",
+        "not_requested",
+        "requesting",
+        "granted",
+        "denied",
+        "revoked",
+        "system_picker",
+        "manual_guidance"
+      ]
+    },
+    "verifiedEvidence": {
+      "description": "A2 combined evidence from both endpoints. Neither !TRANSPORT_VPN nor a non-Wintun interface proves direct routing.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["interfacesVerified", "routesVerified", "proxyRiskExcluded", "redirectRiskExcluded"],
+      "properties": {
+        "interfacesVerified": {"const": true},
+        "routesVerified": {"const": true},
+        "proxyRiskExcluded": {"const": true},
+        "redirectRiskExcluded": {"const": true}
+      }
+    },
+    "selectedPair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["localType", "remoteType"],
+      "properties": {
+        "localType": {"enum": ["host", "srflx", "prflx"]},
+        "remoteType": {"enum": ["host", "srflx", "prflx"]}
+      }
+    },
+    "connection": {
+      "description": "Revalidate on network change before resuming. No TURN, relay, UPnP or PCP.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "state", "lanPermission", "transmissionAllowed"],
+      "properties": {
+        "kind": {"const": "connection"},
+        "state": {"enum": ["lan", "ipv6_direct", "ipv4_direct", "unverified_paused", "offline"]},
+        "lanPermission": {"$ref": "#/$defs/lanPermission"},
+        "transmissionAllowed": {"type": "boolean"},
+        "evidence": {"$ref": "#/$defs/verifiedEvidence"},
+        "selectedPair": {"$ref": "#/$defs/selectedPair"},
+        "reason": {
+          "enum": [
+            "network_changed",
+            "insufficient_evidence",
+            "proxy_risk",
+            "relay",
+            "permission",
+            "unreachable",
+            "unknown"
+          ]
+        },
+        "rttMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "state": {"const": "lan"},
+            "transmissionAllowed": {"const": true},
+            "lanPermission": {"enum": ["granted", "not_required", "system_picker"]}
+          },
+          "required": ["evidence"],
+          "not": {"required": ["reason"]}
+        },
+        {
+          "properties": {"state": {"enum": ["ipv6_direct", "ipv4_direct"]}, "transmissionAllowed": {"const": true}},
+          "required": ["evidence", "selectedPair"],
+          "not": {"required": ["reason"]}
+        },
+        {
+          "properties": {"state": {"enum": ["unverified_paused", "offline"]}, "transmissionAllowed": {"const": false}},
+          "required": ["reason"]
+        }
+      ]
+    }
+  }
+}

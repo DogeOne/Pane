@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://connect.invalid/protocol/v1/idempotency.schema.json",
+  "title": "Connect v1 device operation ledger",
+  "type": "object",
+  "oneOf": [{"$ref": "#/$defs/record"}, {"$ref": "#/$defs/lookup"}, {"$ref": "#/$defs/rejection"}],
+  "$defs": {
+    "approvalTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agentInstance", "sessionId", "turnId", "approvalId", "version", "expiresAt"],
+      "properties": {
+        "agentInstance": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "turnId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "approvalId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "expiresAt": {"type": "string", "format": "date-time", "pattern": "Z$"}
+      }
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["idempotencyKey", "deviceId", "opType", "payloadDigest", "issuedAt", "ttlSeconds"],
+      "properties": {
+        "idempotencyKey": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "deviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "opType": {
+          "enum": [
+            "mkdir",
+            "rename",
+            "copy",
+            "move",
+            "recycle",
+            "upload_commit",
+            "create_task",
+            "send_message",
+            "send_attachment",
+            "approve",
+            "deny",
+            "interrupt"
+          ]
+        },
+        "payloadDigest": {
+          "description": "SHA-256 of canonical operation body including target and arguments",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "issuedAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "ttlSeconds": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "approvalRef": {"$ref": "#/$defs/approvalTarget"}
+      },
+      "if": {"properties": {"opType": {"enum": ["approve", "deny"]}}},
+      "then": {"required": ["approvalRef"]},
+      "else": {"not": {"required": ["approvalRef"]}}
+    },
+    "record": {
+      "description": "Unique by authenticated deviceId and idempotencyKey. Persist pending before effects. Never automatically replay uncertain or expired operations.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "binding", "state"],
+      "properties": {
+        "kind": {"const": "record"},
+        "binding": {"$ref": "#/$defs/binding"},
+        "state": {"enum": ["pending", "succeeded", "failed", "uncertain"]}
+      }
+    },
+    "lookup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "deviceId", "idempotencyKey"],
+      "properties": {
+        "kind": {"const": "lookup"},
+        "deviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "idempotencyKey": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}
+      }
+    },
+    "rejection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "deviceId", "idempotencyKey", "code"],
+      "properties": {
+        "kind": {"const": "rejection"},
+        "deviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "idempotencyKey": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "code": {
+          "enum": ["idempotency_conflict", "expired", "stale_approval", "already_claimed", "device_mismatch"]
+        }
+      }
+    }
+  }
+}
