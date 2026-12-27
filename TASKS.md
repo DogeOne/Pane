@@ -17,9 +17,9 @@
 ## 二、Orca Orchestration 执行规范与安全闸门
 
 - **执行模式**：严格按本文件顺序逐项执行，所有开发与审查均通过独立 Orca worker 完成（禁止用普通子代理替代）。
-- **模型与推理等级**（最低不得低于 `high`）：
-  - 开发 Worker：统一使用 `codex` / `gpt-6.3-astra`（按任务复杂度选择 `high` 或 `xhigh`）。
-  - 审查 Worker：使用 `antigravity` / `gemini-4-neon` 或 `codex` / `gpt-6.3-astra`（独立新 worker，按任务选择 `high` 或 `xhigh`）。
+- **模型与推理等级**（`T01` 开发之后最低不得低于 `xhigh`，高危核心任务 `T02–T05` 开发使用 `max`）：
+  - 开发 Worker：统一使用 `codex` / `gpt-6.3-astra`（`T02–T05` 使用 `max`，其余后续任务使用 `xhigh`）。
+  - 审查 Worker：使用 `antigravity` / `gemini-4-neon` 或 `codex` / `gpt-6.3-astra`（独立新 worker，统一使用 `xhigh`）。
 - **单任务闭环**：
   1. 在新子 worktree（`--worktree new-child`）启动开发 worker，完成实现、跑通指定验证命令并 `git commit`，汇报改动摘要与命令输出。
   2. 在**同一 worktree** 启动独立审查 worker，基于与 `master` 的 `git diff` 严格审查，只报真实缺陷并按 `Critical / Important / Minor` 分级，最终输出 `PASS` 或 `REJECT`。
@@ -34,10 +34,10 @@
 
 ## 三、Phase 0（P0）：可行性验证底座与安全/协议基线
 
-> 说明：本机当前已确认 `JDK 17.0.4`（`D:\Program Files\Java\jdk-17.0.4`）、`Android SDK`（`D:\Android\Sdk`，含 `android-35 / 36 / 37.0` 与 `build-tools 36.0.0`）、`RTX 3080 Laptop GPU`、`codex-cli 0.179.0`、`agy 1.6.1`。**Go 1.24+ 尚未安装，且 WinGet 的 FFmpeg/FFprobe 软链目标缺失**；`T02` 及后续 Go/媒体任务开始前需先经用户确认补齐工具链。
+> 说明：本机当前已确认 `JDK 17.0.4`（`D:\Program Files\Java\jdk-17.0.4`）、`Android SDK`（`D:\Android\Sdk`，含 `android-35 / 36 / 37.0` 与 `build-tools 36.0.0`）、`RTX 3080 Laptop GPU`、`codex-cli 0.179.0`、`agy 1.6.1`。经用户授权，Go（1.24+）与 FFmpeg/FFprobe 便携安装至 `D:\Agent\Tools\go` 与 `D:\Agent\Tools\ffmpeg`（不改动全局系统 PATH），供 `T02` 及后续任务通过构建包装脚本或会话 PATH 使用。
 
 - [ ] **T01｜仓库底座、双端共享协议契约与 P0-01 环境依赖核验**（对应 P0-01）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (high)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
   - **目标与交付物**：
     - 初始化仓库结构：`daemon/`、`android/`、`shared/protocol/`、`scripts/`、`docs/p0/`、`.gitignore`、`README.md`。
     - 在 `shared/protocol/` 沉淀机器可校验的 JSON Schema / 协议契约文档：
@@ -52,7 +52,7 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-t01.ps1`
 
 - [ ] **T02｜Windows Go 后台底座：DPAPI 密钥保护、局域网配对、轮换信令频道与 mTLS/HTTP2 认证**（对应 P0-02，依赖 Go 1.24+）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
   - **目标与交付物**：
     - 初始化 `daemon/go.mod`（Go 1.24+，采用零 CGO 纯 Go SQLite 如 `modernc.org/sqlite` 保证 Windows 可复现构建）；SQLite **严禁明文存放私钥**。
     - `internal/crypto`：Windows DPAPI（`CryptProtectData` / `CryptUnprotectData`，当前用户范围）封装，分离管理长期设备身份密钥、每设备独立配对密钥与临时传输证书。
@@ -64,7 +64,7 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/crypto/... ./internal/pairing/... ./internal/signaling/... ./internal/transport/mtls/...; go build ./cmd/connectd"`
 
 - [ ] **T03｜Windows 共享目录安全边界、受限句柄访问与可恢复回收站机制**（对应 P0-06）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - `internal/files`：共享根注册与权限判定（整盘/指定目录、分操作授权；**共享范围重叠时取更严格权限**；移除共享后立即中止读取并屏蔽索引/收藏）。
     - 基于 Go 1.24+ `os.Root` 与 Windows 句柄检查（`CreateFileW`、`FILE_ID_INFO` / `BY_HANDLE_FILE_INFORMATION`、`GetFinalPathNameByHandleW`、重解析点属性）：
@@ -79,7 +79,7 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/files/... ./internal/recycle/..."`
 
 - [ ] **T04｜幂等操作账本、文件变化校验、优先级队列调度与严格直连核验器**（对应 P0-03、P0-04、P0-08）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
   - **目标与交付物**：
     - `internal/idempotency`（P0-08）：SQLite 事务型幂等账本，按 `(device_id, idempotency_key)` 唯一约束先登记再执行；支持 payload 摘要校验（同号不同内容返回冲突拒绝）、TTL 过期禁重放、崩溃后未落盘外部操作标为 `uncertain`（“结果待核对”，严禁盲目重发）；实现审批单次领取状态机（绑定 `agent_instance / session_id / turn_id / approval_id / version / expires_at`）。
     - `internal/transfer`：文件标识（卷序列号 + FileID + 长度 + mtime）变更检测、临时文件断点续传与分块哈希校验、完整校验后再原子提交、源文件替换时立即中止旧传输/播放；提供大目录搜索基线与权限复核过滤（含 FTS5 + `ReadDirectoryChangesW` 增量索引模块与中文/部分文件名测试）。
@@ -90,7 +90,7 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/idempotency/... ./internal/transfer/... ./internal/scheduler/... ./internal/netguard/...; go build ./cmd/connect-bench"`
 
 - [ ] **T05｜媒体引擎：原画随机读接口、FFprobe/FFmpeg 实时转码会话与定位验证**（对应 P0-05，依赖 FFmpeg + FFprobe）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (high)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
   - **目标与交付物**：
     - `internal/media`：
       - 原画随机读服务：基于 `T03` 已验证句柄按 `file_id + file_version + offset + length` 提供字节区间读取，支持文件尾读取、即时取消与文件版本变化熔断。
@@ -102,7 +102,7 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/media/..."`
 
 - [ ] **T06｜Agent 适配器探测桩、直连事件序号账本与 Windows 电源生命周期守护**（对应 P0-07、P0-09、P0-10）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (high)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
   - **目标与交付物**：
     - `internal/agent`（P0-07）：定义统一 Agent 能力模型（8 项能力 + 5 档实测状态标记）与适配器接口；实现 **Codex** 适配器探测（核验 App Server、线程与 `expectedTurnId` 轮次绑定，禁止私改桌面私有数据库，禁止用新建任务冒充续聊）与 **Antigravity** 适配器探测（核验 Sidecar `agentapi`，明确区分 ACP 不加载桌面历史会话）；提供探测命令行 `cmd/connect-agent-probe`，基于本机 `codex-cli 0.179.0` 与 `agy 1.6.1` 如实产出 `docs/p0/07-agent-adapters.md`（无法确认目标的写操作默认禁用并提供官方入口元数据）。
     - `internal/events`（P0-09）：有期限的带单调序号事件存储、断线重连补取（`since_seq`）与去重、补收时重新核对审批权威状态（已处理/过期审批失效）；严禁接入第三方推送或通过信令通道转交通知。输出 `docs/p0/09-notifications.md`。
@@ -115,7 +115,7 @@
 ## 四、Phase 1（P1）：首个局域网试用版（Windows 守护进程 + Android 原生应用）
 
 - [ ] **T07｜Windows `connectd` / `connectctl` 局域网服务端完整集成与离线局域网端到端验证**（对应 P1 电脑端）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
   - **目标与交付物**：
     - 整合 `T02`–`T06` 交付可执行程序 `daemon/cmd/connectd` 与本地管理 CLI `daemon/cmd/connectctl`：
       - 局域网 mDNS/DNS-SD 服务发布（仅发现元数据，无宽带断网可用）。
@@ -152,7 +152,7 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
 - [ ] **T10｜双端协议联调回归、P0→P1 准入门禁核验与可复现产物打包**（对应 P0 汇总与 P1 交付门槛）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
   - **目标与交付物**：
     - 编写双端契约回归测试（Go 与 Kotlin 共用测试向量验证轮换信令频道派生、签名载荷、幂等摘要、原画区间协议一致性）与 `scripts/verify-all.ps1` 一键全量回归脚本。
     - 构建可复现交付产物（`build/connectd.exe`、`build/connectctl.exe`、`build/connect-debug.apk` 及 SHA-256 校验清单）。
