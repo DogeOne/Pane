@@ -88,7 +88,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/files/... ./internal/recycle/..."`
 
-- [ ] **T04｜幂等操作账本、文件变化校验、优先级队列调度与严格直连核验器**（对应 P0-03、P0-04、P0-08）
+- [x] **T04｜幂等操作账本、文件变化校验、优先级队列调度与严格直连核验器**（对应 P0-03、P0-04、P0-08，已合并 `f67d735`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - `internal/idempotency`（P0-08）：SQLite 事务型幂等账本，按 `(device_id, idempotency_key)` 唯一约束先登记再执行；支持 payload 摘要校验（同号不同内容返回冲突拒绝）、TTL 过期禁重放、崩溃后未落盘外部操作标为 `uncertain`（“结果待核对”，严禁盲目重发）；实现审批单次领取状态机（绑定 `agent_instance / session_id / turn_id / approval_id / version / expires_at`）。
@@ -167,6 +167,7 @@
     - 编写双端契约回归测试（Go 与 Kotlin 共用测试向量验证轮换信令频道派生、签名载荷、幂等摘要、原画区间协议一致性）与 `scripts/verify-all.ps1` 一键全量回归脚本。
     - 构建可复现交付产物（`build/paned.exe`、`build/panectl.exe`、`build/pane-debug.apk` 及 SHA-256 校验清单）。
     - 汇总 `docs/p0/SUMMARY.md`（P0 十项自动验证结果 + 准入门禁核对）与 `docs/p1/MANUAL-DEVICE-CHECKLIST.md`（真机实测清单：Android 实机、断宽带局域网、Android 17 局域网权限、Clash 开关切换、异地公网 IPv6/IPv4 直连、RTX 3080 实片转码、Codex/Antigravity 桌面实测、合盖与锁屏远控）。
+    - 按 `ccch1mneyyy/dsh-TUI/README_ZH.md` 标准编写双语根文档 `README.md` 与 `README_ZH.md` 及 `docs/README.md`：顶部居中导航、暗/亮自适应 `<picture>` Hero 与核心特性配图（置于 `docs/assets/readme/`）、统一配色 `flat-square` 徽章、通俗易懂的快速开始与安全提示、结构化文档导航表与如实的实测限制说明。
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1`
 
