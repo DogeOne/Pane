@@ -10,6 +10,7 @@
     {"$ref": "#/$defs/cancel"},
     {"$ref": "#/$defs/abort"},
     {"$ref": "#/$defs/start"},
+    {"$ref": "#/$defs/getFmp4Segment"},
     {"$ref": "#/$defs/segment"},
     {"$ref": "#/$defs/playlist"},
     {"$ref": "#/$defs/getSegment"},
@@ -125,18 +126,34 @@
       "required": ["format", "scope", "prepopulate"],
       "properties": {"format": {"const": "hls"}, "scope": {"const": "session"}, "prepopulate": {"const": false}}
     },
-    "segment": {
+    "getFmp4Segment": {
+      "description": "Pull the next media segment after start_playback returns the sequence-zero init segment and sessionId.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "sessionId", "sequence", "segmentType", "timeline", "dataBase64Url"],
+      "required": ["kind", "sessionId", "sequence"],
+      "properties": {
+        "kind": {"const": "fmp4_get"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
+    "segment": {
+      "description": "One response per start or pull. Match requestId, sessionId and sequence. Stop pulling on isLast.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sessionId", "sequence", "segmentType", "isLast", "timeline", "dataBase64Url"],
       "properties": {
         "kind": {"const": "fmp4_segment"},
         "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
         "sequence": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
         "segmentType": {"enum": ["init", "media"]},
+        "isLast": {"type": "boolean"},
         "timeline": {"$ref": "#/$defs/originalTimeline"},
         "dataBase64Url": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"}
-      }
+      },
+      "if": {"properties": {"segmentType": {"const": "init"}}},
+      "then": {"properties": {"sequence": {"const": 0}, "isLast": {"const": false}}},
+      "else": {"properties": {"sequence": {"minimum": 1}}}
     },
     "playlist": {
       "description": "List only generated segments available immediately via this session.",

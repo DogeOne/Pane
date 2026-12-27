@@ -2,12 +2,13 @@
 param([switch]$Json)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'probe-common.ps1')
 $jdkRoot = 'D:\Program Files\Java\jdk-17.0.4'
 $sdkRoot = 'D:\Android\Sdk'
 
 # Only emit allowlisted fields. Never forward process output, device IDs, paths or errors.
 function Get-ToolHealth {
-    param([string]$Name, [string]$Arguments, [string]$Pattern, [string]$Root)
+    param([string]$Name, [string]$Arguments, [string]$Root, [string]$Pattern = $versionPatterns[$Name])
     $result = [ordered]@{ status = 'missing'; version = $null }
     if ($Root) {
         $exe = [IO.Path]::Combine($Root, "$Name.exe")
@@ -54,26 +55,20 @@ function Get-ToolHealth {
     return $result
 }
 
-function Get-LocationLabel([string]$Path, [string]$Known) {
-    if (!$Path) { return 'unset' }
-    if ($Path.TrimEnd('\') -eq $Known) { return 'known' }
-    return 'other'
-}
-
 function Get-JdkInfo([string]$Root) {
     $label = Get-LocationLabel $Root $jdkRoot
-    if (!$Root) { return @{ location = $label } }
+    if ($label -in 'unset','invalid') { return @{ location = $label } }
     $bin = [IO.Path]::Combine($Root, 'bin')
     return [ordered]@{
         location = $label
-        java = Get-ToolHealth java '-version' $javaPattern $bin
-        javac = Get-ToolHealth javac '-version' $javacPattern $bin
+        java = Get-ToolHealth java '-version' $bin
+        javac = Get-ToolHealth javac '-version' $bin
     }
 }
 
 function Get-SdkInfo([string]$Root) {
     $label = Get-LocationLabel $Root $sdkRoot
-    if (!$Root) { return @{ location = $label } }
+    if ($label -in 'unset','invalid') { return @{ location = $label } }
     $sdk = [ordered]@{ location = $label; exists = [IO.Directory]::Exists($Root) }
     foreach ($folder in 'platforms','build-tools','cmdline-tools','ndk') {
         $dir = [IO.Path]::Combine($Root, $folder)
@@ -81,7 +76,7 @@ function Get-SdkInfo([string]$Root) {
             Where-Object { $_.Name -match '^(latest|(android-)?[0-9]+(\.[0-9]+)*(-rc[0-9]+)?)$' } |
             Select-Object -ExpandProperty Name | Sort-Object)
     }
-    $sdk['platform-tools'] = Get-ToolHealth adb 'version' $adbPattern ([IO.Path]::Combine($Root, 'platform-tools'))
+    $sdk['platform-tools'] = Get-ToolHealth adb 'version' ([IO.Path]::Combine($Root, 'platform-tools'))
     $metadata = [IO.Path]::Combine($Root, 'cmdline-tools', 'latest', 'source.properties')
     $sdk.cmdlineRevision = $null
     foreach ($line in (Get-Content -LiteralPath $metadata -ErrorAction SilentlyContinue)) {
@@ -124,7 +119,7 @@ function Get-AdbDevices {
 }
 
 function Get-MediaTool([string]$Name) {
-    $tool = Get-ToolHealth $Name '-version' "(?m)^$Name version ([A-Za-z0-9._+-]+)\s"
+    $tool = Get-ToolHealth $Name '-version'
     $link = [IO.Path]::Combine($env:LOCALAPPDATA,'Microsoft','WinGet','Links',"$Name.exe")
     $item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
     $tool.winGetLink = 'absent'
@@ -143,24 +138,21 @@ function Get-MediaTool([string]$Name) {
     return $tool
 }
 
-$javaPattern = '(?m)^(?:java|openjdk) version "([0-9._+-]+)"'
-$javacPattern = '(?m)^javac ([0-9._+-]+)\s'
-$adbPattern = '(?m)^Version ([0-9.]+)(?:-|\s)'
 $windows = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-$gpu = Get-ToolHealth nvidia-smi '--query-gpu=driver_version,name --format=csv,noheader' '(?m)^([0-9.]+), ([A-Za-z0-9 _.-]+)\r?$'
+$gpu = Get-ToolHealth nvidia-smi '--query-gpu=driver_version,name --format=csv,noheader'
 $gpu.nvenc = 'unverified'
 $ffmpeg = Get-MediaTool ffmpeg
 if ($ffmpeg.status -eq 'ok') {
-    $encoder = Get-ToolHealth ffmpeg '-hide_banner -encoders' '(?m)^\s*V\S+\s+(h264_nvenc|hevc_nvenc|av1_nvenc)\s'
+    $encoder = Get-ToolHealth ffmpeg '-hide_banner -encoders' -Pattern '(?m)^\s*V\S+\s+(h264_nvenc|hevc_nvenc|av1_nvenc)\s'
     if ($encoder.status -eq 'ok') { $gpu.nvenc = 'encoder_listed_runtime_unverified' }
 }
 $report = [ordered]@{
     os = @{ windowsBuild = "$($windows.CurrentBuild).$($windows.UBR)"; release = $windows.DisplayVersion }
     powershell = $PSVersionTable.PSVersion.ToString()
-    git = Get-ToolHealth git '--version' '(?m)^git version ([0-9.]+(?:rc\d+\.)?(?:windows\.[0-9]+)?)\s'
+    git = Get-ToolHealth git '--version'
     jdk = [ordered]@{
         JAVA_HOME = Get-JdkInfo $env:JAVA_HOME
-        path = @{ java = Get-ToolHealth java '-version' $javaPattern; javac = Get-ToolHealth javac '-version' $javacPattern }
+        path = @{ java = Get-ToolHealth java '-version'; javac = Get-ToolHealth javac '-version' }
         known = Get-JdkInfo $jdkRoot
     }
     androidSdk = [ordered]@{
@@ -168,13 +160,13 @@ $report = [ordered]@{
         ANDROID_SDK_ROOT = Get-SdkInfo $env:ANDROID_SDK_ROOT
         known = Get-SdkInfo $sdkRoot
     }
-    go = Get-ToolHealth go 'version' '(?m)^go version go([0-9.]+(?:rc[0-9]+)?)\s'
+    go = Get-ToolHealth go 'version'
     ffmpeg = $ffmpeg
     ffprobe = Get-MediaTool ffprobe
     gpu = $gpu
-    adb = @{ path = Get-ToolHealth adb 'version' $adbPattern; devices = Get-AdbDevices }
-    codex = Get-ToolHealth codex '--version' '(?m)^codex-cli ([0-9.]+)\s'
-    antigravity = Get-ToolHealth agy '--version' '(?m)^([0-9.]+)\s'
+    adb = @{ path = Get-ToolHealth adb 'version'; devices = Get-AdbDevices }
+    codex = Get-ToolHealth codex '--version'
+    antigravity = Get-ToolHealth agy '--version'
 }
 if ($Json) { $report | ConvertTo-Json -Depth 8 -Compress }
 else { $report | ConvertTo-Json -Depth 8 }

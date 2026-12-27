@@ -17,6 +17,8 @@
     {"$ref": "#/$defs/uploadReady"},
     {"$ref": "#/$defs/uploadCommit"},
     {"$ref": "#/$defs/downloadChunk"},
+    {"$ref": "#/$defs/finishDownload"},
+    {"$ref": "#/$defs/downloadComplete"},
     {"$ref": "#/$defs/organize"},
     {"$ref": "#/$defs/recoverableDelete"},
     {"$ref": "#/$defs/rejection"}
@@ -35,22 +37,30 @@
         }
       }
     },
-    "target": {
-      "oneOf": [
-        {"$ref": "#/$defs/sharePath"},
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["fileId"],
-          "properties": {
-            "fileId": {
-              "description": "Opaque short-lived reference scoped to device and share",
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-]{1,128}$"
-            }
-          }
+    "fileReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fileId"],
+      "properties": {
+        "fileId": {
+          "description": "Opaque short-lived reference scoped to device and share",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
         }
+      }
+    },
+    "target": {
+      "oneOf": [{"$ref": "#/$defs/sharePath"}, {"$ref": "#/$defs/fileReference"}]
+    },
+    "mutationSharePath": {
+      "allOf": [
+        {"$ref": "#/$defs/sharePath"},
+        {"properties": {"relativePath": {"minLength": 1}}}
       ]
+    },
+    "mutationTarget": {
+      "description": "Resolve fileId against the authorized handle. Reject any path or ID that resolves to the share root, including aliases.",
+      "oneOf": [{"$ref": "#/$defs/mutationSharePath"}, {"$ref": "#/$defs/fileReference"}]
     },
     "permissions": {
       "description": "Recheck source and destination against all overlapping shares and Windows ACLs.",
@@ -193,7 +203,7 @@
       "required": ["kind", "destination", "size", "sha256", "collision"],
       "properties": {
         "kind": {"const": "upload"},
-        "destination": {"$ref": "#/$defs/sharePath"},
+        "destination": {"$ref": "#/$defs/mutationSharePath"},
         "size": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
         "sha256": {"description": "Complete file", "type": "string", "pattern": "^[0-9a-f]{64}$"},
         "collision": {"enum": ["keep_both", "confirmed_overwrite"]}
@@ -254,6 +264,29 @@
         "sha256": {"description": "Decoded bytes", "type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
     },
+    "finishDownload": {
+      "description": "Request the full-file digest for the pinned version after all ranges, including resumed or empty files.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion"],
+      "properties": {
+        "kind": {"const": "finish_download"},
+        "fileId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "fileVersion": {"$ref": "#/$defs/fileVersion"}
+      }
+    },
+    "downloadComplete": {
+      "description": "Hash the complete authorized source for this fileVersion. The client must match fileId, fileVersion, size and whole-file SHA-256 against the reassembled temporary file before atomic commit.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion", "wholeFileSha256"],
+      "properties": {
+        "kind": {"const": "download_complete"},
+        "fileId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "fileVersion": {"$ref": "#/$defs/fileVersion"},
+        "wholeFileSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
     "organize": {
       "description": "Binding opType selects mkdir, copy, move or rename.",
       "type": "object",
@@ -261,8 +294,8 @@
       "required": ["kind", "destination", "binding"],
       "properties": {
         "kind": {"const": "organize"},
-        "source": {"$ref": "#/$defs/target"},
-        "destination": {"$ref": "#/$defs/sharePath"},
+        "source": {"$ref": "#/$defs/mutationTarget"},
+        "destination": {"$ref": "#/$defs/mutationSharePath"},
         "binding": {
           "allOf": [
             {"$ref": "idempotency.schema.json#/$defs/binding"},
@@ -281,7 +314,7 @@
       "required": ["kind", "target", "mode", "failClosed", "binding"],
       "properties": {
         "kind": {"const": "recoverable_delete"},
-        "target": {"$ref": "#/$defs/target"},
+        "target": {"$ref": "#/$defs/mutationTarget"},
         "mode": {"const": "recycle_only"},
         "failClosed": {"const": true},
         "binding": {

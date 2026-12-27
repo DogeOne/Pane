@@ -89,7 +89,10 @@
           "payload": {
             "properties": {
               "kind": {
-                "enum": ["upload_chunk", "download_chunk", "read_range", "download", "upload", "upload_ready"]
+                "enum": [
+                  "upload_chunk", "download_chunk", "read_range", "download", "upload", "upload_ready",
+                  "finish_download", "download_complete"
+                ]
               }
             }
           }

@@ -8,7 +8,9 @@ Local snapshot on 2026-12-27 (Asia/Shanghai). From the worktree root run
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-env.ps1 -Json
 ```
 
-The probe checks executables by launching their version command, requiring a successful exit and recognizable output. `missing` means no executable resolved. `broken` includes launch failure, nonzero exit or unrecognized output. `timeout` is a separate failure. Only selected version fields, inventory, location labels and aggregate device counts leave the probe. `known` refers to the paths below, `other` to a different configured root. The report is a dated observation, independent of later installs.
+The probe checks executables by launching their version command, requiring a successful exit and recognizable output. `missing` means no executable resolved. `broken` includes launch failure, nonzero exit or unrecognized output. `timeout` is a separate failure. Only selected version fields, inventory, location labels and aggregate device counts leave the probe. The report is a dated observation, independent of later installs.
+
+For JDK and SDK locations, `known` refers to the local paths below, `other` to another absolute drive path and `unset` to an absent variable. The probe skips quoted, malformed, relative and UNC roots, labels them `invalid` and continues checking the remaining locations. It never prints the configured paths.
 
 | Component | Observed result |
 | --- | --- |
