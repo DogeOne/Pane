@@ -16,12 +16,27 @@ var be = binary.BigEndian
 // searching for fourcc strings inside compressed samples. Bound allocations
 // before reading payloads, including 64-bit extended-size boxes.
 func box(r io.Reader, limit int) (name string, raw, payload []byte, err error) {
+	return readBox(r, limit, false)
+}
+
+func readBox(r io.Reader, limit int, terminal bool) (name string, raw, payload []byte, err error) {
 	var head [16]byte
 	if _, err = io.ReadFull(r, head[:8]); err != nil {
 		return
 	}
 	size := uint64(be.Uint32(head[:4]))
 	header := 8
+	if size == 0 && terminal && string(head[4:8]) == "mdat" {
+		if limit <= 8 {
+			err = ErrMedia
+			return
+		}
+		payload, err = io.ReadAll(io.LimitReader(r, int64(limit)-8+1))
+		if err != nil || len(payload) == 0 || len(payload) > limit-8 {
+			return "", nil, nil, ErrMedia
+		}
+		return "mdat", append(head[:8:8], payload...), payload, nil
+	}
 	if size == 1 {
 		if _, err = io.ReadFull(r, head[8:]); err != nil {
 			return
@@ -60,34 +75,88 @@ func pair(r io.Reader, first, second string) (raw, left, right []byte, err error
 	if err != nil || name != first || len(left) == 0 {
 		return nil, nil, nil, ErrMedia
 	}
-	name, b, right, err := box(r, maxPayload-len(a))
+	name, b, right, err := readBox(r, maxPayload-len(a), first == "moof" && second == "mdat")
 	if err != nil || name != second || len(right) == 0 {
 		return nil, nil, nil, ErrMedia
 	}
 	return append(a, b...), left, right, nil
 }
 
-// FFmpeg maps video first, with no B frames, 90 kHz track and 1 kHz movie.
-// delay_moov preserves the first actual video PTS in an empty edit. Ignoring
-// it loses the gap to the first frame on an arbitrary (especially VFR) seek.
-func videoEdit(moov []byte) (int64, error) {
-	track := child(moov, "trak")
-	mdia := child(track, "mdia")
-	handler := child(mdia, "hdlr")
-	if len(handler) < 12 || string(handler[8:12]) != "vide" {
-		return 0, ErrMedia
+// Our muxer writes a 1 kHz movie clock. Each track has its own clock,
+// decode origin and edit list (including empty video edits and AAC priming).
+type trackTime struct {
+	video              bool
+	scale              int64
+	emptyMS, mediaTime int64
+}
+
+func (t trackTime) ms(ticks int64) int64 {
+	return t.emptyMS + int64(math.Round(float64(ticks-t.mediaTime)*1000/float64(t.scale)))
+}
+
+func trackTimes(moov []byte) (map[uint32]trackTime, error) {
+	result := make(map[uint32]trackTime)
+	r := bytes.NewReader(moov)
+	for r.Len() > 0 {
+		name, _, trak, err := box(r, r.Len())
+		if err != nil {
+			return nil, ErrMedia
+		}
+		if name != "trak" {
+			continue
+		}
+		mdia := child(trak, "mdia")
+		handler := child(mdia, "hdlr")
+		if len(handler) < 12 {
+			return nil, ErrMedia
+		}
+		t := trackTime{video: string(handler[8:12]) == "vide"}
+		// The track ID and media timescale follow the two creation times.
+		field := func(data []byte) uint32 {
+			if len(data) < 16 {
+				return 0
+			}
+			if data[0] == 0 {
+				return be.Uint32(data[12:])
+			}
+			if data[0] == 1 && len(data) >= 24 {
+				return be.Uint32(data[20:])
+			}
+			return 0
+		}
+		id := field(child(trak, "tkhd"))
+		t.scale = int64(field(child(mdia, "mdhd")))
+		if id == 0 || t.scale == 0 {
+			return nil, ErrMedia
+		}
+		if elst := child(child(trak, "edts"), "elst"); elst != nil {
+			edit := fields{data: elst}
+			version, count := edit.word()>>24, edit.word()
+			if count < 1 || count > 2 || version > 1 {
+				return nil, ErrMedia
+			}
+			for range count {
+				var duration, offset int64
+				if version == 1 {
+					duration = int64(edit.word())<<32 | int64(edit.word())
+					offset = int64(edit.word())<<32 | int64(edit.word())
+				} else {
+					duration = int64(edit.word())
+					offset = int64(int32(edit.word()))
+				}
+				if edit.word() != 0x10000 || edit.failed {
+					return nil, ErrMedia
+				}
+				if offset == -1 {
+					t.emptyMS += duration
+				} else {
+					t.mediaTime = offset
+				}
+			}
+		}
+		result[id] = t
 	}
-	edit := child(child(track, "edts"), "elst")
-	if edit == nil {
-		return 0, nil
-	}
-	if len(edit) < 20 || edit[0] != 0 || be.Uint32(edit[4:]) < 1 {
-		return 0, ErrMedia
-	}
-	if be.Uint32(edit[12:]) == math.MaxUint32 {
-		return int64(be.Uint32(edit[8:])), nil
-	}
-	return -int64(be.Uint32(edit[12:])) / 90, nil
+	return result, nil
 }
 
 type fields struct {
@@ -105,16 +174,11 @@ func (f *fields) word() uint32 {
 	return v
 }
 
-// Read the actual video decode base and sample durations. Only one trun per
-// track is produced with frag_interleave=0. Refuse unplanned composition
-// offsets (copy requires no reordering). Durations are rounded at endpoints.
-func videoSpan(moof []byte) (int64, int64, error) {
-	traf := child(moof, "traf")
+// No composition offsets or interleaved runs in this muxing profile.
+func trackSpan(traf []byte, clock trackTime) (int64, int64, error) {
 	tfhd := fields{data: child(traf, "tfhd")}
 	flags := tfhd.word()
-	if tfhd.word() != 1 {
-		return 0, 0, ErrMedia
-	}
+	tfhd.word() // track ID
 	if flags&1 != 0 {
 		tfhd.word()
 		tfhd.word()
@@ -166,7 +230,46 @@ func videoSpan(moof []byte) (int64, int64, error) {
 		}
 		end += uint64(duration)
 	}
-	return (int64(start) + 45) / 90, (int64(end) + 45) / 90, nil
+	return clock.ms(int64(start)), clock.ms(int64(end)), nil
+}
+
+// Keep segment starts on the video random-access point. The presentation
+// window covers every delivered track, including audio beyond the last frame.
+func fragmentSpan(moof []byte, clocks map[uint32]trackTime, first bool) (int64, int64, error) {
+	r := bytes.NewReader(moof)
+	var start, end int64
+	video, seen := false, false
+	for r.Len() > 0 {
+		name, _, traf, err := box(r, r.Len())
+		if err != nil {
+			return 0, 0, ErrMedia
+		}
+		if name != "traf" {
+			continue
+		}
+		tfhd := child(traf, "tfhd")
+		if len(tfhd) < 8 {
+			return 0, 0, ErrMedia
+		}
+		clock, ok := clocks[be.Uint32(tfhd[4:])]
+		if !ok {
+			return 0, 0, ErrMedia
+		}
+		a, b, err := trackSpan(traf, clock)
+		if err != nil {
+			return 0, 0, err
+		}
+		if clock.video || !seen {
+			start = a
+		}
+		video = video || clock.video
+		seen = true
+		end = max(end, b)
+	}
+	if !seen || first && !video || end <= start {
+		return 0, 0, ErrMedia
+	}
+	return start, end, nil
 }
 
 type fragment struct {
@@ -181,7 +284,7 @@ func (s *session) readMP4(input io.Reader) error {
 	if err != nil {
 		return err
 	}
-	edit, err := videoEdit(moov)
+	clocks, err := trackTimes(moov)
 	if err != nil {
 		return err
 	}
@@ -190,18 +293,18 @@ func (s *session) readMP4(input io.Reader) error {
 		if err != nil {
 			return err
 		}
-		start, end, err := videoSpan(moof)
+		start, end, err := fragmentSpan(moof, clocks, init != nil)
 		if err != nil {
 			return err
 		}
 		if init != nil {
-			if s.encoder == "copy" && start+edit != 0 {
+			if !s.validFirst(start) {
 				return ErrMedia
 			}
 			s.publish(FMP4Segment{"fmp4_segment", s.id, 0, "init", false, s.timeline, crypto.Encode(init)})
 			init = nil
 		}
-		base := s.req.Target + edit
+		base := s.req.Target
 		frame := fragment{data, base + start, base + end, false}
 		// Look ahead only to the next box header. The last frame is withheld
 		// until the job exits successfully, preventing false EOS on failure.

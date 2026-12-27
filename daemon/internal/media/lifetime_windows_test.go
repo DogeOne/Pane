@@ -87,8 +87,8 @@ func TestRapidSeek(t *testing.T) {
 		must(t, r.err)
 		final = r.response.(FMP4Segment)
 	}
-	// Two probes and a single encode. No intermediate target spawned a job.
-	if stale != 2 || len(b.audit.pids)-before != 3 || final.Timeline.Position != 6745 {
+	// Metadata remains valid on the pin. Only the final seek starts a job.
+	if stale != 2 || len(b.audit.pids)-before != 1 || final.Timeline.Position != 6745 {
 		t.Fatalf("stale=%d new jobs=%d final=%+v", stale, len(b.audit.pids)-before, final.Timeline)
 	}
 	checkFirst(final, 1080)

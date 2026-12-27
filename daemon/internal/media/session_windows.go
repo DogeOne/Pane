@@ -12,6 +12,12 @@ import (
 
 const seekDelay = 65 * time.Millisecond
 
+type pendingStart struct {
+	playbackID string
+	stop       context.CancelCauseFunc
+	done       chan struct{}
+}
+
 type session struct {
 	peer                      *Peer
 	id, playbackID, requestID string
@@ -23,8 +29,10 @@ type session struct {
 	frames                    chan fragment
 	// During the debounce interval the player still refers to the last
 	// published session. Accept additional seeks from it until publication.
-	seekingFrom    string
-	sourceDuration int64
+	seekingFrom string
+	info        Info
+	order       uint64
+	terminal    bool // guarded by Peer.mu
 
 	// Producer fields. A published init/playlist commits the encoder choice.
 	src       *source
@@ -35,12 +43,11 @@ type session struct {
 	mu       sync.Mutex
 	timeline Timeline
 	starts   []int64
-	ready    []ReadySegment
-	data     map[string][]byte
-	idle     *time.Timer
-	pulling  sync.Mutex
-	next     int64
-	eos      bool
+	hlsWindow
+	idle    *time.Timer
+	pulling sync.Mutex
+	next    int64
+	eos     bool
 }
 
 func (p *Peer) lookup(playbackID, id string) *session {
@@ -54,13 +61,24 @@ func (p *Peer) lookup(playbackID, id string) *session {
 
 func (p *Peer) Stop(playbackID string) {
 	p.mu.Lock()
+	var pending []*pendingStart
+	for prep := range p.preparing {
+		if prep.playbackID == playbackID {
+			prep.stop(ErrClosed)
+			pending = append(pending, prep)
+		}
+	}
 	s := p.sessions[playbackID]
 	if s != nil {
+		s.terminal = true
 		s.cancel(ErrClosed)
 	}
 	p.mu.Unlock()
 	if s != nil {
 		<-s.done
+	}
+	for _, prep := range pending {
+		<-prep.done
 	}
 }
 
@@ -78,31 +96,75 @@ func (p *Peer) Mode(playbackID, sessionID string) (string, error) {
 }
 
 func (p *Peer) start(ctx context.Context, playbackID, requestID string, req StartPlayback) (any, error) {
-	if !crypto.ValidID(playbackID) || !validQuality(req.Quality) || req.Target < 0 || req.Target >= crypto.MaxSafeInteger {
+	if !crypto.ValidID(playbackID) || !validQuality(req.Quality) {
 		return nil, crypto.ErrWire
 	}
 	p.mu.Lock()
 	old := p.sessions[playbackID]
-	if old != nil && old.published.Load() && old.req.Source == req.Source && req.Target >= old.sourceDuration {
+	if old == nil && len(p.engine.slots) == cap(p.engine.slots) {
 		p.mu.Unlock()
-		return nil, ErrTarget
+		return nil, ErrBusy
 	}
-	return p.replace(ctx, playbackID, requestID, req, "", 0)
+	p.startOrder++
+	order := p.startOrder
+	ctx, stop := context.WithCancelCause(ctx)
+	prep := &pendingStart{playbackID, stop, make(chan struct{})}
+	p.preparing[prep] = struct{}{}
+	p.mu.Unlock()
+	defer func() {
+		stop(nil)
+		p.mu.Lock()
+		delete(p.preparing, prep)
+		close(prep.done)
+		p.mu.Unlock()
+	}()
+
+	// Validate before cancelling a previous valid request, including during
+	// debounce. Metadata is immutable and only reused on the very same pin.
+	src, err := p.pin(ctx, req.Source)
+	if err != nil {
+		return nil, err
+	}
+	var info Info
+	if old != nil && old.src == src && old.req.Source == req.Source {
+		info = old.info
+	} else {
+		probeCtx, cancel := context.WithTimeout(ctx, min(15*time.Second, p.engine.config.IdleTimeout))
+		info, err = p.engine.inspect(probeCtx, src)
+		cancel()
+	}
+	if err == nil && (req.Target < 0 || req.Target >= info.DurationMs) {
+		err = ErrTarget
+	}
+	if err == nil {
+		_, err = selectTracks(info, req)
+	}
+	if err != nil {
+		p.unpin(req.FileID, src, context.Cause(ctx) == ErrClosed)
+		return nil, err
+	}
+	p.mu.Lock()
+	return p.replace(ctx, playbackID, requestID, req, "", src, info, order)
 }
 
-// replace requires p.mu and drops it after installing the successor.
-func (p *Peer) replace(ctx context.Context, playbackID, requestID string, req StartPlayback, from string, duration int64) (any, error) {
-	if p.ctx.Err() != nil || ctx.Err() != nil {
-		p.mu.Unlock()
-		return nil, context.Canceled
-	}
+// replace takes ownership of one source reference. It requires p.mu and
+// drops it after installing the successor.
+func (p *Peer) replace(ctx context.Context, playbackID, requestID string, req StartPlayback, from string, src *source, info Info, order uint64) (any, error) {
 	old := p.sessions[playbackID]
+	if p.ctx.Err() != nil || ctx.Err() != nil || old != nil && old.order > order {
+		p.mu.Unlock()
+		p.unpin(req.FileID, src, context.Cause(ctx) == ErrClosed)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrClosed
+	}
 	if old != nil {
 		old.cancel(ErrClosed)
 	}
 	lifetime, cancel := context.WithCancelCause(p.ctx)
 	s := &session{peer: p, id: rand.Text(), playbackID: playbackID, requestID: requestID, req: req,
-		seekingFrom: from, sourceDuration: duration,
+		seekingFrom: from, src: src, info: info, order: order,
 		ctx: lifetime, cancel: cancel, done: make(chan struct{}), initial: make(chan any, 1),
 		frames: make(chan fragment), next: 1}
 	p.sessions[playbackID] = s
@@ -136,8 +198,10 @@ func (s *session) run(old *session) {
 		if p.sessions[s.playbackID] == s {
 			delete(p.sessions, s.playbackID)
 		}
-		close(s.done)
+		terminal := s.terminal
 		p.mu.Unlock()
+		p.unpin(s.req.FileID, s.src, terminal)
+		close(s.done)
 	}()
 	if old != nil {
 		<-old.done
@@ -167,6 +231,10 @@ func (s *session) run(old *session) {
 			return
 		}
 		s.final = fragment{}
+	} else {
+		s.mu.Lock()
+		s.eos = true
+		s.mu.Unlock()
 	}
 	// Release the encoder slot at EOF. The client's local seek window and
 	// the HLS objects remain available until Stop, disconnect or inactivity.
@@ -302,11 +370,15 @@ func (p *Peer) Seek(ctx context.Context, playbackID, sessionID, requestID string
 		p.mu.Unlock()
 		return nil, ErrClosed
 	}
-	if ms < 0 || ms >= s.sourceDuration {
+	if ms < 0 || ms >= s.info.DurationMs {
 		p.mu.Unlock()
 		return nil, ErrTarget
 	}
 	req := s.req
 	req.Target = ms
-	return p.replace(ctx, playbackID, requestID, req, sessionID, s.sourceDuration)
+	p.pinsMu.Lock()
+	s.src.users++
+	p.pinsMu.Unlock()
+	p.startOrder++
+	return p.replace(ctx, playbackID, requestID, req, sessionID, s.src, s.info, p.startOrder)
 }

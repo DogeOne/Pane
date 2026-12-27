@@ -125,7 +125,6 @@ func TestDirectSeek(t *testing.T) {
 			req.Mode = tc.mode
 			req.Quality = "original"
 			init := call[FMP4Segment](t, b.Peer, req)
-			defer b.Stop("player")
 			s := b.lookup("player", init.SessionID)
 			if s == nil || s.encoder != tc.want {
 				t.Fatalf("expected active %s session", tc.want)

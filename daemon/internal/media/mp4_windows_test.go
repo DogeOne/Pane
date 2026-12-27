@@ -6,6 +6,32 @@ import (
 	"testing"
 )
 
+func videoSpan(moof []byte) (int64, int64, error) {
+	return fragmentSpan(moof, map[uint32]trackTime{1: {video: true, scale: 90000}}, true)
+}
+
+func TestTerminalMDAT(t *testing.T) {
+	header := []byte{0, 0, 0, 0, 'm', 'd', 'a', 't'}
+	moof := []byte{0, 0, 0, 9, 'm', 'o', 'o', 'f', 1}
+	want := append(append(moof, header...), 2, 3, 4)
+	raw, _, data, err := pair(bytes.NewReader(want), "moof", "mdat")
+	if err != nil || !bytes.Equal(want, raw) || !bytes.Equal(data, []byte{2, 3, 4}) {
+		t.Fatal("terminal mdat", err)
+	}
+	if _, _, _, err = readBox(bytes.NewReader(want[len(moof):]), 10, true); err == nil {
+		t.Fatal("exceeded budget")
+	}
+	if _, _, _, err = box(bytes.NewReader(want[len(moof):]), 11); err == nil {
+		t.Fatal("nested size zero")
+	}
+	if _, _, _, err = readBox(bytes.NewReader(header), 11, true); err == nil {
+		t.Fatal("empty payload")
+	}
+	if _, _, _, err = readBox(bytes.NewReader([]byte{0, 0, 0, 0, 'm', 'o', 'o', 'f', 1}), 11, true); err == nil {
+		t.Fatal("size-zero moof")
+	}
+}
+
 func TestMP4Boundaries(t *testing.T) {
 	// Include a false box header inside a 64-bit-sized mdat. Only the
 	// declared length determines the cut, regardless of payload contents.

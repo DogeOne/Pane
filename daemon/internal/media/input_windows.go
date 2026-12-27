@@ -23,7 +23,13 @@ type feeder struct {
 	closed       bool
 }
 
-func newFeeder(ctx context.Context, pin *files.VerifiedReader) (*feeder, error) {
+type inputReader interface {
+	io.ReaderAt
+	Version() files.FileVersion
+	Done() <-chan struct{}
+}
+
+func newFeeder(ctx context.Context, pin inputReader) (*feeder, error) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, ErrTool
@@ -71,6 +77,10 @@ func (f *feeder) close() {
 // demuxers, so a playlist/concat file cannot direct a tool to another URL,
 // device or local file. MOV external data references remain disabled.
 func (e *Engine) input(ctx context.Context, src *source, program string, before, after []string, consume output) error {
+	return e.feed(ctx, src, src.reader, program, before, after, consume)
+}
+
+func (e *Engine) feed(ctx context.Context, src *source, reader inputReader, program string, before, after []string, consume output) error {
 	if err := src.check(ctx); err != nil {
 		return err
 	}
@@ -78,7 +88,7 @@ func (e *Engine) input(ctx context.Context, src *source, program string, before,
 	defer cancel(nil)
 	detach := context.AfterFunc(src.ctx, func() { cancel(context.Cause(src.ctx)) })
 	defer detach()
-	f, err := newFeeder(ctx, src.reader)
+	f, err := newFeeder(ctx, reader)
 	if err != nil {
 		return err
 	}

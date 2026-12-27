@@ -3,7 +3,9 @@ package media
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
+	"strings"
 )
 
 func validQuality(q string) bool {
@@ -54,24 +56,10 @@ func selectTracks(i Info, req StartPlayback) (selection, error) {
 func (s *session) produce() error {
 	p := s.peer
 	e := p.engine
-	src, err := p.pin(s.ctx, s.req.Source)
-	if err != nil {
-		return err
-	}
-	s.src = src
+	src := s.src
 	stop := context.AfterFunc(src.ctx, func() { s.cancel(context.Cause(src.ctx)) })
 	context.AfterFunc(s.ctx, func() { stop() })
-
-	info, err := e.inspect(s.ctx, src)
-	if err != nil {
-		return err
-	}
-	if s.req.Target >= info.DurationMs {
-		return ErrTarget
-	}
-	if s.sourceDuration == 0 {
-		s.sourceDuration = info.DurationMs
-	}
+	info := s.info
 	tracks, err := selectTracks(info, s.req)
 	if err != nil {
 		return err
@@ -97,10 +85,87 @@ func (s *session) produce() error {
 	return s.encode(tracks, "libx264")
 }
 
+func (s *session) frameMs() int64 {
+	fps := rate(s.info.Video.Rate)
+	if fps < 1 {
+		return 40
+	}
+	return int64(math.Ceil(1000 / fps))
+}
+
+// A bad demuxer seek must be detected before committing the new stream.
+func (s *session) validFirst(start int64) bool {
+	if s.encoder == "copy" {
+		return start == 0
+	}
+	return start >= 0 && start <= max(100, 2*s.frameMs())
+}
+
 func (s *session) encode(t selection, encoder string) error {
 	s.encoder = encoder
-	before := []string{"-nostdin", "-ss", seconds(s.req.Target)}
-	after := encodeArgs(s.req, t, encoder)
+	if encoder == "copy" {
+		return s.attempt(t, s.req.Target, false)
+	}
+	// Seek early enough to decode a complete GOP before output trimming.
+	// Without an index of active display sets bitmap rendering must start
+	// at the beginning. A late or absent first picture retries from zero.
+	early := max(0, s.req.Target-max(2000, 2*s.info.MaxGOPMs))
+	if t.bitmap.Type != "" {
+		early = 0
+	}
+	remaining := s.info.DurationMs - s.req.Target
+	pad := remaining <= s.frameMs()
+	if vdur, ok := millis(t.video.Duration); ok {
+		begin, _ := millis(t.video.StartTime)
+		videoEnd := begin - s.info.StartMs + vdur
+		if t.audio.Type != "" && videoEnd < s.info.DurationMs-s.frameMs() {
+			pad = true
+			early = min(early, max(0, videoEnd-max(2000, 2*s.info.MaxGOPMs)))
+		}
+	}
+	err := s.attempt(t, early, pad)
+	if err == nil || s.published.Load() || s.ctx.Err() != nil {
+		return err
+	}
+	if early > 0 || !pad {
+		// A missing video duration (common in MKV) can conceal an audio
+		// tail. Decode the final picture and hold it during remaining audio.
+		return s.attempt(t, 0, true)
+	}
+	return err
+}
+
+func (s *session) attempt(t selection, early int64, pad bool) error {
+	before := []string{"-nostdin"}
+	if early > 0 {
+		before = append(before, "-ss", seconds(early))
+	}
+	trim := s.req.Target - early
+	var after []string
+	if trim > 0 {
+		after = append(after, "-ss", seconds(trim))
+	}
+	if s.req.Delivery.Format == "hls" {
+		before = append(before, "-readrate", "1.5", "-readrate_initial_burst", seconds(trim+4000))
+	}
+	var filters []string
+	remaining := s.info.DurationMs - s.req.Target
+	if t.audio.Type != "" {
+		// An input end edit can discard up to one AAC access unit. Flush
+		// that unit through the encoder, with an output stop time so it
+		// cannot extend playback beyond the normalized source duration.
+		after = append(after, "-af", "aresample=48000,apad=pad_len=1024")
+	}
+	if pad {
+		filters = append(filters, "tpad=stop_mode=clone:stop_duration="+seconds(s.info.DurationMs))
+		if remaining <= s.frameMs() {
+			// The final visible picture may straddle the requested time.
+			// Align the held frame with the requested sub-frame remainder.
+			filters = append(filters, "trim=start="+seconds(trim), "setpts=PTS-STARTPTS+ceil("+seconds(trim)+"/TB)")
+		}
+	}
+	after = append(after, "-t", seconds(max(remaining, s.frameMs())))
+	after = append(after, encodeArgs(s.req, t, s.encoder, filters...)...)
 	if s.req.Delivery.Format == "hls" {
 		return s.hls(before, after)
 	}
@@ -111,7 +176,7 @@ func (s *session) encode(t selection, encoder string) error {
 	return s.peer.engine.input(s.ctx, s.src, "ffmpeg", before, after, s.readMP4)
 }
 
-func encodeArgs(req StartPlayback, t selection, encoder string) []string {
+func encodeArgs(req StartPlayback, t selection, encoder string, filters ...string) []string {
 	width, height, kbps := 1920, 1080, 5000
 	switch req.Quality {
 	case "720p":
@@ -122,6 +187,9 @@ func encodeArgs(req StartPlayback, t selection, encoder string) []string {
 		width, height, kbps = t.video.Width, t.video.Height, 6500
 	}
 	scale := fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", width, height)
+	if len(filters) > 0 {
+		scale += "," + strings.Join(filters, ",")
+	}
 	var args []string
 	if t.bitmap.Type != "" {
 		graph := "[0:" + t.video.ID() + "][0:" + t.bitmap.ID() + "]overlay=eof_action=pass:repeatlast=0,format=yuv420p," + scale + "[v]"

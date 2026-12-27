@@ -223,6 +223,7 @@ func (p *Peer) Inspect(ctx context.Context, ref Source) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
+	defer p.unpin(ref.FileID, src, false)
 	return p.engine.inspect(ctx, src)
 }
 
@@ -240,6 +241,7 @@ func (p *Peer) Text(ctx context.Context, ref Source, id string) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
+	defer p.unpin(ref.FileID, src, false)
 	info, err := p.engine.inspect(ctx, src)
 	if err != nil {
 		return nil, err

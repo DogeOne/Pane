@@ -24,7 +24,9 @@ var (
 const maxPayload = 5 << 20 // includes headroom for base64url under scheduler.MaxMessage
 
 type Config struct {
-	MaxConcurrent   int
+	MaxConcurrent int
+	// Maximum bytes held by the live HLS playlist. Zero selects 128 MiB.
+	HLSWindowBytes  int
 	IdleTimeout     time.Duration
 	DisableHardware bool
 	// Private, daemon-controlled parent required for session HLS.
@@ -47,6 +49,9 @@ func New(r *files.Registry, c Config) *Engine {
 	if c.MaxConcurrent < 1 {
 		c.MaxConcurrent = 1
 	}
+	if c.HLSWindowBytes <= 0 {
+		c.HLSWindowBytes = 128 << 20
+	}
 	if c.IdleTimeout <= 0 {
 		c.IdleTimeout = 30 * time.Second
 	}
@@ -61,18 +66,20 @@ type Client struct {
 }
 
 type Peer struct {
-	engine   *Engine
-	device   string
-	client   Client
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mu       sync.Mutex
-	wg       sync.WaitGroup
-	calls    map[string]context.CancelFunc
-	sessions map[string]*session // keyed by the connection-local playback ID
-	pinsMu   sync.Mutex
-	pins     map[string]*source
-	aborts   chan Abort
+	engine     *Engine
+	device     string
+	client     Client
+	ctx        context.Context
+	cancel     context.CancelFunc
+	mu         sync.Mutex
+	wg         sync.WaitGroup
+	calls      map[string]context.CancelFunc
+	startOrder uint64
+	preparing  map[*pendingStart]struct{}
+	sessions   map[string]*session // keyed by the connection-local playback ID
+	pinsMu     sync.Mutex
+	pins       map[string]*source
+	aborts     chan Abort
 }
 
 // Connect binds the pin and session lifetime to a connection, not to the
@@ -80,7 +87,7 @@ type Peer struct {
 func (e *Engine) Connect(connection context.Context, device string, client Client) *Peer {
 	ctx, cancel := context.WithCancel(connection)
 	return &Peer{engine: e, device: device, client: client, ctx: ctx, cancel: cancel,
-		calls: make(map[string]context.CancelFunc), sessions: make(map[string]*session),
+		calls: make(map[string]context.CancelFunc), sessions: make(map[string]*session), preparing: make(map[*pendingStart]struct{}),
 		pins: make(map[string]*source), aborts: make(chan Abort, 64)}
 }
 
@@ -142,68 +149,127 @@ func (p *Peer) Cancel(id string) {
 }
 
 type source struct {
+	// reader, ctx and err are published together by closing ready.
 	reader *files.VerifiedReader
 	ctx    context.Context
+	err    error
+	ready  chan struct{}
+	// Protected by Peer.pinsMu. A Stop requests release after the last user.
+	users            int
+	release, retired bool
 }
 
-// Close on a VerifiedReader retires all streams for that file ID. Keep just
-// one for this grant across probe, playback, seeks, and original reads.
+// A grant has a single opener independent of any requesting context. Never
+// hold the map lock over filesystem operations or while waiting for that pin.
 func (p *Peer) pin(ctx context.Context, ref Source) (*source, error) {
 	if !crypto.ValidID(ref.FileID) || ref.Version.Size < 0 {
 		return nil, crypto.ErrWire
 	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
 	p.pinsMu.Lock()
-	defer p.pinsMu.Unlock()
-	if ctx.Err() != nil || p.ctx.Err() != nil {
-		return nil, context.Canceled
+	src := p.pins[ref.FileID]
+	if src == nil {
+		src = &source{ready: make(chan struct{})}
+		p.pins[ref.FileID] = src
+		p.wg.Go(func() { p.openSource(ref, src) })
 	}
-	if src := p.pins[ref.FileID]; src != nil {
-		if src.reader.Version() != ref.Version {
+	if src.retired {
+		p.pinsMu.Unlock()
+		return nil, files.VersionMismatch
+	}
+	src.users++
+	p.pinsMu.Unlock()
+
+	var err error
+	select {
+	case <-ctx.Done():
+		err = context.Cause(ctx)
+	case <-p.ctx.Done():
+		err = context.Canceled
+	case <-src.ready:
+		switch {
+		case src.err != nil:
+			err = src.err
+		case src.reader.Version() != ref.Version:
 			_ = src.reader.Close()
-			return nil, files.VersionMismatch
+			err = files.VersionMismatch
+		default:
+			err = src.check(ctx)
 		}
-		return src, src.check(ctx)
 	}
+	if err != nil {
+		p.unpin(ref.FileID, src, context.Cause(ctx) == ErrClosed)
+		return nil, err
+	}
+	return src, nil
+}
+
+func (p *Peer) unpin(id string, src *source, terminal bool) {
+	p.pinsMu.Lock()
+	src.users--
+	src.release = src.release || terminal
+	closePin := src.users == 0 && src.release && p.pins[id] == src
+	if closePin {
+		src.retired = true
+		// Leave this entry installed until its handle is actually closed.
+		// A concurrent request cannot open a second pin for a retiring ID.
+	}
+	p.pinsMu.Unlock()
+	if closePin {
+		// Only a terminal Stop can request release while authorization
+		// itself is pending. Individual waiters never wait here on Cancel.
+		<-src.ready
+		if src.reader != nil {
+			_ = src.reader.Close()
+		}
+	}
+}
+
+func (p *Peer) openSource(ref Source, src *source) {
 	reader, err := p.engine.registry.OpenVerifiedReader(p.ctx, p.device, files.ID(ref.FileID), files.Preview, &ref.Version)
 	if err != nil {
 		if err == files.VersionMismatch {
 			_ = p.engine.registry.Release(p.device, ref.FileID)
 		}
-		return nil, files.VersionMismatch
-	}
-	lifetime, cancel := context.WithCancelCause(p.ctx)
-	src := &source{reader, lifetime}
-	p.pins[ref.FileID] = src
-	p.wg.Go(func() {
-		// An attribute-only writer can still alter a file's timestamps.
-		// Detect that even while a player is paused on already cached data.
-		tick := time.NewTicker(250 * time.Millisecond)
-		defer tick.Stop()
-	watch:
-		for {
-			select {
-			case <-reader.Done():
-				break watch
-			case <-tick.C:
-				if src.check(lifetime) != nil {
-					break watch
-				}
-			}
-		}
-		cancel(files.VersionMismatch)
-		_ = reader.Close()
+		src.err = files.VersionMismatch
 		p.pinsMu.Lock()
 		delete(p.pins, ref.FileID)
 		p.pinsMu.Unlock()
-		if p.ctx.Err() == nil {
-			select {
-			case p.aborts <- abort(ref.FileID):
-			default:
-				p.cancel() // never silently drop invalidation
+		close(src.ready)
+		return
+	}
+	lifetime, cancel := context.WithCancelCause(p.ctx)
+	src.reader, src.ctx = reader, lifetime
+	close(src.ready)
+	// Check attribute-only writes while the player is paused.
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+watch:
+	for {
+		select {
+		case <-reader.Done():
+			break watch
+		case <-tick.C:
+			if src.check(lifetime) != nil {
+				break watch
 			}
 		}
-	})
-	return src, src.check(ctx)
+	}
+	cancel(files.VersionMismatch)
+	_ = reader.Close()
+	p.pinsMu.Lock()
+	delete(p.pins, ref.FileID)
+	retired := src.retired
+	p.pinsMu.Unlock()
+	if !retired && p.ctx.Err() == nil {
+		select {
+		case p.aborts <- abort(ref.FileID):
+		default:
+			p.cancel()
+		}
+	}
 }
 
 // Check even after encoding, before publishing cached/transcoded bytes. The
@@ -223,6 +289,7 @@ func (p *Peer) read(ctx context.Context, req OriginalRange) (OriginalBytes, erro
 	if err != nil {
 		return OriginalBytes{}, err
 	}
+	defer p.unpin(req.FileID, src, false)
 	size := req.Version.Size
 	offset := req.Offset
 	if req.Kind == "tail_read" {
