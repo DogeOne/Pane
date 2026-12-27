@@ -3,7 +3,7 @@ package pairing
 import (
 	"time"
 
-	"connect/daemon/internal/crypto"
+	"pane/daemon/internal/crypto"
 )
 
 // Phone is a single-use reference peer for v1 and offline interoperability tests.

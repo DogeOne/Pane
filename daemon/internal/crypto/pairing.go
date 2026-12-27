@@ -45,5 +45,5 @@ func (e *PairingExchange) Secret(peerNonce, transcriptDigest string) ([]byte, er
 	if err != nil {
 		return nil, ErrExchange
 	}
-	return hkdf.Key(sha256.New, shared, salt, "connect/v1/per_device_pairing_key", 32)
+	return hkdf.Key(sha256.New, shared, salt, "pane/v1/per_device_pairing_key", 32)
 }

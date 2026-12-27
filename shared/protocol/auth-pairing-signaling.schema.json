@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://connect.invalid/protocol/v1/auth-pairing-signaling.schema.json",
-  "title": "Connect v1 pairing, mTLS binding and signed signaling",
+  "$id": "https://pane.invalid/protocol/v1/auth-pairing-signaling.schema.json",
+  "title": "Pane v1 pairing, mTLS binding and signed signaling",
   "type": "object",
   "oneOf": [
     {"$ref": "#/$defs/invite"},

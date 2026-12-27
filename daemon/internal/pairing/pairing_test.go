@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/store"
-	"connect/daemon/internal/transport/mtls"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/store"
+	"pane/daemon/internal/transport/mtls"
 )
 
 func check(t *testing.T, err error) {
@@ -33,7 +33,7 @@ func check(t *testing.T, err error) {
 
 func setup(t *testing.T) (*Host, *crypto.Identity, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "connect.db")
+	path := filepath.Join(t.TempDir(), "pane.db")
 	db, err := store.Open(path, "pc")
 	check(t, err)
 	t.Cleanup(func() { db.Close() })
@@ -105,10 +105,10 @@ func TestOfflineLANPairingAndRawSQLiteScan(t *testing.T) {
 	defer client.CloseIdleConnections()
 	base := "https://" + listener.Addr().String()
 	header := make(http.Header)
-	header.Set("Connect-Phone-Id", "phone")
-	header.Set("Connect-Phone-Nonce", phone.Nonce())
+	header.Set("Pane-Phone-Id", "phone")
+	header.Set("Pane-Phone-Nonce", phone.Nonce())
 	c, hdr := post[Invite, Challenge](t, client, base+"/pair/challenge", header, scanned)
-	response, view, err := phone.Respond(c, hdr.Get("Connect-Host-Signature"), time.Now())
+	response, view, err := phone.Respond(c, hdr.Get("Pane-Host-Signature"), time.Now())
 	check(t, err)
 	if !regexp.MustCompile(`^[0-9]{6}$`).MatchString(view.SAS) {
 		t.Fatal("invalid SAS")

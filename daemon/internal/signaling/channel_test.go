@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/store"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/store"
 )
 
 func TestChannelVectorSkewRotationAndRevocation(t *testing.T) {
@@ -19,7 +19,7 @@ func TestChannelVectorSkewRotationAndRevocation(t *testing.T) {
 	for offset := int64(-2); offset <= 2; offset++ {
 		c, err := DeriveChannel(f.key, "pc", "phone", 60, 30000000+offset)
 		check(t, err)
-		if offset == 0 && c.ChannelID != "BugrdCZ0doAVslGhf73BvqktHQB9BLcVy1w49oj38yE" {
+		if offset == 0 && c.ChannelID != "tY-6V3evMwzDUb1gyHvnJ29AFXVGNJJcpSzekZNhCqI" {
 			t.Fatal("v1 channel vector changed")
 		}
 		match, err := resolver.Resolve(c.ChannelID)

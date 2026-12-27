@@ -1,6 +1,6 @@
-# Connect protocol v1
+# Pane protocol v1
 
-These six JSON Schemas use Draft 2020-12. Register the sibling files locally by `$id` before resolving references. The `connect.invalid` identifiers require no network access. Validate roots and enable date-time format checks. Reject unknown versions, fields, duplicate keys, malformed encodings and wrong-direction messages. Breaking changes require a new major version and negotiated support. Additive changes require both peers to support the updated schema before use.
+These six JSON Schemas use Draft 2020-12. Register the sibling files locally by `$id` before resolving references. The `pane.invalid` identifiers require no network access. Validate roots and enable date-time format checks. Reject unknown versions, fields, duplicate keys, malformed encodings and wrong-direction messages. Breaking changes require a new major version and negotiated support. Additive changes require both peers to support the updated schema before use.
 
 ## Encoding and framing
 
@@ -45,4 +45,4 @@ Each start or pull uses a separate HTTP/2 request and response with one JSON env
 
 [Agent events](agent-events.schema.json) records eight capabilities separately for each desktop app. Require the original session and current turn for writes. A launch shortcut earns no native status. Send monotonic per-device events over authenticated direct connections only. No third-party push, signaling relay or wakeup. Notify locally with permission, hide details on lock screen and persist the last acknowledged sequence. Reconnect with `sinceSeq`, deduplicate by event ID and key, refresh current state on retention gaps and recheck approvals before display or action.
 
-Schemas constrain structure. Endpoints enforce state, cryptographic verification, authorization, resource bounds and freshness. Exact key suites, derivation parameters and interoperable test vectors remain for T02 and T10.
+Schemas constrain structure. Endpoints enforce state, cryptographic verification, authorization, resource bounds and freshness. See the [Pane v1 interoperability decisions](../../docs/p0/02-pairing-and-revocation.md#v1-interoperability-decisions) for pairing headers, domain separation, key derivation and the channel test vector.

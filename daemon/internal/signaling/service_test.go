@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/store"
-	"connect/daemon/internal/store/storetest"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/store"
+	"pane/daemon/internal/store/storetest"
 )
 
 func check(t *testing.T, err error) {

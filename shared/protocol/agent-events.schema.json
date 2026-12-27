@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://connect.invalid/protocol/v1/agent-events.schema.json",
-  "title": "Connect v1 agent capabilities, direct events and diagnostics",
+  "$id": "https://pane.invalid/protocol/v1/agent-events.schema.json",
+  "title": "Pane v1 agent capabilities, direct events and diagnostics",
   "type": "object",
   "oneOf": [
     {"$ref": "#/$defs/matrix"},

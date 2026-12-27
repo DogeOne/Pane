@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"connect/daemon/internal/crypto"
+	"pane/daemon/internal/crypto"
 )
 
 const (

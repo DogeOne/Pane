@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	"connect/daemon/internal/crypto"
+	"pane/daemon/internal/crypto"
 )
 
 // Pairing messages use the control lane. The first request presents the QR
@@ -71,11 +71,11 @@ func (h *Host) LANServer(approve func(context.Context, Comparison) (matched, con
 			if err != nil {
 				break
 			}
-			c, proof, err := h.Challenge(m.Payload, r.Header.Get("Connect-Phone-Id"), r.Header.Get("Connect-Phone-Nonce"), spki)
+			c, proof, err := h.Challenge(m.Payload, r.Header.Get("Pane-Phone-Id"), r.Header.Get("Pane-Phone-Nonce"), spki)
 			if err != nil {
 				break
 			}
-			w.Header().Set("Connect-Host-Signature", proof)
+			w.Header().Set("Pane-Host-Signature", proof)
 			reply(w, m.RequestID, c)
 			return
 		case "/pair/response":

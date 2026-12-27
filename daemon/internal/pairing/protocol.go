@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"time"
 
-	"connect/daemon/internal/crypto"
+	"pane/daemon/internal/crypto"
 )
 
 const lifetime = 2 * time.Minute
@@ -86,7 +86,7 @@ func (i Invite) valid(now time.Time) bool {
 }
 
 func roleProof(role string, canonical []byte) []byte {
-	return append([]byte("connect/v1/pairing/"+role+"\x00"), canonical...)
+	return append([]byte("pane/v1/pairing/"+role+"\x00"), canonical...)
 }
 
 func verify(r Response) (Comparison, error) {

@@ -84,7 +84,7 @@ func Verify(spki, data []byte, signature string) bool {
 }
 
 func (i *Identity) MTLSCertificate() (tls.Certificate, error) {
-	return certificate(i.key, "Connect identity", 24*time.Hour)
+	return certificate(i.key, "Pane identity", 24*time.Hour)
 }
 
 // CertificateSource is safe for concurrent TLS callbacks. Publish a new leaf
@@ -118,7 +118,7 @@ func DTLSCertificate() (tls.Certificate, string, error) {
 	if err != nil {
 		return tls.Certificate{}, "", err
 	}
-	cert, err := certificate(key, "Connect DTLS", time.Hour)
+	cert, err := certificate(key, "Pane DTLS", time.Hour)
 	if err != nil {
 		return tls.Certificate{}, "", err
 	}

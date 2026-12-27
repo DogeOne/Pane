@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/store/storetest"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/store/storetest"
 )
 
 func TestBindingsAndStorageIntegrity(t *testing.T) {

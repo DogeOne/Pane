@@ -11,12 +11,12 @@ import (
 	"net/http"
 	"time"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/store"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/store"
 )
 
 var ErrHostKeyChanged = errors.New("unexpected host key, re-pair required")
-var errHandshake = errors.New("invalid Connect TLS peer")
+var errHandshake = errors.New("invalid Pane TLS peer")
 
 // Binding is local policy evidence from the handshake, never a peer assertion.
 type Binding struct {

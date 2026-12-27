@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"connect/daemon/internal/crypto"
-	"connect/daemon/internal/signaling"
-	"connect/daemon/internal/store/storetest"
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/signaling"
+	"pane/daemon/internal/store/storetest"
 )
 
 func TestMachineScopedPeerRequiresHostApproval(t *testing.T) {

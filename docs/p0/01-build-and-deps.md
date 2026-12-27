@@ -1,8 +1,8 @@
-# P0-01 • Windows build and dependency audit
+# P0-01 • Pane Windows build and dependency audit
 
 ## Environment Probe
 
-Local snapshot on 2026-12-27 (Asia/Shanghai). From the worktree root run
+T01 snapshot on 2026-12-27 (Asia/Shanghai). From the worktree root run
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-env.ps1 -Json
@@ -25,6 +25,27 @@ For JDK and SDK locations, `known` refers to the local paths below, `other` to a
 | ADB | PATH `37.0.3`. Existing localhost server on port 5037 returned 0 listed and 0 online devices. No attached phone visible. The read-only `host:devices` query never starts or restarts ADB. With no server this would be `unverified`. |
 | Desktop CLIs | `codex --version` returned `codex-cli 0.179.0`. `agy --version` returned `1.6.1` initially and `1.6.4` on repeat. Record versions anew for T06. No desktop session control tested. |
 
+### Pane verification (T02.5)
+
+The [T02.5 verification command](02-pairing-and-revocation.md#reproduction-and-captured-output) runs the T01 checks on the inherited PATH before adding `D:\Agent\Tools\go\bin` for the Go steps. The T01 checks passed on 2026-12-27.
+
+```text
+PASS scaffold
+PASS 6 schemas, A1-A6 and RFC 8831
+PASS contract regression tests (invalid schema clones rejected)
+PASS probe and binary health (Go missing, FFmpeg broken, FFprobe broken)
+PASS P0-01 audit
+```
+
+In `daemon/` with the portable toolchain and `CGO_ENABLED=0`, `go version`, `go list -m`, `go mod verify` and `go list ./cmd/paned` returned the following.
+
+```text
+go version go1.27.5 windows/amd64
+pane/daemon
+all modules verified
+pane/daemon/cmd/paned
+```
+
 ## Dependency Matrix
 
 Candidates are inputs for the respective implementation task. No dependency resolution, downloads, installation, compilation or redistribution was part of T01. Check each locked artifact's license and transitive notices before packaging.
@@ -43,7 +64,7 @@ Candidates are inputs for the respective implementation task. No dependency reso
 
 ## Gaps/Blockers
 
-- **T02** Go is missing. No `gcc` or `clang` resolved on PATH in a separate check. Windows [race testing](https://go.dev/doc/articles/race_detector) requires cgo and a compiler with mingw-w64 runtime 8 or later. Check `gcc --print-file-name libsynchronization.a` before the first race run. Obtain authorization before provisioning missing tools.
+- **T02** Portable Go is available for `paned`. A separate T01 check found neither `gcc` nor `clang` on PATH. Windows [race testing](https://go.dev/doc/articles/race_detector) requires cgo and a compiler with mingw-w64 runtime 8 or later. Check `gcc --print-file-name libsynchronization.a` before the first race run. Obtain authorization before provisioning missing tools.
 - **T05** Broken WinGet FFmpeg and FFprobe symlinks block media probing and encoding. After approval, verify both binaries and `ffmpeg -encoders`, then run a synthetic encode and decode with the chosen driver. Keep software fallback pending measurements.
 - **T08–T10** `JAVA_HOME` is unset and `ANDROID_HOME` differs from `D:\Android\Sdk`. A process-local wrapper can select existing installations. No ADB phone is currently attached. Android 17 [local network permission](https://developer.android.com/privacy-and-security/local-network-permission), NSD, manual LAN access, route changes, playback and notifications need hardware tests.
 - Desktop CLI version output does not verify original-session read or write support. Native WebRTC provenance, cross-platform compatibility and measured update cost remain open.
@@ -51,6 +72,6 @@ Candidates are inputs for the respective implementation task. No dependency reso
 ## Reproducible Build Plan
 
 1. Record input commit, architecture, exact approved tool versions and artifact SHA-256 checksums. Fail early if an expected executable cannot run. Use explicit paths and child-process environment overrides. Never repair global PATH, environment variables or package links in a build.
-2. T02 pins Go, `go.mod` and `go.sum`. Set `GOTOOLCHAIN=local`, verify modules, vet and test. Run `go test -race ./...` with `CGO_ENABLED=1` and the checked compiler. Build release binaries separately with `CGO_ENABLED=0`, `-mod=readonly -trimpath -buildvcs=false` into `build/`.
-3. T08 adds `scripts/build-android.ps1`. In its child process point `JAVA_HOME` and PATH to the selected JDK, set `ANDROID_HOME` to the complete SDK and clear or align any conflicting `ANDROID_SDK_ROOT`. Verify the platform jar, build tools and ADB. Run the checked-in `gradlew.bat` with pinned distribution SHA-256, repository allowlist, version catalog, dependency locks and verification metadata. Run `testDebugUnitTest lintDebug assembleDebug` with a project-local Gradle cache.
+2. The `pane/daemon` module requires Go 1.27.0 or later and records dependencies in `go.mod` and `go.sum`. Set `GOTOOLCHAIN=local`, verify modules, vet and test. Run `go test -race ./...` with `CGO_ENABLED=1` and the checked compiler. Build release binaries separately with `CGO_ENABLED=0`, `-mod=readonly -trimpath -buildvcs=false` into `build/`.
+3. T08 adds `scripts/build-android.ps1` for `dev.pane.app`. In its child process point `JAVA_HOME` and PATH to the selected JDK, set `ANDROID_HOME` to the complete SDK and clear or align any conflicting `ANDROID_SDK_ROOT`. Verify the platform jar, build tools and ADB. Run the checked-in `gradlew.bat` with pinned distribution SHA-256, repository allowlist, version catalog, dependency locks and verification metadata. Run `testDebugUnitTest lintDebug assembleDebug` with a project-local Gradle cache.
 4. T10 repeats from clean checkouts, records SHA-256 for binaries and APK, compares unsigned outputs and accounts for signing keys and timestamps. Keep signing keys external. No bit-for-bit build claim until this comparison passes.
