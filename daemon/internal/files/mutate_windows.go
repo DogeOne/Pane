@@ -38,6 +38,9 @@ func (v *view) destination(t Target, op operation) (destination, error) {
 	if err != nil {
 		return destination{}, wire(err)
 	}
+	if err := v.descend(s, op)(parent); err != nil {
+		return destination{}, err
+	}
 	if !parent.dir() {
 		return destination{}, InvalidPath
 	}
@@ -136,14 +139,15 @@ func (r *Registry) organize(device string, src, dest Target, move, renameOnly bo
 	if err != nil {
 		return err
 	}
+	// NTFS does not freeze directory membership for the source or the
+	// staging tree. Even an owner-only DACL admits another same-user process.
+	// Refuse before creating any staging directory.
+	if o.dir() {
+		return AccessDenied
+	}
 	d, err := v.destination(dest, organize)
 	if err != nil {
 		return err
-	}
-	// A live tree can change membership even after the last traversal.
-	// Refuse both a whole-tree rename and a partial cross-volume move.
-	if move && o.dir() || within(d.parent.path, o.path) {
-		return AccessDenied
 	}
 	sameVolume := volume(o.path) == volume(d.parent.path)
 	if move && sameVolume {
@@ -151,9 +155,6 @@ func (r *Registry) organize(device string, src, dest Target, move, renameOnly bo
 	}
 	if renameOnly {
 		return AccessDenied
-	}
-	if o.dir() {
-		return v.copyDirectory(o, d, false)
 	}
 	// A plain byte-stream copy cannot preserve named streams. Never dispose
 	// a cross-volume source with other data attached.
@@ -233,7 +234,10 @@ func (v *view) stage(tmp *node, src io.Reader, size int64, expected *[sha256.Siz
 }
 
 func (v *view) publish(d destination, src io.Reader, size int64, digest *[sha256.Size]byte, source *node, move bool) error {
-	tmp, err := d.parent.open(stagePrefix+rand.Text(), read|windows.FILE_WRITE_DATA|del, 0, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
+	if source != nil && source.dir() {
+		return AccessDenied
+	}
+	tmp, err := d.parent.open(stagePrefix+rand.Text(), read|windows.FILE_WRITE_DATA|del, shareRead, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
 	if err != nil {
 		return wire(err)
 	}
@@ -267,7 +271,7 @@ func (v *view) publish(d destination, src io.Reader, size int64, digest *[sha256
 			return err
 		}
 		published = true
-		// Destination is complete and still open exclusively. On any failure
+		// Destination is complete and still excludes writers. On any failure
 		// removing the original, keep the verified copy and signal failure.
 		if move {
 			return source.dispose()

@@ -178,7 +178,7 @@ func (t *RecycleTarget) Protect() error {
 	if t.parent == nil || t.view.stable() != nil {
 		return RecycleUnavailable
 	}
-	guard, err := t.view.stageTree(t.item, t.tree, t.parent, false, true)
+	guard, err := t.view.stageBackup(t.item, t.tree, t.parent)
 	if err != nil {
 		return RecycleUnavailable
 	}
@@ -211,7 +211,7 @@ func (t *RecycleTarget) finish() {
 	}
 	keep = true
 	if errors.Is(err, os.ErrNotExist) && t.view.current() {
-		t.safeguard.publish(t.parent, leaf)
+		t.safeguard.restoreBackup(t.parent, leaf)
 	}
 }
 

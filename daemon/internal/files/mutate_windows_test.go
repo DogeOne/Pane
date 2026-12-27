@@ -3,6 +3,7 @@ package files
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -58,8 +59,8 @@ func TestOrganizeAndPublish(t *testing.T) {
 	must(t, r.Copy(device, copied, upload))
 	want(t, r.Rename(device, Path("main", "nested"), Path("main", "folder")), AccessDenied)
 	assertFile(t, filepath.Join(dir, "nested", "input"), payload)
-	must(t, r.Copy(device, Path("main", "nested"), Path("second", "tree")))
-	assertFile(t, filepath.Join(dest, "tree", "input"), payload)
+	want(t, r.Copy(device, Path("main", "nested"), Path("second", "tree")), AccessDenied)
+	assertFile(t, filepath.Join(dir, "nested", "input"), payload)
 	results, err := r.Search(t.Context(), device, Path("main", ""), "INPU")
 	must(t, err)
 	if len(results) != 1 || results[0].Name != "input" {
@@ -186,4 +187,95 @@ func TestCrossVolumeMoveCommit(t *testing.T) {
 		t.Fatal("move source still exists")
 	}
 	assertFile(t, dst, data)
+}
+
+func TestDirectoryCopyCreatesNoStagingTree(t *testing.T) {
+	r, dir := fixture(t)
+	src, dst := Path("main", "source"), Path("main", "dest")
+	must(t, r.Mkdir(device, src))
+	path := filepath.Join(dir, "source", "child")
+	data := []byte("only the verified file")
+	must(t, os.WriteFile(path, data, 0600))
+	entry, err := r.Stat(device, src)
+	must(t, err)
+	// Observe even a transient staging directory that could admit an
+	// unchecked same-user insertion before a whole-directory rename.
+	watch, err := windows.FindFirstChangeNotification(dir, true, windows.FILE_NOTIFY_CHANGE_DIR_NAME|windows.FILE_NOTIFY_CHANGE_FILE_NAME)
+	must(t, err)
+	defer windows.FindCloseChangeNotification(watch)
+	for _, from := range []Target{src, ID(entry.FileID)} {
+		want(t, r.Copy(device, from, dst), AccessDenied)
+	}
+	state, err := windows.WaitForSingleObject(watch, 0)
+	must(t, err)
+	if state != uint32(windows.WAIT_TIMEOUT) {
+		t.Fatal("created a staging object or destination for a directory copy")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "dest")); !os.IsNotExist(err) {
+		t.Fatal("directory published")
+	}
+	assertFile(t, path, data)
+
+	// The same destination remains usable for a verified single file.
+	must(t, r.Copy(device, Path("main", "source/child"), dst))
+	must(t, r.Move(device, dst, Path("main", "moved")))
+	must(t, r.Rename(device, Path("main", "moved"), Path("main", "renamed")))
+	assertFile(t, filepath.Join(dir, "renamed"), data)
+}
+
+func TestDeniedParentHidesDestinationShareBoundary(t *testing.T) {
+	r, dir := fixture(t)
+	denied := filepath.Join(dir, "denied")
+	leaf := filepath.Join(denied, "child", "leaf")
+	must(t, os.MkdirAll(leaf, 0700))
+	must(t, os.Mkdir(filepath.Join(denied, "ordinary"), 0700))
+	data := []byte("input")
+	must(t, os.WriteFile(filepath.Join(dir, "source"), data, 0600))
+	must(t, r.Add("leaf", leaf, Permissions{}))
+	must(t, r.Add("denied", denied, Permissions{}))
+	check := func(dest Target, code Code) {
+		t.Helper()
+		want(t, r.Mkdir(device, dest), code)
+		want(t, r.Upload(device, dest, bytes.NewReader(data), int64(len(data)), sha256.Sum256(data)), code)
+		want(t, r.Copy(device, Path("main", "source"), dest), code)
+	}
+	for _, name := range []string{"absent", "ordinary", "child"} {
+		check(Path("main", "denied/"+name), AccessDenied)
+		check(Path("denied", name), AccessDenied)
+	}
+	must(t, r.Remove("denied"))
+	check(Path("main", "denied/child"), InvalidPath)
+	if _, err := os.Lstat(filepath.Join(denied, "absent")); !os.IsNotExist(err) {
+		t.Fatal("created a denied sibling")
+	}
+}
+
+func TestSingleFileStagingExcludesWriters(t *testing.T) {
+	r, dir := fixture(t)
+	data := []byte("verified")
+	src := &onRead{Reader: bytes.NewReader(data)}
+	src.read = func() {
+		temp, err := filepath.Glob(filepath.Join(dir, stagePrefix+"*"))
+		must(t, err)
+		if len(temp) != 1 {
+			t.Fatalf("expected one staging file, got %d", len(temp))
+		}
+		// Share all existing rights in the second open. A refusal must be
+		// due to the staging handle's share mode, not the caller's.
+		ptr, err := windows.UTF16PtrFromString(temp[0])
+		must(t, err)
+		for _, access := range []uint32{read, windows.FILE_WRITE_DATA, del} {
+			h, err := windows.CreateFile(ptr, access, shareAll, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+			if err == nil {
+				must(t, windows.CloseHandle(h))
+			}
+			if access == read {
+				must(t, err)
+			} else if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+				t.Fatalf("access %#x: expected sharing violation, got %v", access, err)
+			}
+		}
+	}
+	must(t, r.Upload(device, Path("main", "item"), src, int64(len(data)), sha256.Sum256(data)))
+	assertFile(t, filepath.Join(dir, "item"), data)
 }

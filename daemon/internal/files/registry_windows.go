@@ -26,22 +26,24 @@ type token struct {
 	version                    FileVersion
 	changeTime                 int64
 	expires                    time.Time
+	session                    *readSession // attached once, on the first authorized read
 }
 
 type Registry struct {
-	mu         sync.Mutex
-	shares     map[string]*share
-	tokens     map[string]token
-	readers    map[*VerifiedReader]struct{}
-	generation uint64
-	now        func() time.Time
-	sweep      time.Time
+	mu          sync.Mutex
+	shares      map[string]*share
+	tokens      map[string]token
+	readers     map[*readSession]struct{}
+	nextSession uint64
+	generation  uint64
+	now         func() time.Time
+	sweep       time.Time
 }
 
 func NewRegistry() *Registry {
 	return &Registry{
 		shares: make(map[string]*share), tokens: make(map[string]token),
-		readers: make(map[*VerifiedReader]struct{}), now: time.Now,
+		readers: make(map[*readSession]struct{}), now: time.Now,
 	}
 }
 
@@ -73,7 +75,7 @@ func (r *Registry) Add(id, host string, p Permissions) error {
 		return AccessDenied
 	}
 	r.shares[id] = s
-	r.changed(s.root.path)
+	r.changed(s.root.path, "")
 	return nil
 }
 
@@ -85,41 +87,54 @@ func (r *Registry) Remove(id string) error {
 		return AccessDenied
 	}
 	delete(r.shares, id)
-	r.changed(s.root.path)
+	r.changed(s.root.path, "")
 	return s.anchor.Close()
 }
 
-func (r *Registry) Close() {
+func (r *Registry) Close() error {
 	r.mu.Lock()
 	old := r.shares
 	r.shares = nil
-	r.changed("")
+	r.changed("", "")
+	var err error
 	for _, s := range old {
-		s.anchor.Close()
+		err = errors.Join(err, s.anchor.Close())
 	}
+	return err
 }
 
-// Called locked. Mark cancellations before unlocking, then drain outstanding
-// I/O without holding the registry lock. New restrictions invalidate old grants
-// even when the reader entered via a different, enclosing share.
-func (r *Registry) changed(root string) {
+// RevokeDevice invalidates existing grants and pending requests. The caller
+// authenticates new requests and must refuse a device whose pairing ended.
+func (r *Registry) RevokeDevice(device string) {
+	if device == "" {
+		return
+	}
+	r.mu.Lock()
+	r.changed("", device)
+}
+
+// Called locked. Cancel before unlocking, then drain outstanding I/O outside
+// the registry lock. A covering share can invalidate another share's grants.
+func (r *Registry) changed(root, device string) {
 	r.generation++
+	match := func(path, owner string) bool {
+		return (device == "" || device == owner) && (root == "" || within(path, root))
+	}
 	for id, t := range r.tokens {
-		if root == "" || within(t.path, root) {
+		if match(t.path, t.device) {
 			delete(r.tokens, id)
 		}
 	}
-	var closing []*VerifiedReader
-	for reader := range r.readers {
-		if root == "" || within(reader.target.path, root) {
-			reader.cancel(AccessDenied)
-			delete(r.readers, reader)
-			closing = append(closing, reader)
+	var closing []*readSession
+	for session := range r.readers {
+		if match(session.target.path, session.device) {
+			session.retireLocked()
+			closing = append(closing, session)
 		}
 	}
 	r.mu.Unlock()
-	for _, reader := range closing {
-		reader.closeHandle()
+	for _, session := range closing {
+		session.closeHandle()
 	}
 }
 
@@ -248,8 +263,8 @@ func (v *view) resolve(t Target, op operation) (*share, string, *token, error) {
 		r.mu.Lock()
 		tok, ok := r.tokens[t.FileID]
 		if ok && !r.now().Before(tok.expires) {
-			delete(r.tokens, t.FileID)
-			ok = false
+			r.dropLocked(t.FileID, tok)
+			return nil, "", nil, FileIDExpired
 		}
 		r.mu.Unlock()
 		if !ok || tok.device != v.device {
@@ -341,11 +356,15 @@ func (v *view) descend(s *share, op operation) func(*node) error {
 }
 
 func (v *view) target(t Target, op operation, access, shareMode uint32) (object, error) {
-	mutation := op.mutation()
 	s, rel, tok, err := v.resolve(t, op)
 	if err != nil {
 		return object{}, err
 	}
+	return v.openTarget(s, rel, tok, op, access, shareMode)
+}
+
+func (v *view) openTarget(s *share, rel string, tok *token, op operation, access, shareMode uint32) (object, error) {
+	mutation := op.mutation()
 	root, err := v.rootOf(s)
 	if err != nil {
 		return object{}, err
@@ -414,13 +433,15 @@ func (v *view) entry(s *share, n *node) (Entry, error) {
 	if !now.Before(r.sweep) {
 		r.sweep = now.Add(tokenTTL / 2)
 		for k, t := range r.tokens {
-			if !now.Before(t.expires) {
+			// A pinned token has its own timer and must be closed on expiry.
+			if t.session == nil && !now.Before(t.expires) {
 				delete(r.tokens, k)
 			}
 		}
 	}
 	expires := now.Add(tokenTTL)
-	r.tokens[id] = token{v.device, s.ShareID, rel, n.path, n.version, n.changeTime, expires}
+	r.tokens[id] = token{device: v.device, shareID: s.ShareID, rel: rel, path: n.path,
+		version: n.version, changeTime: n.changeTime, expires: expires}
 	return Entry{"entry", id, expires, name, n.version, n.dir()}, nil
 }
 

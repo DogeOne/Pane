@@ -23,7 +23,7 @@ func fixture(t *testing.T) (*files.Registry, string) {
 	t.Helper()
 	dir := t.TempDir()
 	reg := files.NewRegistry()
-	t.Cleanup(reg.Close)
+	t.Cleanup(func() { _ = reg.Close() })
 	must(t, reg.Add("bin", dir, perms))
 	return reg, dir
 }

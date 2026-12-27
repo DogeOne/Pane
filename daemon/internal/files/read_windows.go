@@ -114,16 +114,13 @@ const (
 	Download
 )
 
-// VerifiedReader deliberately exposes no path, raw descriptor or WriterTo
-// shortcut. It can be used directly as exec.Cmd.Stdin or with io.Copy.
+// VerifiedReader exposes neither a pathname nor a raw handle. Each stream
+// has its own offset. Streams and ranges for one ID share a single pin.
 type VerifiedReader struct {
-	mu       sync.Mutex
-	target   *node
-	registry *Registry
-	ctx      context.Context
-	cancel   context.CancelCauseFunc
-	stop     func() bool
-	closed   bool
+	*readSession
+	caller context.Context
+	cursor sync.Mutex
+	offset int64
 }
 
 // ExternalReopen is the A4 guard for consumers that insist on opening a path.
@@ -139,95 +136,79 @@ func (r *Registry) OpenVerifiedReader(ctx context.Context, device string, t Targ
 	} else if mode != Preview {
 		return nil, AccessDenied
 	}
-	o, err := v.target(t, op, read, shareRead)
+	s, err := v.acquire(ctx, t, op, expected)
 	if err != nil {
 		return nil, err
 	}
-	if o.dir() {
-		return nil, AccessDenied
+	s.mu.Lock()
+	err = s.check(ctx)
+	s.mu.Unlock()
+	if err != nil {
+		s.close()
+		return nil, err
 	}
-	if expected != nil && o.version != *expected {
-		return nil, VersionMismatch
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.generation != v.generation || ctx.Err() != nil {
-		return nil, AccessDenied
-	}
-	c, cancel := context.WithCancelCause(ctx)
-	reader := &VerifiedReader{target: o.node, registry: r, ctx: c, cancel: cancel}
-	// Transfer only the verified file to the reader. Root and ancestor pins
-	// remain owned by the request and can now be released.
-	v.detach(o.node)
-	r.readers[reader] = struct{}{}
-	reader.stop = context.AfterFunc(c, func() { reader.Close() })
-	return reader, nil
+	stop := context.AfterFunc(ctx, func() { s.close() })
+	context.AfterFunc(s.ctx, func() { stop() })
+	return &VerifiedReader{readSession: s, caller: ctx}, nil
 }
 
 func (r *VerifiedReader) Version() FileVersion  { return r.target.version }
 func (r *VerifiedReader) Done() <-chan struct{} { return r.ctx.Done() }
 
-func (r *VerifiedReader) Close() error {
-	reg := r.registry
-	reg.mu.Lock()
-	delete(reg.readers, r)
-	r.cancel(AccessDenied)
-	reg.mu.Unlock()
-	return r.closeHandle()
-}
+// Close ends the entire associated ID grant, including other streams.
+func (r *VerifiedReader) Close() error { return r.close() }
 
-func (r *VerifiedReader) closeHandle() error {
-	// Cancel outstanding I/O before waiting for the current read. The checks
-	// on either side of the read also discard bytes if cancellation raced it.
-	if conn, err := r.target.SyscallConn(); err == nil {
-		_ = conn.Control(func(fd uintptr) { _ = windows.CancelIoEx(windows.Handle(fd), nil) })
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return nil
-	}
-	r.closed = true
-	r.stop()
-	return r.target.Close()
-}
-
-func (r *VerifiedReader) check() error {
-	if r.ctx.Err() != nil {
+func (s *readSession) check(ctx context.Context) error {
+	if s.ctx.Err() != nil || ctx.Err() != nil {
 		return AccessDenied
 	}
-	s, err := inspect(r.target.File)
-	if err == nil && (!s.samePlace(r.target.state) || s.version != r.target.version || s.changeTime != r.target.changeTime) {
-		err = VersionMismatch
-	}
+	state, err := inspect(s.target.File)
 	if err != nil {
-		r.cancel(err)
+		return err
 	}
-	return err
+	if s.ctx.Err() != nil || ctx.Err() != nil {
+		return AccessDenied
+	}
+	if !s.expires.IsZero() && !s.registry.now().Before(s.expires) {
+		return FileIDExpired
+	}
+	if !state.samePlace(s.target.state) || state.version != s.target.version || state.changeTime != s.target.changeTime {
+		return VersionMismatch
+	}
+	return nil
 }
 
-func (r *VerifiedReader) Read(p []byte) (int, error) { return r.read(p, -1) }
+func (r *VerifiedReader) Read(p []byte) (int, error) {
+	r.cursor.Lock()
+	defer r.cursor.Unlock()
+	n, err := r.ReadAt(p, r.offset)
+	r.offset += int64(n)
+	return n, err
+}
+
 func (r *VerifiedReader) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 || off > math.MaxInt64-int64(len(p)) {
 		return 0, InvalidPath
 	}
-	return r.read(p, off)
+	return r.readAt(r.caller, p, off)
 }
 
-func (r *VerifiedReader) read(p []byte, off int64) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.check(); err != nil {
+func (s *readSession) readAt(ctx context.Context, p []byte, off int64) (int, error) {
+	s.mu.Lock()
+	n, err := s.readLocked(ctx, p, off)
+	s.mu.Unlock()
+	if err != nil && !errors.Is(err, io.EOF) {
+		s.close()
+	}
+	return n, err
+}
+
+func (s *readSession) readLocked(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := s.check(ctx); err != nil {
 		return 0, err
 	}
-	var n int
-	var err error
-	if off < 0 {
-		n, err = r.target.Read(p)
-	} else {
-		n, err = r.target.ReadAt(p, off)
-	}
-	if changed := r.check(); changed != nil {
+	n, err := s.target.ReadAt(p, off)
+	if changed := s.check(ctx); changed != nil {
 		clear(p[:n])
 		return 0, changed
 	}
@@ -238,16 +219,20 @@ func (r *VerifiedReader) read(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// ReadRange uses a caller-bounded buffer. A short tail read has io.ReaderAt
-// semantics. The client must supply the matching file ID and complete version.
+// ReadRange retains the first verified data handle between calls. A completed
+// request detaches its context. Cancelling an in-flight request or calling
+// Release terminates the grant. A short tail read has io.ReaderAt semantics.
 func (r *Registry) ReadRange(ctx context.Context, device, fileID string, version FileVersion, offset int64, p []byte) (int, error) {
 	if len(p) == 0 || int64(len(p)) > 1<<53-1 || offset < 0 || offset > math.MaxInt64-int64(len(p)) {
 		return 0, InvalidPath
 	}
-	reader, err := r.OpenVerifiedReader(ctx, device, ID(fileID), Preview, &version)
+	v := r.begin(device)
+	defer v.close()
+	s, err := v.acquire(ctx, ID(fileID), preview, &version)
 	if err != nil {
 		return 0, err
 	}
-	defer reader.Close()
-	return reader.ReadAt(p, offset)
+	stop := context.AfterFunc(ctx, func() { s.close() })
+	defer stop()
+	return s.readAt(ctx, p, offset)
 }

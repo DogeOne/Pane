@@ -93,26 +93,3 @@ func TestRecycleRechecksIdentity(t *testing.T) {
 		t.Fatal("unpublished copy not retired")
 	}
 }
-
-// Check the lower-level copy/verification routine on an isolated tree.
-// Registry.Move refuses live directories, including across volumes.
-func TestCrossVolumeDirectoryCommit(t *testing.T) {
-	r, dir := fixture(t)
-	src := filepath.Join(dir, "input")
-	dst := filepath.Join(dir, "output")
-	data := []byte("directory copy")
-	must(t, os.MkdirAll(filepath.Join(src, "sub"), 0700))
-	must(t, os.WriteFile(filepath.Join(src, "sub", "file"), data, 0600))
-	v := r.begin(device)
-	defer v.close()
-	o, err := v.target(Path("main", "input"), organize, read|del, shareRead)
-	must(t, err)
-	d, err := v.destination(Path("main", "output"), organize)
-	must(t, err)
-	must(t, v.copyDirectory(o, d, true))
-	v.close()
-	assertFile(t, filepath.Join(dst, "sub", "file"), data)
-	if _, err := os.Stat(src); !os.IsNotExist(err) {
-		t.Fatal("source was not moved")
-	}
-}

@@ -21,6 +21,8 @@ func TestPinnedReadRejectsRestoredMtime(t *testing.T) {
 	path := Path("main", "input")
 	entry, err := r.Stat(device, path)
 	must(t, err)
+	unopened, err := r.Stat(device, path)
+	must(t, err)
 	buf := make([]byte, len(original))
 	_, err = r.ReadRange(t.Context(), device, entry.FileID, entry.Version, 0, buf)
 	must(t, err)
@@ -53,6 +55,11 @@ func TestPinnedReadRejectsRestoredMtime(t *testing.T) {
 	}
 	clear(buf)
 	n, err := r.ReadRange(t.Context(), device, entry.FileID, entry.Version, 0, buf)
+	want(t, err, FileIDExpired)
+	if n != 0 {
+		t.Fatal("closed reader returned data")
+	}
+	n, err = r.ReadRange(t.Context(), device, unopened.FileID, unopened.Version, 0, buf)
 	want(t, err, VersionMismatch)
 	if n != 0 || !bytes.Equal(buf, make([]byte, len(buf))) {
 		t.Fatal("stale range returned data")
@@ -185,11 +192,11 @@ func TestLateReadOnlyAttributeBlocksCommit(t *testing.T) {
 	must(t, err)
 	d, err := v.destination(Path("main", "dest"), organize)
 	must(t, err)
-	staged, err := v.stageTree(src, tree, d.parent, false, false)
+	staged, err := v.stageBackup(src, tree, d.parent)
 	must(t, err)
 	defer staged.finish(false)
 	must(t, os.Chmod(leaf, 0400))
-	want(t, v.commit(func() error { return staged.publish(d.parent, d.name) }), AccessDenied)
+	want(t, v.commit(func() error { return staged.restoreBackup(d.parent, d.name) }), AccessDenied)
 	if _, err := os.Lstat(filepath.Join(dir, "dest")); !os.IsNotExist(err) {
 		t.Fatal("published a tree after a child became read-only")
 	}

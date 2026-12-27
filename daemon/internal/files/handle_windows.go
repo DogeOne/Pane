@@ -285,7 +285,7 @@ func (n *node) rename(parent *node, name string) error {
 }
 
 // FILE_RENAME_INFORMATION with ReplaceIfExists=false. Directory callers
-// are restricted to our staging objects and verified bin receipts.
+// are restricted to isolated Shell rollback and verified bin receipts.
 func (n *node) renameHandle(parent *node, name string) error {
 	if strings.Contains(name, "/") || validate(name, true) != nil {
 		return InvalidPath
@@ -321,7 +321,7 @@ func (n *node) renameHandle(parent *node, name string) error {
 	return nil
 }
 
-// Only for private, unpublished staging files, verified cross-volume move
+// Only for private, unpublished staging files, verified cross-volume file move
 // sources, and the matched bin metadata after successful restoration.
 func (n *node) dispose() error {
 	current, err := inspect(n.File)

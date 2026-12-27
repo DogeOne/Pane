@@ -30,7 +30,7 @@ func fixture(t *testing.T) (*Registry, string) {
 	t.Helper()
 	dir := t.TempDir()
 	r := NewRegistry()
-	t.Cleanup(r.Close)
+	t.Cleanup(func() { _ = r.Close() })
 	must(t, r.Add("main", dir, full))
 	return r, dir
 }
