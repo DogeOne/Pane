@@ -52,10 +52,12 @@ type Channels struct {
 	now                 func() time.Time
 	mu                  sync.Mutex
 	bucket              int64
-	cache               map[string][]Channel
+	revision            uint64
+	cache               map[string]Channel
+	failures            map[string]error
 	reset               time.Time
 	byDevice, byChannel map[string]int
-	attempts            int
+	misses              int
 }
 
 func NewChannels(db *store.Store, epochSeconds int64) (*Channels, error) {
@@ -65,14 +67,14 @@ func NewChannels(db *store.Store, epochSeconds int64) (*Channels, error) {
 	return &Channels{db: db, seconds: epochSeconds, now: time.Now, bucket: -1}, nil
 }
 
-func (r *Channels) derive(id string) ([]Channel, error) {
+func (r *Channels) derive(id string, bucket int64) ([]Channel, error) {
 	key, err := r.db.PairingKey(id)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(key)
 	var channels []Channel
-	for b := max(0, r.bucket-1); b <= r.bucket+1; b++ {
+	for b := max(0, bucket-1); b <= bucket+1; b++ {
 		c, err := DeriveChannel(key, r.db.LocalID(), id, r.seconds, b)
 		if err != nil {
 			return nil, err
@@ -82,8 +84,54 @@ func (r *Channels) derive(id string) ([]Channel, error) {
 	return channels, nil
 }
 
-// Resolve only consults cached IDs for devices still active in SQLite.
-// Neither the pairing key nor an authorization decision is cached.
+func isolated(err error) bool {
+	return errors.Is(err, crypto.ErrProtection) || errors.Is(err, crypto.ErrIdentity) || errors.Is(err, store.ErrInactive)
+}
+
+// At most three entries per enrolled peer. No attacker-supplied IDs, secrets
+// or authorization decisions are retained. Publish only complete rebuilds.
+func (r *Channels) rebuild(bucket int64, revision uint64) error {
+	ids, err := r.db.ActiveIDs()
+	if err != nil {
+		return err
+	}
+	index := make(map[string]Channel)
+	failures := make(map[string]error)
+	for _, id := range ids {
+		cs, err := r.derive(id, bucket)
+		if isolated(err) {
+			failures[id] = err
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, c := range cs {
+			index[c.ChannelID] = c
+		}
+	}
+	r.cache, r.failures = index, failures
+	r.bucket, r.revision = bucket, revision
+	return nil
+}
+
+// PeerError is a local diagnostic for the last discovery index.
+func (r *Channels) PeerError(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.failures[id]
+}
+
+func (r *Channels) miss() (Channel, error) {
+	if r.misses >= 256 {
+		return Channel{}, ErrLimited
+	}
+	r.misses++
+	return Channel{}, ErrChannel
+}
+
+// Resolve classifies misses in memory. Charge a recognized channel and
+// its device before the live authenticated lookup, independently of misses.
 func (r *Channels) Resolve(channelID string) (Channel, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -92,49 +140,32 @@ func (r *Channels) Resolve(channelID string) (Channel, error) {
 		r.reset = now.Add(10 * time.Second)
 		r.byDevice = make(map[string]int)
 		r.byChannel = make(map[string]int)
-		r.attempts = 0
+		r.misses = 0
 	}
-	if r.attempts >= 256 {
+	if now.Unix() < 0 || len(channelID) != 43 {
+		return r.miss()
+	}
+	bucket, revision := now.Unix()/r.seconds, r.db.PeerRevision()
+	if bucket != r.bucket || revision != r.revision {
+		if err := r.rebuild(bucket, revision); err != nil {
+			return Channel{}, err
+		}
+	}
+	c, ok := r.cache[channelID]
+	if !ok {
+		return r.miss()
+	}
+	if r.byDevice[c.DeviceID] >= 24 || r.byChannel[channelID] >= 12 {
 		return Channel{}, ErrLimited
 	}
-	r.attempts++
-	if now.Unix() < 0 || len(channelID) != 43 {
-		return Channel{}, ErrChannel
-	}
-	if bucket := now.Unix() / r.seconds; bucket != r.bucket {
-		r.bucket = bucket
-		r.cache = make(map[string][]Channel)
-	}
-	ids, err := r.db.ActiveIDs()
-	if err != nil {
+	r.byDevice[c.DeviceID]++
+	r.byChannel[channelID]++
+	if _, err := r.db.Peer(c.DeviceID); err != nil {
+		if isolated(err) {
+			r.failures[c.DeviceID] = err
+			return Channel{}, ErrChannel
+		}
 		return Channel{}, err
 	}
-	for _, id := range ids {
-		cs, found := r.cache[id]
-		if !found {
-			cs, err = r.derive(id)
-			if errors.Is(err, store.ErrInactive) {
-				continue
-			}
-			if err != nil {
-				return Channel{}, err
-			}
-			r.cache[id] = cs
-		}
-		for _, c := range cs {
-			if !hmac.Equal([]byte(c.ChannelID), []byte(channelID)) {
-				continue
-			}
-			if r.byDevice[id] >= 24 || r.byChannel[channelID] >= 12 {
-				return Channel{}, ErrLimited
-			}
-			if _, err := r.db.Peer(id); err != nil {
-				return Channel{}, err
-			}
-			r.byDevice[id]++
-			r.byChannel[channelID]++
-			return c, nil
-		}
-	}
-	return Channel{}, ErrChannel
+	return c, nil
 }

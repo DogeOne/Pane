@@ -58,7 +58,7 @@ func (c Content) lifetime(now time.Time) (time.Time, error) {
 	return expires, nil
 }
 
-func (c Content) validate() (pins, error) {
+func (c Content) validate() (*sdpBinding, error) {
 	if !crypto.ValidID(c.SessionID) || !crypto.ValidNonce(c.Nonce) || !crypto.ValidNonce(c.OfferNonce) ||
 		c.Nonce == c.OfferNonce || c.Nonce == c.AnswerNonce {
 		return nil, crypto.ErrWire
@@ -94,12 +94,12 @@ func (c Content) validate() (pins, error) {
 		if !validCandidate(c.Candidate) {
 			return nil, ErrCandidate
 		}
-		return fp, nil
+		return &sdpBinding{declared: fp}, nil
 	default:
 		return nil, crypto.ErrWire
 	}
 	if c.SDP == "" || c.AnswerDigest != "" || c.Candidate != "" || c.SDPMid != "" || c.SDPMLineIndex != nil {
 		return nil, crypto.ErrWire
 	}
-	return fp, checkSDP(c.SDP, fp)
+	return checkSDP(c.SDP, fp)
 }

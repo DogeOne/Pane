@@ -21,13 +21,13 @@ type exchange struct {
 }
 
 type Host struct {
-	db       *store.Store
-	now      func() time.Time
-	mu       sync.Mutex
-	invites  map[string]issued
-	pending  map[string]exchange
-	window   time.Time
-	attempts int
+	db        *store.Store
+	now       func() time.Time
+	mu        sync.Mutex
+	invites   map[string]issued
+	pending   map[string]exchange
+	missReset time.Time
+	misses    int
 }
 
 func NewHost(db *store.Store) *Host {
@@ -71,20 +71,25 @@ func (h *Host) Challenge(i Invite, phoneID, phoneNonce string, phoneSPKI []byte)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
-	h.prune(now)
-	if !now.Before(h.window) {
-		h.window = now.Add(time.Minute)
-		h.attempts = 0
+	// A known token has exactly one attempt of its own. Misses only pay
+	// for a bounded lookup, never a scan of all pending exchanges or proofs.
+	var invite issued
+	if len(i.InviteToken) == 43 {
+		invite = h.invites[i.InviteToken]
+		delete(h.invites, i.InviteToken)
 	}
-	if h.attempts >= 32 {
-		return Challenge{}, "", ErrLimited
-	}
-	h.attempts++
-	invite, ok := h.invites[i.InviteToken]
-	if !ok {
+	if !invite.expiry.After(now) {
+		if !now.Before(h.missReset) {
+			h.missReset = now.Add(time.Minute)
+			h.misses = 0
+		}
+		if h.misses >= 32 {
+			return Challenge{}, "", ErrLimited
+		}
+		h.misses++
 		return Challenge{}, "", ErrInvite
 	}
-	delete(h.invites, i.InviteToken)
+	h.prune(now)
 	digest, err := crypto.Digest(i)
 	if err != nil || digest != invite.digest || !i.valid(now) {
 		return Challenge{}, "", ErrInvite

@@ -250,6 +250,43 @@ func TestExpiredUnknownReusedAndConcurrentQR(t *testing.T) {
 	}
 }
 
+func TestUnknownInviteFloodDoesNotBlockValidQR(t *testing.T) {
+	h, key, _ := setup(t)
+	now := time.Now()
+	h.now = func() time.Time { return now }
+	first, err := h.CreateInvite()
+	check(t, err)
+	second, err := h.CreateInvite()
+	check(t, err)
+	try := func(i Invite) error {
+		_, _, err := h.Challenge(i, "phone", crypto.Nonce(), key.SPKI())
+		return err
+	}
+	for i := range 100 {
+		invalid := first
+		invalid.InviteToken = crypto.Nonce()
+		if i%2 == 1 {
+			invalid.InviteToken = "bad"
+		}
+		want := ErrInvite
+		if i >= 32 {
+			want = ErrLimited
+		}
+		if err := try(invalid); !errors.Is(err, want) {
+			t.Fatalf("unknown attempt %d: %v", i, err)
+		}
+	}
+	check(t, try(first))
+	if err := try(first); err == nil {
+		t.Fatal("consumed token could be reused")
+	}
+	check(t, try(second))
+	now = now.Add(time.Minute)
+	if err := try(second); !errors.Is(err, ErrInvite) {
+		t.Fatal("miss limit did not reset", err)
+	}
+}
+
 func start(t *testing.T, h *Host, key *crypto.Identity, id string) (*Phone, Challenge, string) {
 	t.Helper()
 	i, err := h.CreateInvite()

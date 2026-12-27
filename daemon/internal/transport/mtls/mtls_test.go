@@ -3,6 +3,7 @@ package mtls
 import (
 	"bytes"
 	"crypto/tls"
+	"database/sql"
 	"errors"
 	"io"
 	"net"
@@ -189,6 +190,47 @@ func TestHandshakeRejectsUnknownMissingMismatchedAndChangedHostKey(t *testing.T)
 		t.Fatal("same leaf")
 	}
 	f.expectDevice(t, client(t, renewed), "phone")
+}
+
+func TestTamperedBindingBlocksNewHandshakesAndExistingStreams(t *testing.T) {
+	for _, change := range []string{"replace SPKI and hash", "corrupt seal"} {
+		t.Run(change, func(t *testing.T) {
+			f := start(t)
+			key, _ := f.pair(t, "phone")
+			pin := f.db.Identity().Fingerprint()
+			cfg, err := ClientTLSConfig(key, pin)
+			check(t, err)
+			existing := client(t, cfg)
+			f.expectDevice(t, existing, "phone")
+			db, err := sql.Open("sqlite", f.path)
+			check(t, err)
+			defer db.Close()
+			if change == "replace SPKI and hash" {
+				key, err = crypto.NewIdentity()
+				check(t, err)
+				_, err = db.Exec("UPDATE devices SET public_spki=?,fingerprint=?", key.SPKI(), key.Fingerprint())
+			} else {
+				_, err = db.Exec("UPDATE devices SET sealed_secret=zeroblob(80)")
+			}
+			check(t, err)
+			changed, err := ClientTLSConfig(key, pin)
+			check(t, err)
+			// A TLS 1.3 client may finish its side before the server verifies
+			// the client certificate. No HTTP/2 SETTINGS may follow.
+			raw, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", f.addr, changed.Clone())
+			if err == nil {
+				defer raw.Close()
+				check(t, raw.SetReadDeadline(time.Now().Add(3*time.Second)))
+				n, err := raw.Read(make([]byte, 9))
+				var timeout net.Error
+				if n != 0 || err == nil || (errors.As(err, &timeout) && timeout.Timeout()) {
+					t.Fatal("server failed to reject during handshake", n, err)
+				}
+			}
+			f.expectDenied(t, client(t, changed))
+			f.expectDenied(t, existing)
+		})
+	}
 }
 
 func TestImmediateRevocationStopsStreamsSocketsAndChannels(t *testing.T) {

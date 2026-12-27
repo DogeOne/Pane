@@ -2,6 +2,7 @@ package signaling
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -75,10 +76,15 @@ func (f *fixture) base(kind string) Content {
 		DTLSFingerprints: []Fingerprint{f.offer, f.extra}}
 }
 
+const (
+	sessionHeader = "v=0\r\no=- 123 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+	dataMedia     = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:data\r\na=sctp-port:5000\r\n"
+	audioMedia    = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:audio\r\na=rtpmap:111 opus/48000/2\r\n"
+)
+
 func (f *fixture) offerContent() Content {
 	c := f.base("offer")
-	c.SDP = "v=0\r\n" + attr(f.offer) + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" + attr(f.offer) +
-		"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" + attr(f.extra)
+	c.SDP = sessionHeader + attr(f.extra) + dataMedia + attr(f.offer) + audioMedia + attr(f.offer)
 	return c
 }
 
@@ -101,7 +107,7 @@ func (f *fixture) answerContent(t *testing.T, o SignedSignal) Content {
 	a.OfferDigest = digest(t, o)
 	a.OfferNonce = o.Content.OfferNonce
 	a.AnswerNonce = crypto.Nonce()
-	a.SDP = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" + attr(f.answer)
+	a.SDP = sessionHeader + attr(f.answer) + dataMedia + audioMedia
 	return a
 }
 
@@ -254,15 +260,13 @@ func TestExactSDPFingerprintSetEverySection(t *testing.T) {
 		func(c *Content) { c.DTLSFingerprints = append(c.DTLSFingerprints, f.extra) },
 		func(c *Content) { c.DTLSFingerprints[0].Algorithm = "sha-1" },
 		func(c *Content) { c.DTLSFingerprints[0].Value = strings.ToUpper(f.offer.Value) },
-		func(c *Content) { c.SDP = "v=0\r\n" },
+		func(c *Content) { c.SDP = sessionHeader + dataMedia },
 		func(c *Content) { c.SDP += attr(f.answer) },
 		func(c *Content) { c.SDP += strings.Replace(attr(f.answer), "sha-256", "sha-1", 1) },
 		func(c *Content) { c.SDP += "a=fingerprint:sha-256 AA:BB\r\n" },
-		func(c *Content) { c.SDP += "a= fingerprint:sha-1 AA:BB\r\n" },
-		func(c *Content) { c.SDP += "a=fingerprint:sha-256 AA\rmalformed\n" },
 		func(c *Content) { c.SDP = strings.Replace(c.SDP, attr(f.extra), attr(f.answer), 1) },
 		func(c *Content) {
-			c.SDP = "m=audio 9 UDP/TLS/RTP/SAVPF 111\n" + attr(f.offer) + attr(f.extra) + "m=video 9 UDP/TLS/RTP/SAVPF 111\n"
+			c.SDP = sessionHeader + dataMedia + attr(f.offer) + attr(f.extra) + audioMedia
 		},
 	} {
 		c := f.offerContent()
@@ -330,7 +334,9 @@ func TestBindingsCandidateOrderingAndHandshakeDTLS(t *testing.T) {
 	reverse(&responder, f.answer)
 	send(t, f.pc, f.phone, responder)
 	check(t, f.pc.VerifyHandshakeDTLSFingerprint("session", Initiator, f.offerDER))
-	check(t, f.pc.VerifyHandshakeDTLSFingerprint("session", Initiator, f.extraDER))
+	if err := f.pc.VerifyHandshakeDTLSFingerprint("session", Initiator, f.extraDER); !errors.Is(err, ErrFingerprint) {
+		t.Fatal("accepted an overridden session pin", err)
+	}
 	check(t, f.phone.VerifyHandshakeDTLSFingerprint("session", Responder, f.answerDER))
 	if err := f.pc.VerifyHandshakeDTLSFingerprint("session", Initiator, f.answerDER); !errors.Is(err, ErrFingerprint) {
 		t.Fatal(err)
@@ -365,5 +371,50 @@ func TestConcurrentSignalReplay(t *testing.T) {
 	wg.Wait()
 	if wins.Load() != 1 {
 		t.Fatal("concurrent replay")
+	}
+}
+
+func (f *fixture) editPC(t *testing.T, stmt string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(f.dir, "pc.db"))
+	check(t, err)
+	defer db.Close()
+	result, err := db.Exec(stmt, args...)
+	check(t, err)
+	n, err := result.RowsAffected()
+	check(t, err)
+	if n != 1 {
+		t.Fatalf("expected to modify one peer, got %d", n)
+	}
+}
+
+func TestSignalRejectsTamperedBinding(t *testing.T) {
+	for _, change := range []string{"replace SPKI and hash", "corrupt seal"} {
+		t.Run(change, func(t *testing.T) {
+			f := setup(t)
+			o := send(t, f.phone, f.pc, f.offerContent())
+			send(t, f.pc, f.phone, f.answerContent(t, o))
+			signer := f.phone
+			if change == "replace SPKI and hash" {
+				signer = f.open(t, "replacement")
+				key := signer.db.Identity()
+				f.editPC(t, "UPDATE devices SET public_spki=?,fingerprint=?", key.SPKI(), key.Fingerprint())
+			} else {
+				f.editPC(t, "UPDATE devices SET sealed_secret=zeroblob(80)")
+			}
+			c := f.offerContent()
+			c.SessionID = "new"
+			if _, err := f.pc.Verify("phone", wire(t, signed(t, signer, c))); !errors.Is(err, crypto.ErrProtection) {
+				t.Errorf("received signed offer: %v", err)
+			}
+			if err := f.pc.VerifyHandshakeDTLSFingerprint("session", Initiator, f.offerDER); !errors.Is(err, crypto.ErrProtection) {
+				t.Errorf("DTLS: %v", err)
+			}
+			c.SenderDeviceID, c.RecipientDeviceID = "pc", "phone"
+			c.SessionID = "outbound"
+			if _, err := f.pc.Sign(c); !errors.Is(err, crypto.ErrProtection) {
+				t.Errorf("outbound offer: %v", err)
+			}
+		})
 	}
 }

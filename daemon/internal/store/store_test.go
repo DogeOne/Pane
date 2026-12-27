@@ -61,6 +61,55 @@ func TestBindingsAndStorageIntegrity(t *testing.T) {
 	}
 }
 
+func TestEveryPeerLookupAuthenticatesSealedBinding(t *testing.T) {
+	for _, change := range []string{"replace SPKI and hash", "corrupt seal", "rename device"} {
+		t.Run(change, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "peer.db"), "pc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			id := "phone"
+			peer := add(t, s, id)
+			switch change {
+			case "replace SPKI and hash":
+				peer, err = crypto.NewIdentity()
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = s.db.Exec("UPDATE devices SET public_spki=?,fingerprint=?", peer.SPKI(), peer.Fingerprint())
+			case "corrupt seal":
+				_, err = s.db.Exec("UPDATE devices SET sealed_secret=zeroblob(80)")
+			case "rename device":
+				id = "other"
+				_, err = s.db.Exec("UPDATE devices SET device_id=?", id)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = s.Peer(id); !errors.Is(err, crypto.ErrProtection) {
+				t.Errorf("Peer: %v", err)
+			}
+			if _, err = s.PeerBySPKI(peer.SPKI()); !errors.Is(err, crypto.ErrProtection) {
+				t.Errorf("PeerBySPKI: %v", err)
+			}
+			if _, err = s.PairingKey(id); !errors.Is(err, crypto.ErrProtection) {
+				t.Errorf("PairingKey: %v", err)
+			}
+			if _, err = s.Track(id, func() { t.Error("corrupt peer was tracked") }); !errors.Is(err, crypto.ErrProtection) {
+				t.Errorf("Track: %v", err)
+			}
+			now := time.Now()
+			if err = s.RecordNonce(id, id, "n", now, now.Add(time.Minute)); !errors.Is(err, crypto.ErrProtection) {
+				t.Errorf("RecordNonce: %v", err)
+			}
+			if seen, err := s.Seen(id, "n", now); err != nil || seen {
+				t.Errorf("tampered row consumed nonce: %v", err)
+			}
+		})
+	}
+}
+
 func secret() []byte {
 	b := make([]byte, 32)
 	rand.Read(b)

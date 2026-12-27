@@ -1,10 +1,6 @@
 package store
 
-import (
-	"database/sql"
-	"errors"
-	"time"
-)
+import "time"
 
 // Seen reports replays even after volatile negotiation state has been lost.
 // RecordNonce remains the definitive, atomic check.
@@ -26,12 +22,7 @@ func (s *Store) RecordNonce(peer, sender, nonce string, now, retainUntil time.Ti
 	if _, err = tx.Exec("DELETE FROM signal_replay WHERE expires_at<=?", now.UnixNano()); err != nil {
 		return err
 	}
-	var ok int
-	err = tx.QueryRow("SELECT 1 FROM devices WHERE "+active+"AND device_id=?", peer).Scan(&ok)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrInactive
-	}
-	if err != nil {
+	if _, err = s.readPeer(tx.QueryRow(peerSelect+"AND device_id=?", peer)); err != nil {
 		return err
 	}
 	res, err := tx.Exec(`INSERT INTO signal_replay VALUES(?,?,?)

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"connect/daemon/internal/crypto"
+	"connect/daemon/internal/store"
 )
 
 func TestChannelVectorSkewRotationAndRevocation(t *testing.T) {
@@ -104,4 +105,102 @@ func TestDeviceAndChannelRateLimits(t *testing.T) {
 	}
 	f.now = f.now.Add(10 * time.Second)
 	check(t, resolve(0))
+}
+
+func (f *fixture) channel(t *testing.T, id string, key []byte) string {
+	t.Helper()
+	c, err := DeriveChannel(key, "pc", id, 60, f.now.Unix()/60)
+	check(t, err)
+	return c.ChannelID
+}
+
+func (f *fixture) pairOther(t *testing.T) string {
+	t.Helper()
+	peer, err := crypto.NewIdentity()
+	check(t, err)
+	key, err := crypto.Decode(crypto.Nonce())
+	check(t, err)
+	check(t, f.pc.db.Pair("other", peer.SPKI(), key, f.now))
+	return f.channel(t, "other", key)
+}
+
+func TestChannelFloodIsolationAndCacheInvalidation(t *testing.T) {
+	f := setup(t)
+	resolver, err := NewChannels(f.pc.db, 60)
+	check(t, err)
+	resolver.now = func() time.Time { return f.now }
+	a := f.channel(t, "phone", f.key)
+	_, err = resolver.Resolve(a)
+	check(t, err)
+	b := f.pairOther(t)
+	if _, err = resolver.Resolve(b); err != nil {
+		t.Fatal("pairing did not invalidate the warm index", err)
+	}
+	for attempt := 2; attempt <= 300; attempt++ {
+		_, err = resolver.Resolve(a)
+		if attempt <= 12 {
+			check(t, err)
+		} else if !errors.Is(err, ErrLimited) {
+			t.Fatal("missing channel limit", err)
+		}
+	}
+	if _, err = resolver.Resolve(b); err != nil {
+		t.Fatal("A exhausted B's budget", err)
+	}
+	for i := range 512 {
+		invalid := crypto.Nonce()
+		if i%2 == 1 {
+			invalid = "bad"
+		}
+		want := ErrChannel
+		if i >= 256 {
+			want = ErrLimited
+		}
+		if _, err = resolver.Resolve(invalid); !errors.Is(err, want) {
+			t.Fatalf("miss %d: %v", i, err)
+		}
+	}
+	if _, err = resolver.Resolve(b); err != nil {
+		t.Fatal("misses throttled B", err)
+	}
+	if len(resolver.cache) != 6 || len(resolver.byDevice) != 2 || len(resolver.byChannel) != 2 {
+		t.Fatal("unsolicited inputs allocated per-ID state")
+	}
+	check(t, f.pc.db.RevokeDevice("phone"))
+	if _, err = resolver.Resolve(a); err == nil {
+		t.Fatal("revoked channel accepted")
+	}
+	if len(resolver.cache) != 3 {
+		t.Fatal("revoked entries survived")
+	}
+	if _, err = resolver.Resolve(b); err != nil {
+		t.Fatal("revocation affected B", err)
+	}
+}
+
+func TestCorruptChannelPeerIsolated(t *testing.T) {
+	f := setup(t)
+	b := f.pairOther(t)
+	a := f.channel(t, "phone", f.key)
+	f.editPC(t, "UPDATE devices SET sealed_secret=zeroblob(80) WHERE device_id='phone'")
+	resolver, err := NewChannels(f.pc.db, 60)
+	check(t, err)
+	resolver.now = func() time.Time { return f.now }
+	if _, err = resolver.Resolve(a); !errors.Is(err, ErrChannel) {
+		t.Errorf("corrupt device not isolated: %v", err)
+	}
+	if match, err := resolver.Resolve(b); err != nil || match.DeviceID != "other" {
+		t.Fatal("healthy peer failed", err)
+	}
+	if !errors.Is(resolver.PeerError("phone"), crypto.ErrProtection) || resolver.PeerError("other") != nil {
+		t.Fatal("missing or misdirected corruption diagnostic")
+	}
+	f.editPC(t, "UPDATE devices SET sealed_secret=zeroblob(80) WHERE device_id='other'")
+	if _, err = resolver.Resolve(b); !errors.Is(err, ErrChannel) || !errors.Is(resolver.PeerError("other"), crypto.ErrProtection) {
+		t.Fatal("trusted a cached peer after corruption", err)
+	}
+	check(t, f.pc.db.Close())
+	if _, err = resolver.Resolve(b); err == nil || errors.Is(err, store.ErrInactive) || errors.Is(err, ErrChannel) {
+		t.Fatal("ignored store failure", err)
+	}
 }

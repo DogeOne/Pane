@@ -14,7 +14,7 @@ import (
 
 type description struct {
 	sender, nonce, digest string
-	fingerprints          pins
+	binding               *sdpBinding
 }
 
 type negotiation struct {
@@ -87,7 +87,7 @@ func (s *Service) Verify(expectedSender string, wire []byte) (Content, error) {
 
 func (s *Service) accept(sig SignedSignal, peer string) error {
 	c := sig.Content
-	fp, err := c.validate()
+	binding, err := c.validate()
 	if err != nil {
 		return err
 	}
@@ -121,17 +121,17 @@ func (s *Service) accept(sig SignedSignal, peer string) error {
 		}
 		n = negotiation{
 			peerID: peer, expires: expiry,
-			offer: description{c.SenderDeviceID, c.OfferNonce, digest, fp},
+			offer: description{c.SenderDeviceID, c.OfferNonce, digest, binding},
 		}
 	} else {
 		if !exists || n.peerID != peer || c.OfferNonce != n.offer.nonce || c.OfferDigest != n.offer.digest {
 			return ErrSession
 		}
 		if c.Kind == "answer" {
-			if n.answer.sender != "" || c.RecipientDeviceID != n.offer.sender {
+			if n.answer.sender != "" || c.RecipientDeviceID != n.offer.sender || !binding.answers(n.offer.binding) {
 				return ErrSession
 			}
-			n.answer = description{c.SenderDeviceID, c.AnswerNonce, digest, fp}
+			n.answer = description{c.SenderDeviceID, c.AnswerNonce, digest, binding}
 			if expiry.Before(n.expires) {
 				n.expires = expiry
 			}
@@ -146,8 +146,12 @@ func (s *Service) accept(sig SignedSignal, peer string) error {
 			if c.SenderDeviceID != sender.sender {
 				return ErrDirection
 			}
-			if !maps.Equal(fp, sender.fingerprints) {
+			if !maps.Equal(binding.declared, sender.binding.declared) {
 				return ErrFingerprint
+			}
+			if !n.offer.binding.acceptsCandidate(c.SDPMid, *c.SDPMLineIndex) ||
+				!n.answer.binding.acceptsCandidate(c.SDPMid, *c.SDPMLineIndex) {
+				return ErrCandidate
 			}
 		}
 	}
@@ -180,7 +184,7 @@ func (s *Service) VerifyHandshakeDTLSFingerprint(sessionID, peerRole string, act
 	if d.sender != n.peerID {
 		return ErrDirection
 	}
-	if !d.fingerprints[crypto.SHA256(actualCertDER)] {
+	if !d.binding.effective[crypto.SHA256(actualCertDER)] {
 		return ErrFingerprint
 	}
 	cert, err := x509.ParseCertificate(actualCertDER)

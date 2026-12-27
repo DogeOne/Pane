@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connect/daemon/internal/crypto"
@@ -40,9 +41,10 @@ CREATE INDEX IF NOT EXISTS signal_expiry ON signal_replay(expires_at);
 `
 
 type Store struct {
-	db       *sql.DB
-	localID  string
-	identity *crypto.Identity
+	db           *sql.DB
+	localID      string
+	identity     *crypto.Identity
+	peerRevision atomic.Uint64
 
 	mu   sync.Mutex
 	live map[string]map[*subscription]struct{}
@@ -130,7 +132,9 @@ func (s *Store) Close() error {
 	for id := range s.live {
 		s.stopLocked(id)
 	}
-	return s.db.Close()
+	err := s.db.Close()
+	s.peerRevision.Add(1)
+	return err
 }
 
 func (s *Store) LocalID() string            { return s.localID }
@@ -165,38 +169,61 @@ func (s *Store) Pair(id string, spki, secret []byte, now time.Time) error {
 	}
 	_, err = s.db.Exec(`INSERT INTO devices(device_id,public_spki,fingerprint,sealed_secret,paired_at,status)
         VALUES(?,?,?,?,?,'active')`, id, spki, fingerprint, sealed, now.UnixNano())
+	if err == nil {
+		s.peerRevision.Add(1)
+	}
 	return err
 }
 
-const active = " status='active' AND revoked_at IS NULL "
-const peerSelect = "SELECT device_id,public_spki,fingerprint FROM devices WHERE " + active
+// PeerRevision invalidates discovery indexes owned by this daemon. Always
+// authenticate a live binding separately before trusting a cache hit.
+func (s *Store) PeerRevision() uint64 { return s.peerRevision.Load() }
 
-func readPeer(row *sql.Row) (Peer, error) {
+const active = " status='active' AND revoked_at IS NULL "
+const peerSelect = "SELECT device_id,public_spki,fingerprint,sealed_secret FROM devices WHERE " + active
+
+// Read all fields in one SQLite snapshot. The DPAPI purpose binds both
+// identities and both IDs. A matching hash in an untrusted row is insufficient.
+func (s *Store) readBinding(row *sql.Row) (Peer, []byte, error) {
 	var p Peer
-	err := row.Scan(&p.ID, &p.SPKI, &p.Fingerprint)
+	var sealed []byte
+	err := row.Scan(&p.ID, &p.SPKI, &p.Fingerprint, &sealed)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Peer{}, ErrInactive
+		return Peer{}, nil, ErrInactive
 	}
 	if err != nil {
-		return Peer{}, err
+		return Peer{}, nil, err
 	}
 	if !crypto.ValidID(p.ID) || crypto.SHA256(p.SPKI) != p.Fingerprint {
-		return Peer{}, crypto.ErrIdentity
+		return Peer{}, nil, crypto.ErrIdentity
 	}
 	if _, err = crypto.ParseIdentity(p.SPKI); err != nil {
-		return Peer{}, err
+		return Peer{}, nil, err
 	}
-	return p, nil
+	secret, err := crypto.Unseal(s.purpose(p.ID, p.Fingerprint), sealed)
+	if err != nil || len(secret) != 32 {
+		clear(secret)
+		return Peer{}, nil, crypto.ErrProtection
+	}
+	return p, secret, nil
+}
+
+func (s *Store) readPeer(row *sql.Row) (Peer, error) {
+	p, secret, err := s.readBinding(row)
+	clear(secret)
+	return p, err
 }
 
 func (s *Store) Peer(id string) (Peer, error) {
-	return readPeer(s.db.QueryRow(peerSelect+"AND device_id=?", id))
+	return s.readPeer(s.db.QueryRow(peerSelect+"AND device_id=?", id))
 }
 
 func (s *Store) PeerBySPKI(spki []byte) (Peer, error) {
-	return readPeer(s.db.QueryRow(peerSelect+"AND fingerprint=? AND public_spki=?", crypto.SHA256(spki), spki))
+	return s.readPeer(s.db.QueryRow(peerSelect+"AND fingerprint=? AND public_spki=?", crypto.SHA256(spki), spki))
 }
 
+// ActiveIDs lists unverified candidates for discovery. PairingKey and Peer
+// authenticate each candidate independently, allowing for damaged rows.
 func (s *Store) ActiveIDs() ([]string, error) {
 	rows, err := s.db.Query("SELECT device_id FROM devices WHERE " + active)
 	if err != nil {
@@ -216,21 +243,8 @@ func (s *Store) ActiveIDs() ([]string, error) {
 
 // PairingKey returns a transient copy. The caller clears it after derivation.
 func (s *Store) PairingKey(id string) ([]byte, error) {
-	var sealed []byte
-	var pin string
-	err := s.db.QueryRow("SELECT fingerprint,sealed_secret FROM devices WHERE "+active+"AND device_id=?", id).Scan(&pin, &sealed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrInactive
-	}
-	if err != nil {
-		return nil, err
-	}
-	secret, err := crypto.Unseal(s.purpose(id, pin), sealed)
-	if err != nil || len(secret) != 32 {
-		clear(secret)
-		return nil, crypto.ErrProtection
-	}
-	return secret, nil
+	_, secret, err := s.readBinding(s.db.QueryRow(peerSelect+"AND device_id=?", id))
+	return secret, err
 }
 
 // Track serializes the last active check and registration with revocation.
@@ -270,6 +284,7 @@ func (s *Store) RevokeDevice(id string) error {
 	if n == 0 {
 		return ErrInactive
 	}
+	s.peerRevision.Add(1)
 	s.stopLocked(id)
 	return nil
 }
