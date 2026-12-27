@@ -22,6 +22,27 @@ type destination struct {
 }
 
 func (v *view) destination(t Target, op operation) (destination, error) {
+	d, err := v.parentFor(t, op)
+	if err != nil {
+		return destination{}, err
+	}
+	// Inspect collisions so that aliased share roots, junctions and hard links
+	// are refused as such. The kernel still enforces no replacement at commit.
+	exists, err := d.parent.open(d.name, 0, shareAll, windows.FILE_OPEN, 0)
+	if err == nil {
+		exists.Close()
+		if _, err := v.permissions(d.owner, exists.path, true); err != nil {
+			return destination{}, err
+		}
+		return destination{}, AccessDenied
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return destination{}, err
+	}
+	return d, nil
+}
+
+func (v *view) parentFor(t Target, op operation) (destination, error) {
 	if t.FileID != "" {
 		return destination{}, InvalidPath
 	}
@@ -51,19 +72,6 @@ func (v *view) destination(t Target, op operation) (destination, error) {
 	}
 	if !op.allowed(p) {
 		return destination{}, AccessDenied
-	}
-	// Inspect collisions so that aliased share roots, junctions and hard links
-	// are refused as such. The kernel still enforces no replacement at commit.
-	exists, err := parent.open(name, 0, shareAll, windows.FILE_OPEN, 0)
-	if err == nil {
-		exists.Close()
-		if _, err := v.permissions(s, exists.path, true); err != nil {
-			return destination{}, err
-		}
-		return destination{}, AccessDenied
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return destination{}, err
 	}
 	return destination{parent, name, p, s}, nil
 }

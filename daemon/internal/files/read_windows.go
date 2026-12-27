@@ -12,7 +12,7 @@ import (
 )
 
 func (r *Registry) Browse(ctx context.Context, device string, t Target) ([]Entry, error) {
-	return r.enumerate(ctx, device, t, "")
+	return r.enumerate(ctx, device, t, "", nil)
 }
 
 // Search is a live traversal. An index can use SearchHit to recheck cached
@@ -21,7 +21,7 @@ func (r *Registry) Search(ctx context.Context, device string, t Target, query st
 	if query == "" {
 		return nil, InvalidPath
 	}
-	return r.enumerate(ctx, device, t, strings.ToLower(query))
+	return r.enumerate(ctx, device, t, strings.ToLower(query), nil)
 }
 
 func (r *Registry) SearchHit(device string, t Target) (Entry, error) {
@@ -34,12 +34,38 @@ func (r *Registry) SearchHit(device string, t Target) (Entry, error) {
 	return v.entry(o.owner, o.node)
 }
 
-func (r *Registry) enumerate(ctx context.Context, device string, t Target, query string) ([]Entry, error) {
+// WalkSearch visits authorized share-relative names without issuing a grant
+// for each indexed object. A file target visits only the file.
+func (r *Registry) WalkSearch(ctx context.Context, device string, t Target, accept func(string) error) error {
+	if accept == nil {
+		return InvalidPath
+	}
+	_, err := r.enumerate(ctx, device, t, "", accept)
+	return err
+}
+
+func (r *Registry) enumerate(ctx context.Context, device string, t Target, query string, accept func(string) error) ([]Entry, error) {
 	v := r.begin(device)
 	defer v.close()
 	op := browse
-	if query != "" {
+	if query != "" || accept != nil {
 		op = search
+	}
+	if accept != nil && t.RelativePath != "" {
+		o, err := v.target(t, search, 0, shareAll)
+		if err != nil {
+			return nil, err
+		}
+		rel := strings.ReplaceAll(strings.TrimPrefix(o.path, o.owner.root.path+"\\"), "\\", "/")
+		if !v.current() || rel != t.RelativePath {
+			return nil, AccessDenied
+		}
+		if err := accept(rel); err != nil {
+			return nil, err
+		}
+		if !o.dir() {
+			return nil, nil
+		}
 	}
 	o, err := v.target(t, op, list, shareRW)
 	if err != nil {
@@ -76,7 +102,13 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 					child.Close()
 					continue
 				}
-				if query == "" || strings.Contains(strings.ToLower(actual), query) {
+				if accept != nil {
+					rel := strings.ReplaceAll(strings.TrimPrefix(child.path, o.owner.root.path+"\\"), "\\", "/")
+					if err := accept(rel); err != nil {
+						child.Close()
+						return err
+					}
+				} else if query == "" || strings.Contains(strings.ToLower(actual), query) {
 					entry, err := v.entry(o.owner, child)
 					if err != nil {
 						child.Close()
@@ -85,7 +117,7 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 					out = append(out, entry)
 				}
 				child.Close()
-				if query != "" && child.dir() {
+				if op == search && child.dir() {
 					sub, err := d.open(name, list, shareRW, windows.FILE_OPEN, 0)
 					if err != nil {
 						continue
@@ -102,6 +134,9 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 		}
 	}
 	if err := visit(o.node); err != nil || !v.current() || ctx.Err() != nil {
+		if err != nil {
+			return nil, err
+		}
 		return nil, AccessDenied
 	}
 	return out, nil
@@ -223,12 +258,21 @@ func (s *readSession) readLocked(ctx context.Context, p []byte, off int64) (int,
 // request detaches its context. Cancelling an in-flight request or calling
 // Release terminates the grant. A short tail read has io.ReaderAt semantics.
 func (r *Registry) ReadRange(ctx context.Context, device, fileID string, version FileVersion, offset int64, p []byte) (int, error) {
+	return r.readRange(ctx, device, fileID, version, offset, p, preview)
+}
+
+// ReadDownloadRange uses the download grant, independently of preview.
+func (r *Registry) ReadDownloadRange(ctx context.Context, device, fileID string, version FileVersion, offset int64, p []byte) (int, error) {
+	return r.readRange(ctx, device, fileID, version, offset, p, download)
+}
+
+func (r *Registry) readRange(ctx context.Context, device, fileID string, version FileVersion, offset int64, p []byte, op operation) (int, error) {
 	if len(p) == 0 || int64(len(p)) > 1<<53-1 || offset < 0 || offset > math.MaxInt64-int64(len(p)) {
 		return 0, InvalidPath
 	}
 	v := r.begin(device)
 	defer v.close()
-	s, err := v.acquire(ctx, ID(fileID), preview, &version)
+	s, err := v.acquire(ctx, ID(fileID), op, &version)
 	if err != nil {
 		return 0, err
 	}
