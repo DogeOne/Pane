@@ -1,0 +1,294 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://connect.invalid/protocol/v1/auth-pairing-signaling.schema.json",
+  "title": "Connect v1 pairing, mTLS binding and signed signaling",
+  "type": "object",
+  "oneOf": [
+    {"$ref": "#/$defs/invite"},
+    {"$ref": "#/$defs/challenge"},
+    {"$ref": "#/$defs/response"},
+    {"$ref": "#/$defs/confirmation"},
+    {"$ref": "#/$defs/mtlsBinding"},
+    {"$ref": "#/$defs/rotatingChannel"},
+    {"$ref": "#/$defs/signedSignal"},
+    {"$ref": "#/$defs/revoked"}
+  ],
+  "$defs": {
+    "invite": {
+      "description": "Single-use LAN QR. Consume atomically and reject reuse or expiry.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "hostKeyFingerprint", "inviteToken", "expiresAt", "singleUse"],
+      "properties": {
+        "kind": {"const": "invite"},
+        "hostKeyFingerprint": {
+          "description": "SHA-256 of DER SubjectPublicKeyInfo",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "inviteToken": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "expiresAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "lanHints": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "singleUse": {"const": true}
+      }
+    },
+    "challenge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "hostDeviceId",
+        "phoneDeviceId",
+        "hostIdentityKey",
+        "phoneIdentityKey",
+        "inviteDigest",
+        "hostNonce",
+        "phoneNonce",
+        "expiresAt"
+      ],
+      "properties": {
+        "kind": {"const": "challenge"},
+        "hostDeviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "phoneDeviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "hostIdentityKey": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+        "phoneIdentityKey": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+        "inviteDigest": {"description": "SHA-256 of canonical invite", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "hostNonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "phoneNonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "expiresAt": {"type": "string", "format": "date-time", "pattern": "Z$"}
+      }
+    },
+    "response": {
+      "description": "Each identity signs the complete challenge with its distinct role.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "challenge", "hostSignature", "phoneSignature"],
+      "properties": {
+        "kind": {"const": "response"},
+        "challenge": {"$ref": "#/$defs/challenge"},
+        "hostSignature": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+        "phoneSignature": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"}
+      }
+    },
+    "confirmation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "transcriptDigest", "sas", "sasMatched", "hostConfirmed"],
+      "properties": {
+        "kind": {"const": "sas_confirmation"},
+        "transcriptDigest": {"description": "Digest of the verified response", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "sas": {"type": "string", "pattern": "^[0-9]{6}$"},
+        "sasMatched": {"const": true},
+        "hostConfirmed": {"const": true}
+      }
+    },
+    "mtlsBinding": {
+      "description": "Handshake policy. Check both peers against stored paired public keys before accepting HTTP/2.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "deviceId",
+        "pairedIdentityFingerprint",
+        "peerCertificateKeyFingerprint",
+        "mutualVerification"
+      ],
+      "properties": {
+        "kind": {"const": "mtls_binding"},
+        "deviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "pairedIdentityFingerprint": {"description": "Pinned SPKI hash", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "peerCertificateKeyFingerprint": {"description": "Must equal pinned SPKI hash", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "mutualVerification": {"const": true}
+      }
+    },
+    "rotatingChannel": {
+      "description": "A1 local policy only. Derive from an independent secret for this pair, never an identity key. Revoke all buckets immediately.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "deviceId",
+        "keyScope",
+        "epochSeconds",
+        "epochBucket",
+        "acceptedOffsets",
+        "channelId",
+        "grantsAuthorization"
+      ],
+      "properties": {
+        "kind": {"const": "channel"},
+        "deviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "keyScope": {"const": "per_device_pairing_key"},
+        "epochSeconds": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "epochBucket": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "acceptedOffsets": {"const": [-1, 0, 1]},
+        "channelId": {"description": "Opaque rotating rendezvous ID", "type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+        "grantsAuthorization": {"const": false}
+      }
+    },
+    "fingerprints": {
+      "description": "RFC 8827 section 5.1.1. Complete set from sender SDP including every media section. Match actual ephemeral DTLS certificates.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["algorithm", "value"],
+        "properties": {
+          "algorithm": {"const": "sha-256"},
+          "value": {"description": "Normalized lowercase hex", "type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      },
+      "uniqueItems": true
+    },
+    "offer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "sessionId",
+        "senderDeviceId",
+        "recipientDeviceId",
+        "senderRole",
+        "recipientRole",
+        "nonce",
+        "offerNonce",
+        "issuedAt",
+        "expiresAt",
+        "dtlsFingerprints",
+        "sdp"
+      ],
+      "properties": {
+        "kind": {"const": "offer"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "senderDeviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "recipientDeviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "senderRole": {"const": "initiator"},
+        "recipientRole": {"const": "responder"},
+        "nonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "offerNonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "issuedAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "expiresAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "dtlsFingerprints": {"$ref": "#/$defs/fingerprints"},
+        "sdp": {"type": "string", "minLength": 1}
+      }
+    },
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "sessionId",
+        "senderDeviceId",
+        "recipientDeviceId",
+        "senderRole",
+        "recipientRole",
+        "nonce",
+        "offerNonce",
+        "issuedAt",
+        "expiresAt",
+        "dtlsFingerprints",
+        "offerDigest",
+        "answerNonce",
+        "sdp"
+      ],
+      "properties": {
+        "kind": {"const": "answer"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "senderDeviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "recipientDeviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "senderRole": {"const": "responder"},
+        "recipientRole": {"const": "initiator"},
+        "nonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "offerNonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "issuedAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "expiresAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "dtlsFingerprints": {"$ref": "#/$defs/fingerprints"},
+        "offerDigest": {
+          "description": "SHA-256 of the accepted canonical signed offer",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "answerNonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "sdp": {"type": "string", "minLength": 1}
+      }
+    },
+    "candidate": {
+      "description": "Only after answer. Verify both signed descriptions and the corresponding sender fingerprint set.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "sessionId",
+        "senderDeviceId",
+        "recipientDeviceId",
+        "senderRole",
+        "recipientRole",
+        "nonce",
+        "offerNonce",
+        "issuedAt",
+        "expiresAt",
+        "dtlsFingerprints",
+        "offerDigest",
+        "answerNonce",
+        "answerDigest",
+        "candidate",
+        "sdpMid",
+        "sdpMLineIndex"
+      ],
+      "properties": {
+        "kind": {"const": "candidate"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "senderDeviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "recipientDeviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "senderRole": {"enum": ["initiator", "responder"]},
+        "recipientRole": {"enum": ["initiator", "responder"]},
+        "nonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "offerNonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "issuedAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "expiresAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "dtlsFingerprints": {"$ref": "#/$defs/fingerprints"},
+        "offerDigest": {
+          "description": "SHA-256 of the accepted canonical signed offer",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "answerNonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,86}$"},
+        "answerDigest": {
+          "description": "SHA-256 of accepted canonical signed answer",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "candidate": {"type": "string", "minLength": 1},
+        "sdpMid": {"type": "string", "minLength": 1},
+        "sdpMLineIndex": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      },
+      "oneOf": [
+        {"properties": {"senderRole": {"const": "initiator"}, "recipientRole": {"const": "responder"}}},
+        {"properties": {"senderRole": {"const": "responder"}, "recipientRole": {"const": "initiator"}}}
+      ]
+    },
+    "signedSignal": {
+      "description": "Long-term identity signature over the complete canonical content. Reject expired messages and reused sender nonces via durable replay cache.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "content", "signature"],
+      "properties": {
+        "kind": {"const": "signed_signal"},
+        "content": {"oneOf": [{"$ref": "#/$defs/offer"}, {"$ref": "#/$defs/answer"}, {"$ref": "#/$defs/candidate"}]},
+        "signature": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"}
+      }
+    },
+    "revoked": {
+      "description": "Immediately invalidate credentials and derived channels, disconnect, cancel requests, grants and transfers.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "deviceId", "revokedAt"],
+      "properties": {
+        "kind": {"const": "device_revoked"},
+        "deviceId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "revokedAt": {"type": "string", "format": "date-time", "pattern": "Z$"}
+      }
+    }
+  }
+}

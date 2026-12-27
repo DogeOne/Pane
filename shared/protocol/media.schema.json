@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://connect.invalid/protocol/v1/media.schema.json",
+  "title": "Connect v1 original bytes and real-time playback",
+  "type": "object",
+  "oneOf": [
+    {"$ref": "#/$defs/originalRange"},
+    {"$ref": "#/$defs/tailRead"},
+    {"$ref": "#/$defs/originalBytes"},
+    {"$ref": "#/$defs/cancel"},
+    {"$ref": "#/$defs/abort"},
+    {"$ref": "#/$defs/start"},
+    {"$ref": "#/$defs/getFmp4Segment"},
+    {"$ref": "#/$defs/segment"},
+    {"$ref": "#/$defs/playlist"},
+    {"$ref": "#/$defs/getSegment"},
+    {"$ref": "#/$defs/hlsSegment"},
+    {"$ref": "#/$defs/position"}
+  ],
+  "$defs": {
+    "originalRange": {
+      "description": "Offset from start. Abort if fileVersion changes before or during read.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion", "offset", "length"],
+      "properties": {
+        "kind": {"const": "original_range"},
+        "fileId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "fileVersion": {"$ref": "files.schema.json#/$defs/fileVersion"},
+        "offset": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "length": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
+    "tailRead": {
+      "description": "Return last min(length, size) bytes at their actual offset.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion", "length"],
+      "properties": {
+        "kind": {"const": "tail_read"},
+        "fileId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "fileVersion": {"$ref": "files.schema.json#/$defs/fileVersion"},
+        "length": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
+    "originalBytes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion", "offset", "dataBase64Url"],
+      "properties": {
+        "kind": {"const": "original_bytes"},
+        "fileId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "fileVersion": {"$ref": "files.schema.json#/$defs/fileVersion"},
+        "offset": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "dataBase64Url": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"}
+      }
+    },
+    "cancel": {"$ref": "envelope.schema.json#/$defs/cancel"},
+    "abort": {
+      "description": "Stop all old reads and playback for this handle. Discard stale cache.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "code"],
+      "properties": {
+        "kind": {"const": "media_abort"},
+        "fileId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "code": {"const": "version_mismatch"}
+      }
+    },
+    "originalTimeline": {
+      "description": "A3 app controls and MediaSession share this original-media timebase. Seek outside the available window rebuilds the transcode session.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "originalDurationMs",
+        "originalPositionMs",
+        "windowStartPtsMs",
+        "windowEndPtsMs",
+        "segmentStartPtsMs"
+      ],
+      "properties": {
+        "originalDurationMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "originalPositionMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "windowStartPtsMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "windowEndPtsMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "segmentStartPtsMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+      }
+    },
+    "start": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "fileId",
+        "fileVersion",
+        "targetPtsMs",
+        "mode",
+        "quality",
+        "audioTrack",
+        "subtitleTrack",
+        "delivery"
+      ],
+      "properties": {
+        "kind": {"const": "start_playback"},
+        "fileId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "fileVersion": {"$ref": "files.schema.json#/$defs/fileVersion"},
+        "targetPtsMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "mode": {"enum": ["transcode", "audio_only"]},
+        "quality": {"type": "string", "minLength": 1},
+        "audioTrack": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "subtitleTrack": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "delivery": {"oneOf": [{"$ref": "#/$defs/fmp4"}, {"$ref": "#/$defs/hls"}]}
+      }
+    },
+    "fmp4": {
+      "description": "Primary sequential stream. Send init before timestamped media segments.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "sequential"],
+      "properties": {"format": {"const": "fmp4"}, "sequential": {"const": true}}
+    },
+    "hls": {
+      "description": "A6 fallback only. RFC 8216 section 6.2.1 requires immediate availability.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "scope", "prepopulate"],
+      "properties": {"format": {"const": "hls"}, "scope": {"const": "session"}, "prepopulate": {"const": false}}
+    },
+    "getFmp4Segment": {
+      "description": "Pull the next media segment after start_playback returns the sequence-zero init segment and sessionId.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sessionId", "sequence"],
+      "properties": {
+        "kind": {"const": "fmp4_get"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
+    "segment": {
+      "description": "One response per start or pull. Match requestId, sessionId and sequence. Stop pulling on isLast.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sessionId", "sequence", "segmentType", "isLast", "timeline", "dataBase64Url"],
+      "properties": {
+        "kind": {"const": "fmp4_segment"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "sequence": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "segmentType": {"enum": ["init", "media"]},
+        "isLast": {"type": "boolean"},
+        "timeline": {"$ref": "#/$defs/originalTimeline"},
+        "dataBase64Url": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"}
+      },
+      "if": {"properties": {"segmentType": {"const": "init"}}},
+      "then": {"properties": {"sequence": {"const": 0}, "isLast": {"const": false}}},
+      "else": {"properties": {"sequence": {"minimum": 1}}}
+    },
+    "playlist": {
+      "description": "List only generated segments available immediately via this session.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sessionId", "timeline", "segments"],
+      "properties": {
+        "kind": {"const": "hls_playlist"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "timeline": {"$ref": "#/$defs/originalTimeline"},
+        "segments": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["segmentId", "startPtsMs", "durationMs", "ready"],
+            "properties": {
+              "segmentId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+              "startPtsMs": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+              "durationMs": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+              "ready": {"const": true}
+            }
+          }
+        }
+      }
+    },
+    "getSegment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sessionId", "segmentId"],
+      "properties": {
+        "kind": {"const": "hls_get"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "segmentId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}
+      }
+    },
+    "hlsSegment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sessionId", "segmentId", "dataBase64Url"],
+      "properties": {
+        "kind": {"const": "hls_segment"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "segmentId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "dataBase64Url": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"}
+      }
+    },
+    "position": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sessionId", "timeline"],
+      "properties": {
+        "kind": {"const": "position"},
+        "sessionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "timeline": {"$ref": "#/$defs/originalTimeline"}
+      }
+    }
+  }
+}

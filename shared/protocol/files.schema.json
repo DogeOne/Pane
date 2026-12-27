@@ -1,0 +1,353 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://connect.invalid/protocol/v1/files.schema.json",
+  "title": "Connect v1 authorized file operations",
+  "type": "object",
+  "oneOf": [
+    {"$ref": "#/$defs/permissions"},
+    {"$ref": "#/$defs/browse"},
+    {"$ref": "#/$defs/search"},
+    {"$ref": "#/$defs/stat"},
+    {"$ref": "#/$defs/entry"},
+    {"$ref": "#/$defs/page"},
+    {"$ref": "#/$defs/readRange"},
+    {"$ref": "#/$defs/download"},
+    {"$ref": "#/$defs/upload"},
+    {"$ref": "#/$defs/uploadChunk"},
+    {"$ref": "#/$defs/uploadReady"},
+    {"$ref": "#/$defs/uploadCommit"},
+    {"$ref": "#/$defs/downloadChunk"},
+    {"$ref": "#/$defs/finishDownload"},
+    {"$ref": "#/$defs/downloadComplete"},
+    {"$ref": "#/$defs/organize"},
+    {"$ref": "#/$defs/recoverableDelete"},
+    {"$ref": "#/$defs/rejection"}
+  ],
+  "$defs": {
+    "sharePath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shareId", "relativePath"],
+      "properties": {
+        "shareId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "relativePath": {
+          "description": "Slash-separated, empty only for share root. Also enforce Windows object checks after opening.",
+          "type": "string",
+          "pattern": "^(?:(?!(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|(?:[Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9])(?:\\.|/|$))[^\\\\/:*?\"<>|\\x00-\\x1F]*[^\\\\/:*?\"<>|\\x00-\\x1F. ](?:/(?!(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|(?:[Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9])(?:\\.|/|$))[^\\\\/:*?\"<>|\\x00-\\x1F]*[^\\\\/:*?\"<>|\\x00-\\x1F. ])*)?$"
+        }
+      }
+    },
+    "fileReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fileId"],
+      "properties": {
+        "fileId": {
+          "description": "Opaque short-lived reference scoped to device and share",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        }
+      }
+    },
+    "target": {
+      "oneOf": [{"$ref": "#/$defs/sharePath"}, {"$ref": "#/$defs/fileReference"}]
+    },
+    "mutationSharePath": {
+      "allOf": [
+        {"$ref": "#/$defs/sharePath"},
+        {"properties": {"relativePath": {"minLength": 1}}}
+      ]
+    },
+    "mutationTarget": {
+      "description": "Resolve fileId against the authorized handle. Reject any path or ID that resolves to the share root, including aliases.",
+      "oneOf": [{"$ref": "#/$defs/mutationSharePath"}, {"$ref": "#/$defs/fileReference"}]
+    },
+    "permissions": {
+      "description": "Recheck source and destination against all overlapping shares and Windows ACLs.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "shareId",
+        "overlapPolicy",
+        "browse",
+        "search",
+        "stat",
+        "preview",
+        "upload",
+        "download",
+        "organize",
+        "recycle"
+      ],
+      "properties": {
+        "kind": {"const": "permissions"},
+        "shareId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "overlapPolicy": {"const": "strictest_wins"},
+        "browse": {"type": "boolean"},
+        "search": {"type": "boolean"},
+        "stat": {"type": "boolean"},
+        "preview": {"type": "boolean"},
+        "upload": {"type": "boolean"},
+        "download": {"type": "boolean"},
+        "organize": {"type": "boolean"},
+        "recycle": {"type": "boolean"}
+      }
+    },
+    "fileVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["volumeSerial", "fileId", "size", "mtimeUnixNano"],
+      "properties": {
+        "volumeSerial": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "fileId": {
+          "description": "Windows object ID in hex, never a client capability",
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{16}|[0-9a-f]{32})$"
+        },
+        "size": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "mtimeUnixNano": {"type": "string", "pattern": "^-?(0|[1-9][0-9]{0,18})$"}
+      }
+    },
+    "browse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "target"],
+      "properties": {
+        "kind": {"const": "browse"},
+        "target": {"$ref": "#/$defs/target"},
+        "cursor": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}
+      }
+    },
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "target", "query"],
+      "properties": {
+        "kind": {"const": "search"},
+        "target": {"$ref": "#/$defs/target"},
+        "query": {"type": "string", "minLength": 1},
+        "cursor": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}
+      }
+    },
+    "stat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "target"],
+      "properties": {"kind": {"const": "stat"}, "target": {"$ref": "#/$defs/target"}}
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "expiresAt", "name", "fileVersion", "isDirectory"],
+      "properties": {
+        "kind": {"const": "entry"},
+        "fileId": {
+          "description": "Opaque short-lived reference scoped to device and share",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "expiresAt": {"type": "string", "format": "date-time", "pattern": "Z$"},
+        "name": {
+          "type": "string",
+          "pattern": "^(?!(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|(?:[Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9])(?:\\.|/|$))[^\\\\/:*?\"<>|\\x00-\\x1F]*[^\\\\/:*?\"<>|\\x00-\\x1F. ]$"
+        },
+        "fileVersion": {"$ref": "#/$defs/fileVersion"},
+        "isDirectory": {"type": "boolean"}
+      }
+    },
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "entries"],
+      "properties": {
+        "kind": {"const": "page"},
+        "entries": {"type": "array", "minItems": 0, "items": {"$ref": "#/$defs/entry"}},
+        "nextCursor": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}
+      }
+    },
+    "readRange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion", "offset", "length"],
+      "properties": {
+        "kind": {"const": "read_range"},
+        "fileId": {
+          "description": "Opaque short-lived reference scoped to device and share",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "fileVersion": {"$ref": "#/$defs/fileVersion"},
+        "offset": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "length": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
+    "download": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion", "offset", "length"],
+      "properties": {
+        "kind": {"const": "download"},
+        "fileId": {
+          "description": "Opaque short-lived reference scoped to device and share",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "fileVersion": {"$ref": "#/$defs/fileVersion"},
+        "offset": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "length": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
+    "upload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "destination", "size", "sha256", "collision"],
+      "properties": {
+        "kind": {"const": "upload"},
+        "destination": {"$ref": "#/$defs/mutationSharePath"},
+        "size": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "sha256": {"description": "Complete file", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "collision": {"enum": ["keep_both", "confirmed_overwrite"]}
+      }
+    },
+    "uploadChunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "uploadId", "offset", "dataBase64Url", "sha256"],
+      "properties": {
+        "kind": {"const": "upload_chunk"},
+        "uploadId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "offset": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "dataBase64Url": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+        "sha256": {"description": "Decoded bytes", "type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "uploadReady": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "uploadId", "verifiedBytes"],
+      "properties": {
+        "kind": {"const": "upload_ready"},
+        "uploadId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "verifiedBytes": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
+      }
+    },
+    "uploadCommit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "uploadId", "sha256", "binding"],
+      "properties": {
+        "kind": {"const": "upload_commit"},
+        "uploadId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "sha256": {"description": "Complete file", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "binding": {
+          "allOf": [
+            {"$ref": "idempotency.schema.json#/$defs/binding"},
+            {"properties": {"opType": {"const": "upload_commit"}}}
+          ]
+        }
+      }
+    },
+    "downloadChunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion", "offset", "dataBase64Url", "sha256"],
+      "properties": {
+        "kind": {"const": "download_chunk"},
+        "fileId": {
+          "description": "Opaque short-lived reference scoped to device and share",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "fileVersion": {"$ref": "#/$defs/fileVersion"},
+        "offset": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+        "dataBase64Url": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+        "sha256": {"description": "Decoded bytes", "type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "finishDownload": {
+      "description": "Request the full-file digest for the pinned version after all ranges, including resumed or empty files.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion"],
+      "properties": {
+        "kind": {"const": "finish_download"},
+        "fileId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "fileVersion": {"$ref": "#/$defs/fileVersion"}
+      }
+    },
+    "downloadComplete": {
+      "description": "Hash the complete authorized source for this fileVersion. The client must match fileId, fileVersion, size and whole-file SHA-256 against the reassembled temporary file before atomic commit.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "fileId", "fileVersion", "wholeFileSha256"],
+      "properties": {
+        "kind": {"const": "download_complete"},
+        "fileId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "fileVersion": {"$ref": "#/$defs/fileVersion"},
+        "wholeFileSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "organize": {
+      "description": "Binding opType selects mkdir, copy, move or rename.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "destination", "binding"],
+      "properties": {
+        "kind": {"const": "organize"},
+        "source": {"$ref": "#/$defs/mutationTarget"},
+        "destination": {"$ref": "#/$defs/mutationSharePath"},
+        "binding": {
+          "allOf": [
+            {"$ref": "idempotency.schema.json#/$defs/binding"},
+            {"properties": {"opType": {"enum": ["mkdir", "rename", "copy", "move"]}}}
+          ]
+        }
+      },
+      "if": {"properties": {"binding": {"properties": {"opType": {"const": "mkdir"}}}}},
+      "then": {"not": {"required": ["source"]}},
+      "else": {"required": ["source"]}
+    },
+    "recoverableDelete": {
+      "description": "Refuse before execution unless recoverability is proven. No permanent fallback.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "target", "mode", "failClosed", "binding"],
+      "properties": {
+        "kind": {"const": "recoverable_delete"},
+        "target": {"$ref": "#/$defs/mutationTarget"},
+        "mode": {"const": "recycle_only"},
+        "failClosed": {"const": true},
+        "binding": {
+          "allOf": [
+            {"$ref": "idempotency.schema.json#/$defs/binding"},
+            {"properties": {"opType": {"const": "recycle"}}}
+          ]
+        }
+      }
+    },
+    "rejection": {
+      "description": "A4 applies to all reads including external probes. Stop if reopening cannot preserve identity and authorization.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "code"],
+      "properties": {
+        "kind": {"const": "file_error"},
+        "code": {
+          "enum": [
+            "access_denied",
+            "invalid_path",
+            "reparse_point",
+            "ads",
+            "reserved_dos_device",
+            "multi_hardlink",
+            "external_reopen_unsafe",
+            "recycle_unavailable",
+            "version_mismatch",
+            "file_id_expired",
+            "digest_mismatch"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,61 @@
+# Local Go builds, tests, profiles
+/build/
+**/build/
+bin/
+*.exe
+*.exe~
+*.dll
+*.test
+*.prof
+*.out
+coverage.*
+go.work
+go.work.sum
+/daemon/connectd
+/daemon/connectctl
+
+# Android / Gradle
+.gradle/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+captures/
+
+# Local data and SQLite journals
+*.db
+*.sqlite
+*.sqlite3
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+*.log
+*.tmp
+
+# Editors and OS
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Credentials and signing material
+.env
+.env.*
+!.env.example
+secrets/
+*.key
+*.pem
+*.pfx
+*.p12
+*.keystore
+*.jks
+keystore.properties
+signing.properties
