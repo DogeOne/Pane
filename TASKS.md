@@ -36,8 +36,8 @@
 
 > 说明：本机当前已确认 `JDK 17.0.4`（`D:\Program Files\Java\jdk-17.0.4`）、`Android SDK`（`D:\Android\Sdk`，含 `android-35 / 36 / 37.0` 与 `build-tools 36.0.0`）、`RTX 3080 Laptop GPU`、`codex-cli 0.179.0`、`agy 1.6.1`。经用户授权，Go（1.24+）与 FFmpeg/FFprobe 便携安装至 `D:\Agent\Tools\go` 与 `D:\Agent\Tools\ffmpeg`（不改动全局系统 PATH），供 `T02` 及后续任务通过构建包装脚本或会话 PATH 使用。
 
-- [ ] **T01｜仓库底座、双端共享协议契约与 P0-01 环境依赖核验**（对应 P0-01）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+- [x] **T01｜仓库底座、双端共享协议契约与 P0-01 环境依赖核验**（对应 P0-01，已合并 `7f021e4`）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - 初始化仓库结构：`daemon/`、`android/`、`shared/protocol/`、`scripts/`、`docs/p0/`、`.gitignore`、`README.md`。
     - 在 `shared/protocol/` 沉淀机器可校验的 JSON Schema / 协议契约文档：
@@ -52,7 +52,7 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-t01.ps1`
 
 - [ ] **T02｜Windows Go 后台底座：DPAPI 密钥保护、局域网配对、轮换信令频道与 mTLS/HTTP2 认证**（对应 P0-02，依赖 Go 1.24+）
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - 初始化 `daemon/go.mod`（Go 1.24+，采用零 CGO 纯 Go SQLite 如 `modernc.org/sqlite` 保证 Windows 可复现构建）；SQLite **严禁明文存放私钥**。
     - `internal/crypto`：Windows DPAPI（`CryptProtectData` / `CryptUnprotectData`，当前用户范围）封装，分离管理长期设备身份密钥、每设备独立配对密钥与临时传输证书。
@@ -61,7 +61,7 @@
     - `internal/transport/mtls`：局域网 mTLS + HTTP/2 服务端，握手阶段核验客户端证书与已配对公钥的绑定；身份校验通过前拒绝一切业务请求；实现**立即撤权**（踢下线、取消进行中请求与传输、拒绝旧凭据与派生频道重连）。
     - 输出 `docs/p0/02-pairing-and-revocation.md`（覆盖过期二维码、未知设备、签名/指纹不匹配、重放攻击、传输中撤权与时钟偏差测试结果）。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/crypto/... ./internal/pairing/... ./internal/signaling/... ./internal/transport/mtls/...; go build ./cmd/connectd"`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/crypto/... ./internal/pairing/... ./internal/signaling/... ./internal/transport/mtls/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./cmd/connectd"`
 
 - [ ] **T03｜Windows 共享目录安全边界、受限句柄访问与可恢复回收站机制**（对应 P0-06）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
@@ -76,7 +76,7 @@
     - `internal/recycle`：基于 Windows Shell `IFileOperation` + `FOFX_RECYCLEONDELETE` + `IFileOperationProgressSink`（`PreDeleteItem` 可取消、`PostDeleteItem` 核验结果），执行前检查回收可恢复性，无法保证可恢复（禁回收站、超配额、超长路径、移动盘等）时**执行前拒绝且严禁降级为永久删除**。
     - 在隔离临时测试目录内完成目录联接、硬链接、ADS、保留名、路径替换、只读目标、重叠共享及实际回收+还原核验测试，输出 `docs/p0/06-file-boundary-and-recycle.md`。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/files/... ./internal/recycle/..."`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/files/... ./internal/recycle/..."`
 
 - [ ] **T04｜幂等操作账本、文件变化校验、优先级队列调度与严格直连核验器**（对应 P0-03、P0-04、P0-08）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
@@ -87,7 +87,7 @@
     - `internal/netguard`（P0-03，落实约束 A2）：严格直连核验与换网暂停状态机——收集网卡、路由、代理环境变量/系统代理/WFP 重定向风险与 ICE 最终选中候选对（零 TURN、拒绝 `relay`、不启用 UPnP/PCP），**绝不单凭非 VPN/非 Wintun 网卡放行**，证据不足即暂停并输出脱敏诊断摘要（不记录完整路径、密钥、会话正文或信令原文）。
     - 输出 `docs/p0/03-direct-and-clash.md`、`docs/p0/04-playback-and-concurrency.md`、`docs/p0/08-idempotency-and-recovery.md`（区分自动化结果与需人工切换 Clash/异地网络的真机待测项）。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/idempotency/... ./internal/transfer/... ./internal/scheduler/... ./internal/netguard/...; go build ./cmd/connect-bench"`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/idempotency/... ./internal/transfer/... ./internal/scheduler/... ./internal/netguard/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./cmd/connect-bench"`
 
 - [ ] **T05｜媒体引擎：原画随机读接口、FFprobe/FFmpeg 实时转码会话与定位验证**（对应 P0-05，依赖 FFmpeg + FFprobe）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
@@ -99,7 +99,7 @@
       - 硬件 NVENC 自动探测与软件档位回退；单播放单活跃转码、整机默认并发上限 `1`；连续拖动仅处理最后一次有效定位，关闭/超时/断开/切画质后确认 `0` 进程与临时文件泄漏。
     - 自动化合成样片验证测试（长关键帧间隔、VFR、非零起始时间戳、多音轨、文本字幕；覆盖直跳最后 10%、连续拖动 3 次、切画质、进程回收），输出 `docs/p0/05-transcode-and-seek.md`。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/media/..."`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/media/..."`
 
 - [ ] **T06｜Agent 适配器探测桩、直连事件序号账本与 Windows 电源生命周期守护**（对应 P0-07、P0-09、P0-10）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
@@ -108,7 +108,7 @@
     - `internal/events`（P0-09）：有期限的带单调序号事件存储、断线重连补取（`since_seq`）与去重、补收时重新核对审批权威状态（已处理/过期审批失效）；严禁接入第三方推送或通过信令通道转交通知。输出 `docs/p0/09-notifications.md`。
     - `internal/lifecycle`（P0-10）：在固定 OS 线程（`runtime.LockOSThread`）按需调用 `SetThreadExecutionState` 仅在活跃传输/播放/转码期间阻止空闲睡眠（不强制亮屏），空闲立即在同一线程释放；提供显示器/桌面可采集状态与电源策略诊断，输出 `docs/p0/10-lid-and-login.md`。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./internal/agent/... ./internal/events/... ./internal/lifecycle/...; go build ./cmd/connect-agent-probe"`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/agent/... ./internal/events/... ./internal/lifecycle/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./cmd/connect-agent-probe"`
 
 ---
 
@@ -124,7 +124,7 @@
       - mTLS + HTTP/2 业务 API：设备握手与诊断、共享列表、目录浏览与搜索、文件信息与原画字节区间流、转码会话启停、断点续播位置读写、带序号事件拉取。
     - 编写端到端离线局域网集成测试（配对 → 确认 → mTLS 建连 → 浏览共享目录 → 原画随机读与拖动 → 续播位置保存 → 撤权后立即断开并拒连）。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location daemon; go vet ./...; go test -race -v ./...; go build -o ../build/connectd.exe ./cmd/connectd; go build -o ../build/connectctl.exe ./cmd/connectctl"`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -o ../build/connectd.exe ./cmd/connectd; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -o ../build/connectctl.exe ./cmd/connectctl"`
 
 - [ ] **T08｜Android 工程底座：Keystore 身份、指纹门禁、Android 17+ 局域网权限与严格直连守卫**（对应 P1 手机端底座，落实约束 A1/A2/A5）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (xhigh)`
