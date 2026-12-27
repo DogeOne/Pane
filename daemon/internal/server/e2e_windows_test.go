@@ -267,19 +267,29 @@ func pairPhone(t *testing.T, s *Server, a *admin.Client, id string, key *crypto.
 func video(t *testing.T, root string) []byte {
 	t.Helper()
 	file := filepath.Join(root, "movie.mp4")
-	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=12", "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-pix_fmt", "yuv420p", file)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatal(err, string(out))
-	}
+	syntheticMP4(t, file, "12")
 	data, err := os.ReadFile(file)
 	must(t, err)
 	return data
 }
 
+func syntheticMP4(t *testing.T, file, seconds string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration="+seconds, "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-pix_fmt", "yuv420p", file)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+}
+
 func (p *phoneClient) stat() media.Source {
 	p.t.Helper()
+	return p.statFile("movie.mp4")
+}
+
+func (p *phoneClient) statFile(name string) media.Source {
+	p.t.Helper()
 	var e files.Entry
-	p.call("files/stat", map[string]any{"kind": "stat", "target": map[string]string{"shareId": "movies", "relativePath": "movie.mp4"}}, &e)
+	p.call("files/stat", map[string]any{"kind": "stat", "target": map[string]string{"shareId": "movies", "relativePath": name}}, &e)
 	return media.Source{FileID: e.FileID, Version: e.Version}
 }
 

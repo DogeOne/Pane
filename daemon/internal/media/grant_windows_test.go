@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pane/daemon/internal/files"
 )
 
 func checkWriter(t *testing.T, b *bench, writable bool) {
@@ -210,4 +212,31 @@ func TestTimeoutDuringProbeReleasesPin(t *testing.T) {
 	}
 	checkWriter(t, b, true)
 	t.Log("50 ms probe deadline released writer exclusion while peer remained connected")
+}
+
+func TestReplacedStartDrainsSharedGrant(t *testing.T) {
+	b := newBench(t, shortMovie("mp4", false, 4, 4), Config{DisableHardware: true})
+	_, abortStart, err := b.HandleForDelivery(t.Context(), "player", message(t, "first", request(b.src, 0)))
+	must(t, err)
+	if abortStart == nil {
+		t.Fatal("missing start cleanup")
+	}
+	// Hold the same reference as an in-flight range across the file switch.
+	src, err := b.pin(t.Context(), b.src)
+	must(t, err)
+	release := sync.OnceFunc(func() { b.unpin(src, false) })
+	defer release()
+
+	name := shortMovie("mkv", false, 5, 5)(t, b.root)
+	entry, err := b.engine.registry.Stat(b.device, files.Path("share", name))
+	must(t, err)
+	next := call[FMP4Segment](t, b.Peer, request(Source{entry.FileID, entry.Version}, 0))
+	abortStart()
+	must(t, src.check(t.Context()))
+	checkWriter(t, b, false)
+	release()
+	checkWriter(t, b, true)
+	call[FMP4Segment](t, b.Peer, FMP4Get{"fmp4_get", next.SessionID, 1})
+	must(t, b.StopSession("player", next.SessionID))
+	b.audit.check(t)
 }

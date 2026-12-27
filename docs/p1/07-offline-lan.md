@@ -221,3 +221,148 @@ worktree .exe 0
 t07-dev-r1 exists False
 git diff --exit-code master...HEAD -- TASKS.md shared/protocol exit 0
 ```
+
+## Round 2 playback replacement
+
+On Windows amd64, the original code at `39196a1` failed both new write-open checks. After a fresh `stat` of the same MP4, Windows still denied write access after stop. When switching to a second MP4, it denied write access to the first while the second played. Reusing the same file ID passed.
+
+A successful start now gives the HTTP handler a cleanup function bound to that session's cancellation and completion signals. A failed write, flush or request can cancel and join the exact job even after its player slot changes. A replacement inherits the old pin only when it uses the same grant. Before the replacement publishes its init, the previous session gives up its reference. When the file ID changes, the engine closes the old handle immediately if it has no other users. Active readers keep it open until they drain. A superseded probe also checks whether the replacement uses the same file ID.
+
+`TestResetOldStartPreservesReplacement` stalls the first fMP4 init at 64 bytes on stream 1 and receives the replacement init on stream 3 of the same HTTP/2 socket. It sends `RST_STREAM(CANCEL)`, verifies a PING acknowledgment and checks that one playback lease remains. All three cases require HTTP 204 on stop, immediate write access to the replacement file, zero leases and a further PING acknowledgment.
+
+| Case | Additional check |
+| --- | --- |
+| `same-grant` | The new session survives a late reset of the original start on the same grant. |
+| `fresh-stat` | The same MP4 has two distinct file IDs. A single write-open after stop checks that both handles closed. |
+| `different-file` | The 12-second MP4 opens for writing before the reset and again after stream 5 returns sequence 1 of the 8-second MP4. The second player remains active until stop on stream 7. |
+
+`TestReplacedStartDrainsSharedGrant` holds a range reader across a switch and late delivery failure. That reader stays usable and excludes a writer until it drains. The test then opens the old source for writing, pulls the next player's first segment and checks child processes, listeners and spool cleanup after stop.
+
+### Round 2 console output
+
+The 2026-12-27 run used Go 1.27.5, FFmpeg 9.1 and `CGO_ENABLED=0`. PowerShell placed `TEMP`, `TMP`, `GOTMPDIR` and `GOCACHE` under the designated `t07-dev-r2` scratch directory. Go commands ran in `daemon`.
+
+`go test -count=1 -v -run '^TestReplacedStartDrainsSharedGrant$' ./internal/media/...` exited 0.
+
+```text
+=== RUN   TestReplacedStartDrainsSharedGrant
+    grant_windows_test.go:241: cleanup: 6 child PIDs, 6 listeners checked, 0 live, 0 spool entries
+--- PASS: TestReplacedStartDrainsSharedGrant (2.53s)
+PASS
+ok  	pane/daemon/internal/media	5.278s
+```
+
+`go vet ./...` exited 0 with no output. `go test -count=1 -v ./internal/discovery/... ./internal/admin/... ./internal/server/... ./cmd/panectl/... ./cmd/paned/...` exited 0.
+
+```text
+=== RUN   TestOfflineDiscovery
+--- PASS: TestOfflineDiscovery (0.00s)
+PASS
+ok  	pane/daemon/internal/discovery	0.087s
+=== RUN   TestPrivateBootstrapAndRotation
+--- PASS: TestPrivateBootstrapAndRotation (0.06s)
+=== RUN   TestSASDecisionsAreTranscriptBound
+--- PASS: TestSASDecisionsAreTranscriptBound (0.06s)
+PASS
+ok  	pane/daemon/internal/admin	0.268s
+=== RUN   TestRevokeTabletPreservesPhoneUploadAndRange
+--- PASS: TestRevokeTabletPreservesPhoneUploadAndRange (0.34s)
+=== RUN   TestVersionChangeResetsBlockedRange
+--- PASS: TestVersionChangeResetsBlockedRange (0.39s)
+=== RUN   TestMediaAbortsDrainedAcrossReaderEvictions
+--- PASS: TestMediaAbortsDrainedAcrossReaderEvictions (3.48s)
+=== RUN   TestCancelBlockedRangeThroughFlush
+--- PASS: TestCancelBlockedRangeThroughFlush (0.15s)
+=== RUN   TestResetStartReleasesExactSession
+--- PASS: TestResetStartReleasesExactSession (4.55s)
+=== RUN   TestResetOldStartPreservesReplacement
+=== RUN   TestResetOldStartPreservesReplacement/same-grant
+=== RUN   TestResetOldStartPreservesReplacement/fresh-stat
+=== RUN   TestResetOldStartPreservesReplacement/different-file
+--- PASS: TestResetOldStartPreservesReplacement (13.56s)
+    --- PASS: TestResetOldStartPreservesReplacement/same-grant (3.94s)
+    --- PASS: TestResetOldStartPreservesReplacement/fresh-stat (4.79s)
+    --- PASS: TestResetOldStartPreservesReplacement/different-file (4.83s)
+=== RUN   TestSocketEvidence
+--- PASS: TestSocketEvidence (0.00s)
+=== RUN   TestOfflineLAN
+--- PASS: TestOfflineLAN (8.21s)
+=== RUN   TestPanectlPairAndRevoke
+--- PASS: TestPanectlPairAndRevoke (2.86s)
+=== RUN   TestFilesIsolationAndLedger
+--- PASS: TestFilesIsolationAndLedger (0.65s)
+=== RUN   TestStrictRequestsAndHLSDisconnect
+--- PASS: TestStrictRequestsAndHLSDisconnect (3.29s)
+=== RUN   TestUploadReceiptAcrossReconnectAndRestart
+--- PASS: TestUploadReceiptAcrossReconnectAndRestart (0.30s)
+=== RUN   TestOpaqueRenameReceiptAcrossReconnect
+--- PASS: TestOpaqueRenameReceiptAcrossReconnect (0.29s)
+PASS
+ok  	pane/daemon/internal/server	44.643s
+=== RUN   TestLocalCommands
+=== RUN   TestLocalCommands/RejectPreapproval
+--- PASS: TestLocalCommands (0.23s)
+    --- PASS: TestLocalCommands/RejectPreapproval (0.00s)
+PASS
+ok  	pane/daemon/cmd/panectl	10.549s
+=== RUN   TestCommandShutdown
+--- PASS: TestCommandShutdown (0.18s)
+PASS
+ok  	pane/daemon/cmd/paned	10.487s
+```
+
+`go test -count=5 -shuffle=on ./internal/media/... ./internal/server/...` exited 0.
+
+```text
+ok  	pane/daemon/internal/media	464.953s
+ok  	pane/daemon/internal/server	191.093s
+```
+
+`go test -count=1 ./...` exited 0.
+
+```text
+?   	pane/daemon/cmd/pane-agent-probe	[no test files]
+?   	pane/daemon/cmd/pane-bench	[no test files]
+ok  	pane/daemon/cmd/panectl	0.456s
+ok  	pane/daemon/cmd/paned	0.417s
+ok  	pane/daemon/internal/admin	0.376s
+ok  	pane/daemon/internal/agent	0.720s
+ok  	pane/daemon/internal/crypto	0.207s
+ok  	pane/daemon/internal/discovery	0.251s
+ok  	pane/daemon/internal/events	1.125s
+ok  	pane/daemon/internal/files	4.242s
+ok  	pane/daemon/internal/idempotency	0.624s
+ok  	pane/daemon/internal/lifecycle	0.251s
+ok  	pane/daemon/internal/media	81.003s
+ok  	pane/daemon/internal/netguard	0.275s
+ok  	pane/daemon/internal/pairing	0.494s
+ok  	pane/daemon/internal/recycle	0.432s
+ok  	pane/daemon/internal/scheduler	0.254s
+ok  	pane/daemon/internal/server	27.334s
+ok  	pane/daemon/internal/signaling	2.278s
+ok  	pane/daemon/internal/store	0.860s
+?   	pane/daemon/internal/store/storetest	[no test files]
+ok  	pane/daemon/internal/transfer	3.912s
+ok  	pane/daemon/internal/transport/mtls	0.741s
+```
+
+Both builds were silent. The verification script ran `go build -o ../build/paned.exe ./cmd/paned` and `go build -o ../build/panectl.exe ./cmd/panectl`, captured each binary's `--help` text in scratch and checked for the command name and a successful exit.
+
+```text
+paned build exit 0
+panectl build exit 0
+panectl.exe 16532480 bytes
+paned.exe 20914688 bytes
+paned --help exit 0
+panectl --help exit 0
+```
+
+After `obit bury` removed both executables and the scratch directory from their working locations, the cleanup checks returned the following output.
+
+```text
+ffmpeg/ffprobe processes 0
+tracked .exe 0
+worktree .exe 0
+t07-dev-r2 exists False
+git diff --exit-code master...HEAD -- TASKS.md shared/protocol exit 0
+```

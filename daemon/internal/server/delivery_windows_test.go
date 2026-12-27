@@ -250,32 +250,33 @@ func TestResetStartReleasesExactSession(t *testing.T) {
 	stream.checkAlive()
 }
 
-func TestResetOldStartPreservesReplacement(t *testing.T) {
-	x := setupPhone(t, true)
-	req := media.StartPlayback{Kind: "start_playback", Source: x.p.stat(), Mode: "transcode", Quality: "480p", AudioTrack: "none", SubtitleTrack: "none", Delivery: media.FMP4()}
-	stream := x.p.stall("start", req)
+// Pull one complete response on the same connection without granting any
+// stream credit to the blocked first start.
+func (stream *blockedStream) segment(streamID uint32, path string, req any) media.FMP4Segment {
+	t := stream.p.t
+	t.Helper()
 	must(t, stream.conn.SetDeadline(time.Now().Add(30*time.Second)))
 	data, id := wire(t, "playback", req)
-	stream.request(3, "start", data)
-	must(t, stream.WriteWindowUpdate(0, 1<<20))
-	must(t, stream.WriteWindowUpdate(3, 1<<20))
+	stream.request(streamID, path, data)
+	must(t, stream.WriteWindowUpdate(0, scheduler.MaxMessage))
+	must(t, stream.WriteWindowUpdate(streamID, scheduler.MaxMessage))
 	var body []byte
-readInit:
+readResponse:
 	for {
 		frame, err := stream.ReadFrame()
 		must(t, err)
 		switch f := frame.(type) {
 		case *http2.MetaHeadersFrame:
-			if f.PseudoValue("status") != "200" {
+			if f.StreamID != streamID || f.PseudoValue("status") != "200" {
 				t.Fatal("replacement failed", f)
 			}
 		case *http2.DataFrame:
-			if f.StreamID != 3 {
+			if f.StreamID != streamID {
 				t.Fatal("unexpected DATA", f.StreamID)
 			}
 			body = append(body, f.Data()...)
 			if f.StreamEnded() {
-				break readInit
+				break readResponse
 			}
 		case *http2.RSTStreamFrame:
 			t.Fatal("premature reset", f.StreamID)
@@ -283,10 +284,53 @@ readInit:
 	}
 	m, err := scheduler.Decode(body)
 	must(t, err)
-	var init media.FMP4Segment
-	must(t, json.Unmarshal(m.Payload, &init))
-	if m.RequestID != id || init.SessionID == "" {
+	var segment media.FMP4Segment
+	must(t, json.Unmarshal(m.Payload, &segment))
+	if m.RequestID != id || segment.Kind != "fmp4_segment" || segment.SessionID == "" || segment.Data == "" {
+		t.Fatal("missing segment", path)
+	}
+	return segment
+}
+
+func requireWritable(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	must(t, err)
+	must(t, f.Close())
+}
+
+func TestResetOldStartPreservesReplacement(t *testing.T) {
+	for _, variant := range []string{"same-grant", "fresh-stat", "different-file"} {
+		t.Run(variant, func(t *testing.T) {
+			resetOldStart(t, variant)
+		})
+	}
+}
+
+func resetOldStart(t *testing.T, variant string) {
+	x := setupPhone(t, true)
+	original := filepath.Join(x.share.Path, "movie.mp4")
+	replacement := original
+	if variant == "different-file" {
+		replacement = filepath.Join(x.share.Path, "other.mp4")
+		syntheticMP4(t, replacement, "8")
+	}
+	first := x.p.stat()
+	req := media.StartPlayback{Kind: "start_playback", Source: first, Mode: "transcode", Quality: "480p", AudioTrack: "none", SubtitleTrack: "none", Delivery: media.FMP4()}
+	stream := x.p.stall("start", req)
+	if variant != "same-grant" {
+		req.Source = x.p.statFile(filepath.Base(replacement))
+		if req.FileID == first.FileID {
+			t.Fatal("stat reused the old grant")
+		}
+	}
+	init := stream.segment(3, "start", req)
+	if init.Type != "init" || init.Sequence != 0 {
 		t.Fatal("missing replacement init")
+	}
+	if variant == "different-file" {
+		// The switch alone must release A, even if stream 1 never resets.
+		requireWritable(t, original)
 	}
 	must(t, stream.WriteRSTStream(1, http2.ErrCodeCancel))
 	stream.checkAlive()
@@ -297,18 +341,34 @@ readInit:
 	if x.s.power.Active() != 1 {
 		t.Fatal("replacement lease lost")
 	}
+	stopID := uint32(5)
+	if variant == "different-file" {
+		part := stream.segment(5, "fmp4-get", media.FMP4Get{Kind: "fmp4_get", SessionID: init.SessionID, Sequence: 1})
+		if part.Type != "media" || part.SessionID != init.SessionID || part.Sequence != 1 || part.Timeline.Duration != 8000 {
+			t.Fatal("replacement playback failed", part.Timeline)
+		}
+		requireWritable(t, original)
+		if x.s.power.Active() == 0 {
+			t.Fatal("replacement stopped prematurely")
+		}
+		stopID = 7
+	}
 	stop, err := json.Marshal(map[string]string{"sessionId": init.SessionID})
 	must(t, err)
-	stream.request(5, "stop", stop)
+	stream.request(stopID, "stop", stop)
 	for {
 		frame, err := stream.ReadFrame()
 		must(t, err)
-		if f, ok := frame.(*http2.MetaHeadersFrame); ok && f.StreamID == 5 {
+		if f, ok := frame.(*http2.MetaHeadersFrame); ok && f.StreamID == stopID {
 			if f.PseudoValue("status") != "204" {
 				t.Fatal("replacement session lost", f)
 			}
 			break
 		}
 	}
-	awaitRelease(t, x.s, x.share.Path)
+	requireWritable(t, replacement)
+	if n := x.s.power.Active(); n != 0 {
+		t.Fatalf("power leases after stop: %d", n)
+	}
+	stream.checkAlive()
 }

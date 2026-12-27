@@ -159,7 +159,6 @@ func (p *Peer) Cancel(id string) {
 	}
 	for _, s := range p.sessions {
 		if s.requestID == id {
-			s.terminal = true
 			s.cancel(context.Canceled)
 		}
 	}

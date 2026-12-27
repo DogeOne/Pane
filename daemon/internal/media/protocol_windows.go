@@ -113,48 +113,45 @@ type HLSSegment struct {
 	Data      string `json:"dataBase64Url"`
 }
 
-// StartedSession identifies the exact player instance created by a successful
-// start_playback. Only call this for a start response.
-func StartedSession(result any) string {
-	switch r := result.(type) {
-	case FMP4Segment:
-		return r.SessionID
-	case Playlist:
-		return r.SessionID
-	}
-	return ""
-}
-
 // Handle consumes a single v1 envelope. The caller binds playbackID to the
 // local player and returns the payload with m.RequestID and a new messageId.
 // Cancel is one-way. Busy, stale and malformed requests are transport errors.
 func (p *Peer) Handle(ctx context.Context, playbackID string, m scheduler.Message) (any, error) {
+	result, _, err := p.HandleForDelivery(ctx, playbackID, m)
+	return result, err
+}
+
+// HandleForDelivery also returns an abort function for a successful start.
+// Call it if delivery fails, including during the final flush. It joins only
+// the session created here, even if the player has already switched files.
+func (p *Peer) HandleForDelivery(ctx context.Context, playbackID string, m scheduler.Message) (any, func(), error) {
 	if len(m.Payload) > 8192 {
-		return nil, crypto.ErrWire
+		return nil, nil, crypto.ErrWire
 	}
 	if _, err := scheduler.Encode(m); err != nil {
-		return nil, crypto.ErrWire
+		return nil, nil, crypto.ErrWire
 	}
 	var header struct {
 		Kind string `json:"kind"`
 	}
 	if json.Unmarshal(m.Payload, &header) != nil {
-		return nil, crypto.ErrWire
+		return nil, nil, crypto.ErrWire
 	}
 	if header.Kind == "cancel" {
 		c, err := crypto.DecodeWire[Cancel](m.Payload)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		p.Cancel(c.Target)
-		return nil, nil
+		return nil, nil, nil
 	}
 	ctx, end, err := p.begin(ctx, m.RequestID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer end()
 	var result any
+	var abortStart func()
 	var fileID string
 	switch header.Kind {
 	case "original_range", "tail_read":
@@ -167,55 +164,53 @@ func (p *Peer) Handle(ctx context.Context, playbackID string, m scheduler.Messag
 			r = OriginalRange{tail.Kind, tail.Source, 0, tail.Length}
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		fileID = r.FileID
 		result, err = p.read(ctx, r)
 	case "start_playback":
 		req, decodeErr := crypto.DecodeWire[StartPlayback](m.Payload)
 		if decodeErr != nil {
-			return nil, decodeErr
+			return nil, nil, decodeErr
 		}
 		fileID = req.FileID
-		result, err = p.start(ctx, playbackID, m.RequestID, req)
+		result, abortStart, err = p.start(ctx, playbackID, m.RequestID, req)
 	case "fmp4_get":
 		req, decodeErr := crypto.DecodeWire[FMP4Get](m.Payload)
 		if decodeErr != nil {
-			return nil, decodeErr
+			return nil, nil, decodeErr
 		}
 		s := p.lookup(playbackID, req.SessionID)
 		if s == nil {
-			return nil, ErrClosed
+			return nil, nil, ErrClosed
 		}
 		fileID = s.req.FileID
 		result, err = s.pull(ctx, req.Sequence)
 	case "hls_get":
 		req, decodeErr := crypto.DecodeWire[HLSGet](m.Payload)
 		if decodeErr != nil {
-			return nil, decodeErr
+			return nil, nil, decodeErr
 		}
 		s := p.lookup(playbackID, req.SessionID)
 		if s == nil {
-			return nil, ErrClosed
+			return nil, nil, ErrClosed
 		}
 		fileID = s.req.FileID
 		result, err = s.get(ctx, req.SegmentID)
 	default:
-		return nil, crypto.ErrWire
+		return nil, nil, crypto.ErrWire
 	}
 	if ctx.Err() != nil {
-		if header.Kind == "start_playback" {
-			if id := StartedSession(result); id != "" {
-				_ = p.StopSession(playbackID, id)
-			}
+		if abortStart != nil {
+			abortStart()
 		}
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	if errors.Is(err, files.VersionMismatch) {
-		return abort(fileID), nil
+		return abort(fileID), nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return result, nil
+	return result, abortStart, nil
 }

@@ -7,7 +7,7 @@ import (
 	"pane/daemon/internal/media"
 )
 
-// Peer.Handle tracks computation. A delivery also covers encoding, a blocked
+// A delivery covers media computation, response encoding, a blocked
 // HTTP/2 flow-control window and the final Flush. outputMu synchronizes the
 // last call to interrupt with removal before the ResponseWriter is returned.
 type delivery struct {
