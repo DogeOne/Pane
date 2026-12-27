@@ -63,7 +63,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/crypto/... ./internal/pairing/... ./internal/signaling/... ./internal/transport/mtls/... ./internal/store/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./..."`
 
-- [ ] **T02.5｜全面更名为 Pane（Go 模块、CLI、协议契约、域分离标识与文档全量同步）**（仓库已更名为 `DogeOne/Pane`）
+- [x] **T02.5｜全面更名为 Pane（Go 模块、CLI、协议契约、域分离标识与文档全量同步）**（仓库已更名为 `DogeOne/Pane`，已合并 `f737bc3`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - Go 模块路径 `connect/daemon` → `pane/daemon`，所有内部 import 同步更新；入口目录 `daemon/cmd/connectd` → `daemon/cmd/paned`。
