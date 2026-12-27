@@ -1,0 +1,282 @@
+// Package store owns the daemon's local identity, pair bindings, revocation
+// and signaling nonce ledger. Share one Store across all daemon services.
+package store
+
+import (
+	"bytes"
+	"database/sql"
+	"errors"
+	"net/url"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"connect/daemon/internal/crypto"
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrInactive = errors.New("unknown or revoked device")
+	ErrReplay   = errors.New("signaling nonce already used")
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS local_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    device_id TEXT NOT NULL, public_spki BLOB NOT NULL, sealed_private BLOB NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS devices (
+    device_id TEXT PRIMARY KEY, public_spki BLOB NOT NULL UNIQUE,
+    fingerprint TEXT NOT NULL UNIQUE, sealed_secret BLOB,
+    paired_at INTEGER NOT NULL, revoked_at INTEGER, status TEXT NOT NULL,
+    CHECK ((status='active' AND revoked_at IS NULL AND sealed_secret IS NOT NULL) OR
+           (status='revoked' AND revoked_at IS NOT NULL AND sealed_secret IS NULL))
+) STRICT;
+CREATE TABLE IF NOT EXISTS signal_replay (
+    sender_device_id TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL,
+    PRIMARY KEY (sender_device_id, nonce)
+) STRICT;
+CREATE INDEX IF NOT EXISTS signal_expiry ON signal_replay(expires_at);
+`
+
+type Store struct {
+	db       *sql.DB
+	localID  string
+	identity *crypto.Identity
+
+	mu   sync.Mutex
+	live map[string]map[*subscription]struct{}
+}
+
+type subscription struct{ stop func() }
+
+func Open(path, localID string) (*Store, error) {
+	if !crypto.ValidID(localID) || path == "" {
+		return nil, crypto.ErrWire
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	file := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(abs)}
+	db, err := sql.Open("sqlite", file.String()+"?_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_txlock=immediate")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, localID: localID, live: make(map[string]map[*subscription]struct{})}
+	if err := s.initialize(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) initialize() error {
+	var mode string
+	if err := s.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+		return err
+	}
+	if mode != "wal" {
+		return errors.New("WAL unavailable")
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(schema); err != nil {
+		return err
+	}
+	var id string
+	var public, sealed []byte
+	err = tx.QueryRow("SELECT device_id, public_spki, sealed_private FROM local_identity").Scan(&id, &public, &sealed)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// Lost identity material cannot be silently replaced under existing pins.
+		var existing bool
+		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM devices)").Scan(&existing); err != nil {
+			return err
+		}
+		if existing {
+			return crypto.ErrIdentity
+		}
+		s.identity, err = crypto.NewIdentity()
+		if err != nil {
+			return err
+		}
+		sealed, err = s.identity.SealPrivate(s.localID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec("INSERT INTO local_identity VALUES(1,?,?,?)", s.localID, s.identity.SPKI(), sealed)
+	case err != nil:
+		return err
+	case id != s.localID:
+		return crypto.ErrIdentity
+	default:
+		s.identity, err = crypto.OpenIdentity(id, public, sealed)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id := range s.live {
+		s.stopLocked(id)
+	}
+	return s.db.Close()
+}
+
+func (s *Store) LocalID() string            { return s.localID }
+func (s *Store) Identity() *crypto.Identity { return s.identity }
+
+type Peer struct {
+	ID          string
+	SPKI        []byte
+	Fingerprint string
+}
+
+func (s *Store) purpose(id, fingerprint string) string {
+	return "pair/" + s.localID + "/" + s.identity.Fingerprint() + "/" + id + "/" + fingerprint
+}
+
+// Pair inserts a fresh binding after local approval. Never replace a pin or
+// reactivate a tombstone, even if the old key is presented under another ID.
+func (s *Store) Pair(id string, spki, secret []byte, now time.Time) error {
+	if !crypto.ValidID(id) || id == s.localID || len(secret) != 32 || bytes.Equal(secret, make([]byte, 32)) {
+		return crypto.ErrWire
+	}
+	if _, err := crypto.ParseIdentity(spki); err != nil {
+		return err
+	}
+	fingerprint := crypto.SHA256(spki)
+	if fingerprint == s.identity.Fingerprint() {
+		return crypto.ErrIdentity
+	}
+	sealed, err := crypto.Seal(s.purpose(id, fingerprint), secret)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO devices(device_id,public_spki,fingerprint,sealed_secret,paired_at,status)
+        VALUES(?,?,?,?,?,'active')`, id, spki, fingerprint, sealed, now.UnixNano())
+	return err
+}
+
+const active = " status='active' AND revoked_at IS NULL "
+const peerSelect = "SELECT device_id,public_spki,fingerprint FROM devices WHERE " + active
+
+func readPeer(row *sql.Row) (Peer, error) {
+	var p Peer
+	err := row.Scan(&p.ID, &p.SPKI, &p.Fingerprint)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Peer{}, ErrInactive
+	}
+	if err != nil {
+		return Peer{}, err
+	}
+	if !crypto.ValidID(p.ID) || crypto.SHA256(p.SPKI) != p.Fingerprint {
+		return Peer{}, crypto.ErrIdentity
+	}
+	if _, err = crypto.ParseIdentity(p.SPKI); err != nil {
+		return Peer{}, err
+	}
+	return p, nil
+}
+
+func (s *Store) Peer(id string) (Peer, error) {
+	return readPeer(s.db.QueryRow(peerSelect+"AND device_id=?", id))
+}
+
+func (s *Store) PeerBySPKI(spki []byte) (Peer, error) {
+	return readPeer(s.db.QueryRow(peerSelect+"AND fingerprint=? AND public_spki=?", crypto.SHA256(spki), spki))
+}
+
+func (s *Store) ActiveIDs() ([]string, error) {
+	rows, err := s.db.Query("SELECT device_id FROM devices WHERE " + active)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// PairingKey returns a transient copy. The caller clears it after derivation.
+func (s *Store) PairingKey(id string) ([]byte, error) {
+	var sealed []byte
+	var pin string
+	err := s.db.QueryRow("SELECT fingerprint,sealed_secret FROM devices WHERE "+active+"AND device_id=?", id).Scan(&pin, &sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrInactive
+	}
+	if err != nil {
+		return nil, err
+	}
+	secret, err := crypto.Unseal(s.purpose(id, pin), sealed)
+	if err != nil || len(secret) != 32 {
+		clear(secret)
+		return nil, crypto.ErrProtection
+	}
+	return secret, nil
+}
+
+// Track serializes the last active check and registration with revocation.
+// stop must promptly cancel work or close a raw socket without calling Store.
+func (s *Store) Track(id string, stop func()) (release func(), err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err = s.Peer(id); err != nil {
+		return nil, err
+	}
+	sub := &subscription{stop}
+	if s.live[id] == nil {
+		s.live[id] = make(map[*subscription]struct{})
+	}
+	s.live[id][sub] = struct{}{}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.live[id], sub)
+		if len(s.live[id]) == 0 {
+			delete(s.live, id)
+		}
+	}, nil
+}
+
+func (s *Store) RevokeDevice(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec("UPDATE devices SET status='revoked', revoked_at=?, sealed_secret=NULL WHERE "+active+"AND device_id=?", time.Now().UnixNano(), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrInactive
+	}
+	s.stopLocked(id)
+	return nil
+}
+
+func (s *Store) stopLocked(id string) {
+	for sub := range s.live[id] {
+		sub.stop()
+	}
+	delete(s.live, id)
+}
