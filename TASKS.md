@@ -73,7 +73,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-t01.ps1; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; $env:Path='D:\Agent\Tools\go\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build ./..."`
 
-- [ ] **T03｜Windows 共享目录安全边界、受限句柄访问与可恢复回收站机制**（对应 P0-06）
+- [x] **T03｜Windows 共享目录安全边界、受限句柄访问与可恢复回收站机制**（对应 P0-06，已合并 `1f1e2ac`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (max)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - `internal/files`：共享根注册与权限判定（整盘/指定目录、分操作授权；**共享范围重叠时取更严格权限**；移除共享后立即中止读取并屏蔽索引/收藏）。
