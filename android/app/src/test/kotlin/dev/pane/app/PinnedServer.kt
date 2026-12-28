@@ -8,6 +8,8 @@ import dev.pane.app.protocol.*
 import dev.pane.app.security.DeviceIdentity
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
+import mockwebserver3.MockResponseBody
+import okio.BufferedSink
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
@@ -111,6 +113,7 @@ internal fun MockWebServer.serveMovie(version: FileVersion = fileVersion(), stat
                 "/v1/diagnostics" -> result.body("""{"activeShares":1,"mdns":true}""").build()
                 "/v1/events/catch-up" -> result.code(204).addHeader("Pane-Latest-Seq", "0")
                     .addHeader("Pane-History-Incomplete", "false").build()
+                "/v1/agents/stream" -> result.code(404).build()
                 "/v1/playback/progress" -> result.code(if (request.method == "PUT") 204 else 404).build()
                 "/v1/shares" -> result.body("""[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":$stat,"preview":true,"download":false,"upload":false,"organize":false,"recycle":false}]""").build()
                 "/v1/media/probe" -> result.body("""{"durationMs":1234,"bitrate":321,"container":"mov","tracks":[{"index":0,"codec_type":"video","codec_name":"h264"}]}""").build()
@@ -132,4 +135,19 @@ internal fun MockWebServer.serveMovie(version: FileVersion = fileVersion(), stat
             }
         }
     }
+}
+
+// A real streaming body, so a test can hold the next frame until the first was rendered.
+internal fun agentStream(vararg frames: String, afterFirst: () -> Unit = {}): MockResponse {
+    val body = object : MockResponseBody {
+        override val contentLength = frames.sumOf { it.encodeToByteArray().size.toLong() }
+        override fun writeTo(sink: BufferedSink) {
+            frames.forEachIndexed { i, frame ->
+                sink.writeUtf8(frame)
+                sink.flush()
+                if (i == 0) afterFirst()
+            }
+        }
+    }
+    return MockResponse.Builder().addHeader("Content-Type", "text/event-stream; charset=utf-8").body(body).build()
 }

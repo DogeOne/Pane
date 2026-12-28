@@ -18,6 +18,8 @@ import androidx.compose.ui.unit.dp
 internal enum class Glyph(path: String, solid: Boolean = false) {
     Search("M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 M16 16 L22 22"),
     Add("M12 4 V20 M4 12 H20"),
+    Stop("M5 5 H19 V19 H5 Z", true),
+    Terminal("M3 5 L10 12 L3 19 M12 19 H21"),
     More("M5 12 H5.5 M11.75 12 H12.25 M18.5 12 H19"),
     Close("M6 6 L18 18 M18 6 L6 18"),
     Star("M12 2 L15 9 L22 9 L16.5 14 L18.5 21 L12 17 L5.5 21 L7.5 14 L2 9 L9 9 Z", true),

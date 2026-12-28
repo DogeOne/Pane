@@ -9,7 +9,8 @@ import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -20,7 +21,7 @@ import dev.pane.app.api.RemoteDesktop
 import dev.pane.app.auth.AuthGate
 
 @get:StringRes
-internal val RemoteDesktop.statusLabel get() = when {
+internal val RemoteDesktop.statusLabel: Int get() = when {
     sunshineRunning -> R.string.remote_sunshine_running
     sunshineInstalled -> R.string.remote_sunshine_stopped
     else -> R.string.remote_sunshine_missing
@@ -44,10 +45,19 @@ internal fun openMoonlight(context: Context) {
 
 @Composable internal fun RemoteDesktopCard(desktop: RemoteDesktop, vm: LanViewModel, gate: AuthGate) {
     val context = LocalContext.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
     OutlinedCard(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(stringResource(R.string.remote_desktop), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(desktop.statusLabel), style = MaterialTheme.typography.bodyMedium)
+        Surface({ expanded = !expanded }, Modifier.fillMaxWidth()) {
+            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Glyph.Pip.image, null, Modifier.size(22.dp))
+                Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                    Text(stringResource(R.string.remote_desktop), style = MaterialTheme.typography.titleSmall)
+                    Text(stringResource(desktop.statusLabel), style = MaterialTheme.typography.bodySmall)
+                }
+                Chevron(expanded)
+            }
+        }
+        if (expanded) Column(Modifier.padding(horizontal = 12.dp).padding(bottom = 10.dp)) {
             if (desktop.hostAddress.isBlank()) {
                 Text(stringResource(R.string.remote_no_ip), style = MaterialTheme.typography.bodySmall)
             } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

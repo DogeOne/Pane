@@ -3,22 +3,29 @@
 package dev.pane.app.ui
 
 import androidx.annotation.StringRes
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pane.app.R
@@ -30,20 +37,18 @@ import java.time.Duration
 import java.time.Instant
 import java.util.Date
 
-private val mint = Color(0xffd6f3e9)
+internal val mint = Color(0xffd6f3e9)
 private val amber = Color(0xffffebc4)
-private val neutral = Color(0xffe7eeec)
+internal val neutral = Color(0xffe7eeec)
 private val spacing = Arrangement.spacedBy(8.dp)
 
-private fun providerName(provider: String) = if (provider == "codex") "Codex" else "Antigravity"
-
-@Composable private fun localTime(at: Instant): String {
+@Composable internal fun localTime(at: Instant): String {
     val locale = LocalConfiguration.current.locales[0]
     val format = remember(locale) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale) }
     return format.format(Date.from(at))
 }
 
-@Composable private fun approvalClock(state: LanState): Instant {
+@Composable internal fun approvalClock(state: LanState): Instant {
     val lastExpiry = maxOf(state.approvals.maxOfOrNull { it.expiresAt } ?: Instant.EPOCH,
         if (state.agentsVisible) state.alerts.recent.mapNotNull { it.expiresAt }.maxOrNull() ?: Instant.EPOCH
         else Instant.EPOCH)
@@ -57,37 +62,93 @@ private fun providerName(provider: String) = if (provider == "codex") "Codex" el
     return now
 }
 
-@Composable private fun BadgeLabel(label: String, color: Color = neutral) {
-    Surface(shape = MaterialTheme.shapes.small, color = color) {
-        Text(label, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium)
+@Composable internal fun BadgeLabel(label: String, color: Color = neutral) {
+    Surface(Modifier.widthIn(max = 180.dp), shape = RoundedCornerShape(7.dp), color = color) {
+        Text(label, Modifier.padding(horizontal = 7.dp, vertical = 3.dp), maxLines = 1,
+            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
     }
 }
 
-@Composable private fun SessionBadges(session: AgentSession) {
-    val status = when (session.status) {
-        "idle" -> R.string.agent_idle
-        "running" -> R.string.agent_running
-        "waiting_approval", "awaiting_approval" -> R.string.agent_waiting
-        "completed" -> R.string.agent_completed
-        "interrupting" -> R.string.agent_interrupting
-        "interrupted" -> R.string.agent_interrupted
-        "failed" -> R.string.agent_failed
-        "stopped" -> R.string.agent_stopped
-        else -> R.string.agent_unknown
+@get:StringRes
+internal val AgentSession.statusLabel: Int get() = when (status) {
+    "idle" -> R.string.agent_ready
+    "working", "running" -> R.string.agent_active
+    "waiting_approval", "awaiting_approval" -> R.string.agent_waiting
+    "blocked", "waiting" -> R.string.agent_attention
+    "completed", "done" -> R.string.agent_completed
+    "interrupting" -> R.string.agent_interrupting
+    "interrupted" -> R.string.agent_interrupted
+    "failed" -> R.string.agent_failed
+    "stopped" -> R.string.agent_stopped
+    else -> R.string.agent_unknown
+}
+
+internal val AgentSession.statusColor get() = when {
+    needsAttention -> Color(0xffba6800)
+    isActive -> Color(0xff008d79)
+    status == "done" || status == "completed" -> Color(0xff31814a)
+    status == "failed" -> Color(0xffbc3342)
+    else -> Color(0xff798985)
+}
+
+@Composable internal fun StatusDot(color: Color, pulse: Boolean, description: String) {
+    val alpha = if (pulse) rememberInfiniteTransition(label = "activity").animateFloat(0.35f, 1f,
+        infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "pulse") else null
+    Box(Modifier.size(8.dp).graphicsLayer { this.alpha = alpha?.value ?: 1f }.background(color, CircleShape)
+        .semantics { contentDescription = description })
+}
+
+@Composable internal fun Chevron(expanded: Boolean) {
+    Icon(Glyph.Next.image, stringResource(if (expanded) R.string.agent_collapse else R.string.agent_show_all),
+        Modifier.size(19.dp).rotate(if (expanded) 90f else 0f))
+}
+
+@Composable private fun WorkspaceHeader(group: WorkspaceGroup, expanded: Boolean, toggle: () -> Unit) {
+    val session = group.latest
+    Surface(toggle, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = neutral) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 13.dp), horizontalArrangement = spacing,
+            verticalAlignment = Alignment.CenterVertically) {
+            Icon(Glyph.Folder.image, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+            Text(session.workspaceLabel.ifBlank { stringResource(R.string.agent_general) }, Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (session.branch.isNotBlank()) Box(Modifier.widthIn(max = 96.dp)) {
+                BadgeLabel(session.branch, Color.White)
+            }
+            if (group.active) StatusDot(Color(0xff008d79), true, stringResource(R.string.agent_active))
+            Text(group.sessions.size.toString(), style = MaterialTheme.typography.labelMedium)
+            Chevron(expanded)
+        }
     }
-    FlowRow(horizontalArrangement = spacing, verticalArrangement = spacing) {
-        BadgeLabel(providerName(session.provider))
-        BadgeLabel(stringResource(status), when (status) {
-            R.string.agent_waiting -> amber
-            R.string.agent_failed -> MaterialTheme.colorScheme.errorContainer
-            R.string.agent_running, R.string.agent_completed -> mint
-            else -> neutral
-        })
-        BadgeLabel(stringResource(when {
-            session.source == "cli_discovered" -> R.string.agent_desktop
-            !session.writable -> R.string.agent_read_only
-            else -> R.string.agent_managed
-        }))
+}
+
+@Composable private fun SessionRow(session: AgentSession, enabled: Boolean, open: () -> Unit) {
+    val locale = LocalConfiguration.current.locales[0]
+    val time = remember(session.updatedAt, locale) {
+        val date = Date.from(session.updatedAt)
+        val recent = Duration.between(session.updatedAt, Instant.now()).toHours() < 24
+        if (recent) DateFormat.getTimeInstance(DateFormat.SHORT, locale).format(date)
+        else DateFormat.getDateInstance(DateFormat.SHORT, locale).format(date)
+    }
+    Surface(open, Modifier.fillMaxWidth(), enabled = enabled, shape = MaterialTheme.shapes.medium) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = spacing) {
+                StatusDot(session.statusColor, session.status == "working" || session.status == "running",
+                    stringResource(session.statusLabel))
+                Text(session.title.ifBlank { providerName(session.provider) }, Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                BadgeLabel(providerName(session.provider))
+                BadgeLabel(stringResource(if (session.isOrca) R.string.agent_orca else R.string.agent_direct),
+                    if (session.isOrca) mint else neutral)
+                if (!session.canCompose) BadgeLabel(stringResource(R.string.agent_read_only))
+                if (session.modelLabel.isNotBlank()) BadgeLabel(session.modelLabel)
+                if (session.resumable && session.status == "stopped") BadgeLabel(stringResource(R.string.agent_resumable), mint)
+            }
+            if (session.lastPreview.isNotBlank()) Text(session.lastPreview, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -106,58 +167,72 @@ private fun providerName(provider: String) = if (provider == "codex") "Codex" el
     var creating by remember { mutableStateOf(false) }
     var choosing by remember { mutableStateOf<String?>(null) }
 
-    PullToRefreshBox(state.busy, vm::refreshVisible, Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp),
-            verticalArrangement = spacing) {
-            if (pending.isNotEmpty()) {
-                item { Text(stringResource(R.string.agent_pending), style = MaterialTheme.typography.titleMedium) }
-                items(pending, key = { "approval/" + it.approvalId }) { ApprovalCard(it, now, vm, gate) }
+    var filter by remember { mutableStateOf(SessionFilter.ALL) }
+    val groups = remember(sessions, filter) { groupSessions(sessions, filter) }
+    val overrides = remember(filter) { mutableStateMapOf<String, Boolean>() }
+    val orca = state.agents?.orcaAvailable == true
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            BadgeLabel(stringResource(if (orca) R.string.agent_orca_connected else R.string.agent_pane_direct),
+                if (orca) mint else neutral)
+            Spacer(Modifier.weight(1f))
+            Button({ creating = true }, enabled = !state.busy && state.agents != null) {
+                Icon(Glyph.Add.image, null, Modifier.size(17.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(stringResource(R.string.agent_new_short))
             }
-            item {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.agent_alerts), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    if (recent.size > 3) TextButton({ expanded = !expanded }) {
-                        Text(stringResource(if (expanded) R.string.agent_collapse else R.string.agent_show_all))
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = spacing) {
+            for (option in SessionFilter.entries) {
+                val count = sessions.count(option::matches)
+                FilterChip(filter == option, { filter = option }, label = {
+                    Text(stringResource(option.label) + if (count == 0) "" else "  $count")
+                })
+            }
+        }
+        PullToRefreshBox(state.busy, vm::refreshVisible, Modifier.weight(1f)) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                if (pending.isNotEmpty()) {
+                    item { Text(stringResource(R.string.agent_pending), style = MaterialTheme.typography.titleMedium) }
+                    items(pending, key = { "approval/" + it.approvalId }) { ApprovalCard(it, now, vm, gate) }
+                }
+                if (recent.isNotEmpty() || state.alerts.historyIncomplete || state.alerts.unavailable) item {
+                    Surface({ expanded = !expanded }, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
+                        color = if (state.alerts.unavailable || state.alerts.historyIncomplete) amber else mint) {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(stringResource(R.string.agent_alerts) + "  " + recent.size, Modifier.weight(1f),
+                                style = MaterialTheme.typography.labelLarge)
+                            Chevron(expanded)
+                        }
                     }
                 }
-            }
-            if (state.alerts.historyIncomplete) item { Notice(R.string.agent_history_incomplete) }
-            if (state.alerts.unavailable) item { Hint(R.string.agent_alert_failed) }
-            else if (recent.isEmpty() && !state.busy) item { Hint(R.string.agent_no_alerts) }
-            items(if (expanded) recent else recent.take(3), key = { "alert/" + it.dedupeKey }) { alert ->
-                AlertRow(alert, !state.busy) {
-                    if (alert.sessionId != null) vm.openAgentSession(alert.sessionId) else choosing = alert.agent
-                }
-            }
-            item {
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.agent_sessions), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    Button({ creating = true }, enabled = !state.busy) {
-                        Icon(Glyph.Add.image, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.agent_new))
+                if (expanded) {
+                    if (state.alerts.historyIncomplete) item { Notice(R.string.agent_history_incomplete) }
+                    if (state.alerts.unavailable) item { Hint(R.string.agent_alert_failed) }
+                    items(recent, key = { "alert/" + it.dedupeKey }) { alert ->
+                        AlertRow(alert, !state.busy) {
+                            if (alert.sessionId != null) vm.openAgentSession(alert.sessionId) else choosing = alert.agent
+                        }
                     }
                 }
-            }
-            if (sessions.isEmpty() && state.agents != null && !state.busy) item { Hint(R.string.agent_no_sessions) }
-            items(sessions, key = { "session/" + it.sessionId }) { session ->
-                Surface({ vm.openAgentSession(session.sessionId) }, Modifier.fillMaxWidth(), enabled = !state.busy,
-                    shape = MaterialTheme.shapes.large) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = spacing) {
-                        SessionBadges(session)
-                        Text(session.title, style = MaterialTheme.typography.titleMedium, maxLines = 2,
-                            overflow = TextOverflow.Ellipsis)
-                        Text(localTime(session.updatedAt), style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (groups.isEmpty() && state.agents != null && !state.busy) item {
+                    Hint(if (sessions.isEmpty()) R.string.agent_no_sessions else R.string.agent_no_matches)
+                }
+                groups.forEachIndexed { index, group ->
+                    val open = overrides[group.key] ?: (group.active || index == 0 || filter != SessionFilter.ALL)
+                    item("group/" + group.key) {
+                        WorkspaceHeader(group, open) { overrides[group.key] = !open }
+                    }
+                    if (open) items(group.sessions, key = { "session/" + it.sessionId }) { session ->
+                        SessionRow(session, !state.busy) { vm.openAgentSession(session.sessionId) }
                     }
                 }
-            }
-            state.agents?.let { overview ->
-                item { RemoteDesktopCard(overview.remoteDesktop, vm, gate) }
+                state.agents?.let { overview -> item { RemoteDesktopCard(overview.remoteDesktop, vm, gate) } }
             }
         }
     }
-    if (creating) NewSessionDialog(vm) { creating = false }
+    if (creating) state.agents?.let { NewSessionSheet(vm, it) { creating = false } }
     choosing?.let { provider ->
         val choices = sessions.filter { it.provider == provider && it.source == "pane_managed" }
         AlertDialog(onDismissRequest = { choosing = null },
@@ -204,7 +279,7 @@ private fun providerName(provider: String) = if (provider == "codex") "Codex" el
     }
 }
 
-@Composable private fun ApprovalCard(item: AgentApproval, now: Instant, vm: LanViewModel, gate: AuthGate) {
+@Composable internal fun ApprovalCard(item: AgentApproval, now: Instant, vm: LanViewModel, gate: AuthGate) {
     val seconds = (Duration.between(now, item.expiresAt).toMillis() + 999) / 1_000
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = amber) {
         Column(Modifier.padding(14.dp), verticalArrangement = spacing) {
@@ -222,9 +297,17 @@ private fun providerName(provider: String) = if (provider == "codex") "Codex" el
                     }
                 }
             }
-            Text(item.detail, style = MaterialTheme.typography.bodyMedium)
+            if (item.detail.isNotBlank()) Box(Modifier.fillMaxWidth().heightIn(max = 160.dp)
+                .verticalScroll(rememberScrollState())) {
+                val patch = remember(item.detail) { item.detail.lineSequence().any { diffKind(it) != DiffKind.CONTEXT } }
+                if (patch) DiffPreview(item.detail)
+                else Text(item.detail, Modifier.horizontalScroll(rememberScrollState()), softWrap = false,
+                    fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton({ vm.decideAgentApproval(item, false, gate) }, enabled = !vm.state.busy) {
+                    Icon(Glyph.Lock.image, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.agent_reject))
                 }
                 Spacer(Modifier.width(8.dp))
@@ -233,105 +316,6 @@ private fun providerName(provider: String) = if (provider == "codex") "Codex" el
                     Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.agent_approve))
                 }
-            }
-        }
-    }
-}
-
-@Composable private fun NewSessionDialog(vm: LanViewModel, dismiss: () -> Unit) {
-    var provider by remember { mutableStateOf(agentProviders.first()) }
-    var title by remember { mutableStateOf("") }
-    var cwd by remember { mutableStateOf("") }
-    var prompt by remember { mutableStateOf("") }
-    val enabled = !vm.state.busy
-    AlertDialog(onDismissRequest = { if (enabled) dismiss() },
-        title = { Text(stringResource(R.string.agent_new)) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = spacing) {
-                Text(stringResource(R.string.agent_provider), style = MaterialTheme.typography.labelLarge)
-                FlowRow(horizontalArrangement = spacing) {
-                    agentProviders.forEach { id ->
-                        FilterChip(provider == id, { provider = id }, { Text(providerName(id)) }, enabled = enabled)
-                    }
-                }
-                OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(), enabled = enabled,
-                    singleLine = true, label = { Text(stringResource(R.string.agent_title)) })
-                OutlinedTextField(cwd, { cwd = it }, Modifier.fillMaxWidth(), enabled = enabled,
-                    singleLine = true, label = { Text(stringResource(R.string.agent_folder)) })
-                OutlinedTextField(prompt, { prompt = it }, Modifier.fillMaxWidth(), enabled = enabled,
-                    minLines = 3, maxLines = 6, label = { Text(stringResource(R.string.agent_prompt)) })
-                if (!enabled) LinearProgressIndicator(Modifier.fillMaxWidth())
-                vm.state.message?.let { Text(it.resolve(LocalContext.current), color = MaterialTheme.colorScheme.error) }
-            }
-        },
-        confirmButton = {
-            Button({ vm.createAgentSession(provider, title, cwd, prompt) }, enabled = enabled && prompt.isNotBlank()) {
-                Text(stringResource(R.string.create))
-            }
-        },
-        dismissButton = { TextButton(dismiss, enabled = enabled) { Text(stringResource(R.string.cancel)) } })
-}
-
-@Composable internal fun AgentSessionScreen(vm: LanViewModel, gate: AuthGate) {
-    val state = vm.state
-    val detail = state.agentDetail ?: return
-    val session = detail.session
-    val now = approvalClock(state)
-    val pending = detail.pendingApprovals.filter { it.expiresAt > now }
-    val list = rememberLazyListState()
-    LaunchedEffect(pending.firstOrNull()?.approvalId) {
-        if (pending.isNotEmpty()) list.scrollToItem(0)
-    }
-    Column(Modifier.fillMaxSize().imePadding(), verticalArrangement = spacing) {
-        SessionBadges(session)
-        if (session.cwd.isNotBlank()) Text(session.cwd, style = MaterialTheme.typography.bodySmall,
-            maxLines = 2, overflow = TextOverflow.Ellipsis)
-        PullToRefreshBox(state.busy, vm::refreshVisible, Modifier.fillMaxWidth().weight(1f)) {
-            LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
-                contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Bottom)) {
-                items(pending, key = { "approval/" + it.approvalId }) { ApprovalCard(it, now, vm, gate) }
-                items(detail.messages.asReversed(), key = { "message/" + it.id }) { MessageBubble(it) }
-                if (session.writable && detail.messages.isEmpty() && !state.busy) item { Hint(R.string.agent_empty_chat) }
-            }
-        }
-        if (session.writable) Composer(session, vm, list)
-        else Notice(if (session.source == "cli_discovered") R.string.agent_desktop_notice else R.string.agent_stopped_notice)
-    }
-}
-
-@Composable private fun MessageBubble(message: AgentMessage) {
-    val user = message.role == "user"
-    val label = when (message.role) {
-        "user" -> R.string.agent_you
-        "assistant" -> R.string.agent_assistant
-        "tool" -> R.string.agent_tool
-        else -> R.string.agent_system
-    }
-    Box(Modifier.fillMaxWidth(), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
-        Surface(Modifier.fillMaxWidth(0.92f), shape = MaterialTheme.shapes.large,
-            color = if (user) mint else if (message.role == "assistant") Color.White else neutral) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(label) + " · " + localTime(message.createdAt), style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(message.text, style = MaterialTheme.typography.bodyMedium)
-            }
-        }
-    }
-}
-
-@Composable private fun Composer(session: AgentSession, vm: LanViewModel, list: LazyListState) {
-    var text by remember(session.sessionId) { mutableStateOf("") }
-    Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(text, { text = it }, Modifier.weight(1f), enabled = !vm.state.busy,
-            maxLines = 4, label = { Text(stringResource(R.string.agent_message)) })
-        Spacer(Modifier.width(6.dp))
-        Column {
-            if (session.canInterrupt) TextButton(vm::interruptAgentSession, enabled = !vm.state.busy) {
-                Text(stringResource(R.string.agent_interrupt), color = MaterialTheme.colorScheme.error)
-            }
-            Button({ vm.sendAgentMessage(text) { text = ""; list.requestScrollToItem(0) } },
-                enabled = !vm.state.busy && session.canSend && text.isNotBlank()) {
-                Text(stringResource(R.string.agent_send))
             }
         }
     }

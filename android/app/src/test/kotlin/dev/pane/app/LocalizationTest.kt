@@ -26,7 +26,7 @@ class LocalizationTest {
 
     private val chinese = Regex("[一-鿿]")
     private val invariant = setOf(
-        R.string.app_name, R.string.business_example, R.string.pairing_example,
+        R.string.app_name, R.string.agent_orca, R.string.business_example, R.string.pairing_example,
         R.string.quality_full_hd, R.string.quality_hd, R.string.quality_sd
     )
 
@@ -163,6 +163,8 @@ class LocalizationTest {
 
     @Test fun agentCenterUsesTheActiveLocaleForActionsStatusAndCountdown() {
         val en = localized(Locale.US)
+        assertEquals("Queued", en.getString(R.string.agent_queued))
+        assertEquals("Local Orca", en.getString(R.string.agent_orca_local))
         assertEquals("Agents", en.getString(HostTab.AGENTS.label))
         assertEquals("Unread alerts, 3", en.getString(R.string.agent_unread_count, 3))
         assertEquals("Expires in 3:05", en.getString(R.string.agent_expires, 3, 5))
@@ -170,6 +172,10 @@ class LocalizationTest {
         assertEquals("Open Moonlight", en.getString(R.string.remote_open))
         for (tag in listOf("zh", "zh-CN", "zh-Hans-CN")) {
             val zh = localized(Locale.forLanguageTag(tag))
+            assertEquals("按需审批", zh.getString(permissionModes.getValue("on-request")))
+            assertEquals("工作区自动", zh.getString(R.string.agent_auto))
+            assertEquals("插队", zh.getString(R.string.agent_send_now))
+            assertEquals("思考过程", zh.getString(R.string.agent_thinking))
             assertEquals("3:05 后过期", zh.getString(R.string.agent_expires, 3, 5))
             assertEquals("3 条未读通知", zh.getString(R.string.agent_unread_count, 3))
             assertEquals("只读 · 桌面会话", zh.getString(R.string.agent_desktop))

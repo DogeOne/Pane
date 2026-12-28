@@ -27,6 +27,9 @@ import dev.pane.app.transport.*
 import dev.pane.app.transfer.PaneTransferService
 import dev.pane.app.transfer.TransferQueue
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.trySendBlocking
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
 import java.io.IOException
 import java.time.Instant
 import kotlin.coroutines.resume
@@ -115,7 +118,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private var uploadedWhileAway: SharePath? = null
     var retry by mutableStateOf<TransferQueue?>(null)
         private set
-    private var agentPoll: Job? = null
+    private var agentObserver: Job? = null
     private var bound = false
     private var ready: PlaybackRequest? = null
     private var routeGeneration = 0L
@@ -163,7 +166,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private fun run(block: suspend (PaneRepository) -> Unit) {
         if (state.busy) return
-        agentPoll?.cancel()
+        stopAgentFeed()
         state = state.copy(busy = true, message = null)
         action = viewModelScope.launch {
             try {
@@ -178,7 +181,7 @@ internal class LanViewModel @JvmOverloads constructor(
             } finally {
                 if (isActive) {
                     state = state.copy(busy = false, sas = null)
-                    pollAgentSession()
+                    watchAgentSession()
                 }
             }
         }
@@ -217,7 +220,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private fun disconnect(reason: Connection, message: UiMessage?) {
         action?.cancel()
-        agentPoll?.cancel()
+        stopAgentFeed()
         routeGeneration++
         val interrupted = batch
         stopBatch()
@@ -417,9 +420,16 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     private suspend fun loadAgentSession(client: PaneLanApi, id: String) {
-        val detail = request { client.agentSession(id, it) }
-        state = state.copy(screen = Screen.AGENT_SESSION, agentDetail = detail,
-            alerts = state.alerts.reconcile(detail.pendingApprovals, id))
+        showAgentDetail(request { client.agentSession(id, it) })
+    }
+
+    private fun showAgentDetail(detail: AgentDetail, live: Boolean = false) {
+        val session = detail.session
+        state = state.copy(screen = Screen.AGENT_SESSION, agentDetail = detail, agentLive = live,
+            alerts = state.alerts.reconcile(detail.pendingApprovals, session.sessionId))
+        if (session.isActive && state.queuedPrompts.firstOrNull()?.waitAfter != null) {
+            state = state.withQueue(session.sessionId, state.queuedPrompts.map { it.copy(waitAfter = null) })
+        }
     }
 
     fun openAgentSession(id: String) {
@@ -434,41 +444,110 @@ internal class LanViewModel @JvmOverloads constructor(
         run { loadAgentSession(client, session.sessionId) }
     }
 
-    // Polls do not take the busy lock. User actions cancel even an in-flight HTTP/2 stream
-    // and only resume polling after their own authoritative detail refresh has completed.
-    private fun pollAgentSession() {
+    private fun stopAgentFeed() {
+        agentObserver?.cancel()
+        agentObserver = null
+        if (state.agentLive) state = state.copy(agentLive = false)
+    }
+
+    // One foreground observer owns both transports. A user action cancels the actual
+    // HTTP/2 call, then starts a new observer after its authoritative detail read.
+    private fun watchAgentSession() {
         val client = api ?: return
         val session = state.agentDetail?.session ?: return
-        if (!foreground || state.screen != Screen.AGENT_SESSION || !session.active) return
-        agentPoll = viewModelScope.launch {
-            while (state.agentDetail?.session?.active == true) {
-                delay(2_500)
-                try {
-                    loadAgentSession(client, session.sessionId)
-                } catch (e: Exception) {
+        if (!foreground || state.screen != Screen.AGENT_SESSION) return
+        val id = session.sessionId
+        agentObserver = viewModelScope.launch {
+            try {
+                // Let the action that finished loading detail release the busy lock first.
+                yield()
+                if (dispatchQueued()) return@launch
+                if (state.agents?.supportsOptions == true || session.isOrca) {
+                    try {
+                        channelFlow {
+                            request { call ->
+                                client.streamAgentSession(id, call) { trySendBlocking(it) }
+                            }
+                        }.buffer(1).collect { detail ->
+                            ensureActive()
+                            showAgentDetail(detail, live = true)
+                            dispatchQueued()
+                        }
+                    } catch (e: IOException) {
+                        ensureActive()
+                        if (e is LanFailure || monitor?.guard?.state != DirectPathState.VERIFIED_LAN) throw e
+                    }
                     ensureActive()
-                    handleFailure(e)
-                    break
+                    state = state.copy(agentLive = false)
                 }
+                // Legacy, 404, non-SSE, EOF and broken streams all converge here.
+                while (isActive) {
+                    delay(if (state.agentDetail?.session?.isActive == true) 2_500 else 12_000)
+                    loadAgentSession(client, id)
+                    if (dispatchQueued()) break
+                }
+            } catch (e: Exception) {
+                ensureActive()
+                handleFailure(e)
             }
         }
     }
 
-    fun createAgentSession(provider: String, title: String, cwd: String, prompt: String) {
+    fun createAgentSession(provider: String, title: String, cwd: String, prompt: String,
+                           options: AgentOptions? = null) {
         val client = api ?: return
-        if (!foreground || !state.agentsVisible || provider !in agentProviders || prompt.isBlank()) return
+        if (!foreground || !state.agentsVisible || !provider.matches(providerSlug) || prompt.isBlank()) return
         run {
-            val session = request { client.createAgentSession(provider, title.trim(), cwd.trim(), prompt, it) }
+            // Legacy servers reject unknown JSON keys, even for default options.
+            val wire = options?.takeIf { state.agents?.supportsOptions == true }
+            val session = request { call ->
+                client.createAgentSession(provider, title.trim(), cwd.trim(), prompt, wire?.source,
+                    wire?.workspaceId, wire?.model, wire?.effort, wire?.permissionMode?.takeIf { wire.source == "direct" }, call)
+            }
+            options?.save(app)
             state = state.copy(screen = Screen.AGENT_SESSION, agentDetail = AgentDetail(session, emptyList(), emptyList()))
             loadAgentSession(client, session.sessionId)
         }
     }
 
-    fun sendAgentMessage(message: String, sent: () -> Unit = {}) {
-        if (message.isBlank() || state.agentDetail?.session?.canSend != true) return
-        updateAgentSession { client, id ->
-            request { client.sendAgentMessage(id, message, it) }.also { sent() }
+    fun sendAgentMessage(message: String, now: Boolean = false, sent: () -> Unit = {}) {
+        val session = state.agentDetail?.session ?: return
+        if (!foreground || state.busy || state.screen != Screen.AGENT_SESSION ||
+            message.isBlank() || !session.canCompose || !session.canSendDirect) return
+        if (session.isActive && !now) {
+            state = state.withQueue(session.sessionId, state.queuedPrompts + QueuedPrompt(message))
+            sent()
+            return
         }
+        if (now && !session.canSendNow) return
+        updateAgentSession { client, id ->
+            request { client.sendAgentMessage(id, message, now, it) }.also { sent() }
+        }
+    }
+
+    fun cancelQueued(key: String) {
+        val id = state.agentDetail?.session?.sessionId ?: return
+        if (!state.busy) {
+            state = state.withQueue(id, state.queuedPrompts.filterNot { it.key == key })
+            dispatchQueued()
+        }
+    }
+
+    // Never loop on a failed POST or send the next prompt against the same idle
+    // snapshot. A manual retry reuses the key even after a cancelled HTTP call.
+    fun dispatchQueued(retry: Boolean = false): Boolean {
+        val session = state.agentDetail?.session ?: return false
+        val head = state.queuedPrompts.firstOrNull() ?: return false
+        if (state.busy || !foreground || state.screen != Screen.AGENT_SESSION || !session.canDrainQueue ||
+            (head.attempted && !retry) ||
+            (head.waitAfter != null && session.updatedAt <= head.waitAfter)) return false
+        state = state.withQueue(session.sessionId, listOf(head.copy(attempted = true)) + state.queuedPrompts.drop(1))
+        updateAgentSession { client, id ->
+            val updated = request { client.sendAgentMessage(id, head.text, call = it, idempotencyKey = head.key) }
+            state = state.withQueue(id, state.queuedPrompts.drop(1).map { it.copy(waitAfter = session.updatedAt) })
+            updated
+        }
+        return true
     }
 
     fun interruptAgentSession() {
@@ -479,7 +558,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private fun updateAgentSession(change: suspend (PaneLanApi, String) -> AgentSession) {
         val client = api ?: return
         val detail = state.agentDetail ?: return
-        if (!foreground || state.screen != Screen.AGENT_SESSION || !detail.session.writable) return
+        if (!foreground || state.screen != Screen.AGENT_SESSION || !detail.session.canCompose) return
         val id = detail.session.sessionId
         run {
             try {
@@ -497,15 +576,14 @@ internal class LanViewModel @JvmOverloads constructor(
         val client = api ?: return
         if (!foreground || item !in state.approvals || item.expiresAt <= Instant.now()) return
         run { repository ->
-            val token = if (approve) {
-                suspendCancellableCoroutine<OperationAuthToken?> { result ->
-                    gate.authorize(client.approvalTarget(item.approvalId)) { result.resume(it) }
-                } ?: return@run note(UiMessage(R.string.verification_stopped))
-            } else null
+            val decision = if (approve) "approve" else "reject"
+            val token = suspendCancellableCoroutine<OperationAuthToken?> { result ->
+                gate.authorize(client.approvalTarget(item.approvalId, decision)) { result.resume(it) }
+            } ?: return@run note(UiMessage(R.string.verification_stopped))
             if (!foreground || api !== client || item !in state.approvals) return@run
             var closed = item.expiresAt <= Instant.now()
             if (!closed) try {
-                request { client.decideAgentApproval(item.approvalId, if (approve) "approve" else "reject", gate, token, it) }
+                request { client.decideAgentApproval(item.approvalId, decision, gate, token, it) }
             } catch (e: LanFailure) {
                 if (e.status != 409) throw e
                 closed = true
@@ -1220,7 +1298,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun back() {
         ready = null
-        agentPoll?.cancel()
+        stopAgentFeed()
         if (state.transfer != null && !state.collapsed) {
             state = state.copy(collapsed = true, busy = false)
             return
@@ -1275,7 +1353,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 temporary.clear()
             }
         } else temporary.clear()
-        agentPoll?.cancel()
+        stopAgentFeed()
         clearPreviews()
         ready = null
         // A pending stat/probe must not start a new movie after the gate has closed.
