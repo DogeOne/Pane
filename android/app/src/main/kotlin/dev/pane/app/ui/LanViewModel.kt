@@ -88,7 +88,7 @@ internal class LanViewModel @JvmOverloads constructor(
         prefs.edit { putBoolean("autoConnect", enabled) }
     }
 
-    // Called only from the successful AuthGate callback, never from a plain resume.
+    // Start an open session once, then again only after a successful unlock.
     fun afterUnlock() {
         foreground()
         if (!autoConnect) return
@@ -132,6 +132,7 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
     private var host: String? = null
+    fun isConnected(id: String) = state.available && host == id
     val computerName get() = state.computers.firstOrNull { it.id == host }?.name
     private var mediaOrigin: LanState? = null
     private var uploadFolder: SharePath? = null
@@ -1482,7 +1483,7 @@ internal class LanViewModel @JvmOverloads constructor(
         handoff?.cancel()
         if (state.busy && state.connection == Connection.CHECKING) disconnect(Connection.OFFLINE, null)
         if (temporary.handedOff) {
-            // Give ACTION_VIEW time to acquire its descriptor until the authentication timeout.
+            // Bound the ACTION_VIEW grant even with App lock off. Locking can clear it sooner.
             expireHandoff = viewModelScope.launch {
                 delay(lockDelayMs)
                 temporary.clear()

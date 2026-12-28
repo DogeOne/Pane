@@ -18,6 +18,12 @@ import androidx.compose.ui.unit.dp
 internal enum class Glyph(path: String, solid: Boolean = false) {
     Search("M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 M16 16 L22 22"),
     Add("M12 4 V20 M4 12 H20"),
+    Computer("M4 4 H20 Q22 4 22 6 V15 Q22 17 20 17 H4 Q2 17 2 15 V6 Q2 4 4 4 Z M12 17 V21 M8 21 H16"),
+    Settings("M10 2 H14 L14.6 4.6 L17 6 L19.6 5.2 L21.6 8.8 L19.6 10.6 V13.4 L21.6 15.2 " +
+        "L19.6 18.8 L17 18 L14.6 19.4 L14 22 H10 L9.4 19.4 L7 18 L4.4 18.8 L2.4 15.2 L4.4 13.4 V10.6 " +
+        "L2.4 8.8 L4.4 5.2 L7 6 L9.4 4.6 Z M15.4 12 A3.4 3.4 0 1 1 8.6 12 A3.4 3.4 0 1 1 15.4 12"),
+    MoreVertical("M12 5 V5.6 M12 11.7 V12.3 M12 18.4 V19"),
+    Expand("M6 9 L12 15 L18 9"),
     Stop("M5 5 H19 V19 H5 Z", true),
     Terminal("M3 5 L10 12 L3 19 M12 19 H21"),
     More("M5 12 H5.5 M11.75 12 H12.25 M18.5 12 H19"),
