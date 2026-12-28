@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -31,6 +32,7 @@ import androidx.media3.common.Player
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import dev.pane.app.MainActivity
+import dev.pane.app.R
 import dev.pane.app.api.Quality
 import dev.pane.app.player.PlaybackController
 import kotlinx.coroutines.delay
@@ -128,11 +130,11 @@ private fun stamp(ms: Long) = String.format(Locale.ROOT, "%d:%02d:%02d", ms / 36
                     } else if (left) {
                         val value = (brightness + dy / size.height).coerceIn(.01f, 1f)
                         window.attributes = window.attributes.apply { screenBrightness = value }
-                        adjustment = "Brightness  ${(value * 100).roundToInt()}%"
+                        adjustment = activity.getString(R.string.brightness, (value * 100).roundToInt())
                     } else {
                         val value = (volume + dy / size.height * max).roundToInt().coerceIn(0, max)
                         audio.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0)
-                        adjustment = "Volume  $value / $max"
+                        adjustment = activity.getString(R.string.volume, value, max)
                     }
                 }
             })
@@ -141,14 +143,14 @@ private fun stamp(ms: Long) = String.format(Locale.ROOT, "%d:%02d:%02d", ms / 36
             val controls = Modifier.fillMaxWidth().background(Color.Black.copy(alpha = .68f)).safeDrawingPadding()
             CompositionLocalProvider(LocalContentColor provides Color.White) {
                 Row(controls.align(Alignment.TopCenter).horizontalScroll(rememberScrollState())) {
-                    Control("Close", back)
-                    Control(if (fullscreen) "Show bars" else "Fullscreen") { fullscreen = !fullscreen }
-                    Control("Rotate") {
+                    Control(stringResource(R.string.close), back)
+                    Control(stringResource(if (fullscreen) R.string.show_bars else R.string.fullscreen)) { fullscreen = !fullscreen }
+                    Control(stringResource(R.string.rotate_screen)) {
                         activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                             else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     }
                     if (activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-                        Control("PiP") {
+                        Control(stringResource(R.string.pip)) {
                             val params = PictureInPictureParams.Builder().apply {
                                 val rect = Rect()
                                 if (window.decorView.getGlobalVisibleRect(rect)) setSourceRectHint(rect)
@@ -156,7 +158,7 @@ private fun stamp(ms: Long) = String.format(Locale.ROOT, "%d:%02d:%02d", ms / 36
                                 if (Build.VERSION.SDK_INT >= 31) setAutoEnterEnabled(false)
                             }.build()
                             if (runCatching { activity.enterPictureInPictureMode(params) }
-                                    .getOrDefault(false).not()) adjustment = "Picture-in-picture unavailable"
+                                    .getOrDefault(false).not()) adjustment = activity.getString(R.string.pip_unavailable)
                         }
                     }
                 }
@@ -166,15 +168,16 @@ private fun stamp(ms: Long) = String.format(Locale.ROOT, "%d:%02d:%02d", ms / 36
                         onValueChange = { preview = (it * duration.toDouble()).roundToLong() },
                         onValueChangeFinished = ::commitSeek)
                     Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                        Control(if (playing) "Pause" else "Play") {
+                        Control(stringResource(if (playing) R.string.pause else R.string.play)) {
                             if (playing) player.pause() else {
                                 if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
                                 player.play()
                             }
                         }
-                        Control("−10s") { player.seekTo(player.currentPosition - 10_000L) }
-                        Control("+10s") { player.seekTo(player.currentPosition + 10_000L) }
-                        Choice(quality.label, Quality.entries.map { it.label }) { controller.quality(Quality.entries[it]) }
+                        Control(stringResource(R.string.seek_back)) { player.seekTo(player.currentPosition - 10_000L) }
+                        Control(stringResource(R.string.seek_forward)) { player.seekTo(player.currentPosition + 10_000L) }
+                        val labels = Quality.entries.map { stringResource(it.labelRes) }
+                        Choice(labels[quality.ordinal], labels) { controller.quality(Quality.entries[it]) }
                         val speeds = listOf(.5f, .75f, 1f, 1.25f, 1.5f, 2f, 3f)
                         Choice("${speed}×", speeds.map { "${it}×" }) { player.setPlaybackSpeed(speeds[it]) }
                     }

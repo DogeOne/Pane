@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Pane</string>
+    <string name="business_example" translatable="false">192.168.1.10:44771</string>
+    <string name="pairing_example" translatable="false">192.168.1.10:44772</string>
+    <string name="quality_full_hd" translatable="false">1080p</string>
+    <string name="quality_hd" translatable="false">720p</string>
+    <string name="quality_sd" translatable="false">480p</string>
+
+    <string name="unlock">Unlock Pane</string>
+    <string name="lock_prompt">Verify your identity to access your computers.</string>
+    <string name="storage_locked">Secure storage unavailable. Unlock your device and try again.</string>
+    <string name="verification_stopped">Verification stopped. Check your biometric settings and try again.</string>
+    <string name="delete_file">Delete file</string>
+    <string name="agent_approval">Approve agent action</string>
+    <string name="remote_control">Allow remote control</string>
+    <string name="reduce_security_level">Lower security level</string>
+    <string name="cancel">Cancel</string>
+    <string name="back">Back</string>
+
+    <string name="pair_computer">Pair a computer</string>
+    <string name="shares">Shares</string>
+    <string name="files">Files</string>
+    <string name="player">Player</string>
+    <string name="last_sync">Last sync: %1$s</string>
+    <string name="never_synced">Never</string>
+    <string name="connection_verified">LAN verified</string>
+    <string name="connection_checking">Paused · Network changed</string>
+    <string name="connection_unverified">Paused · Direct connection unverified</string>
+    <string name="connection_proxy">Paused · Proxy risk</string>
+    <string name="connection_permission">Paused · LAN permission missing</string>
+    <string name="connection_offline">Offline</string>
+    <string name="connection_revoked">Revoked</string>
+
+    <string name="local_network">Local network</string>
+    <string name="lan_not_required">This Android version doesn’t require permission to access the local network.</string>
+    <string name="lan_unknown">Check local network access.</string>
+    <string name="lan_prompt_required">Allow local network access to find computers or enter an address.</string>
+    <string name="lan_granted">Local network access allowed.</string>
+    <string name="lan_denied">Access denied. Try again, choose one computer or check app permissions in Settings.</string>
+    <string name="lan_permanently_denied">Allow Nearby devices in Settings or choose one computer.</string>
+    <string name="lan_revoked_at_runtime">Local network access was revoked. All connections stopped. Check Settings.</string>
+    <string name="lan_system_picker_granted">Only the selected service is available.</string>
+    <string name="path_verified_lan">Direct LAN connection verified.</string>
+    <string name="path_paused_network_change">Network changed. Checking the connection…</string>
+    <string name="path_paused_insufficient_evidence">Couldn’t verify a direct connection. Check the network and device address.</string>
+    <string name="path_paused_proxy_or_redirect_risk">Possible proxy, tunnel or redirect. Check your network settings.</string>
+    <string name="path_paused_lan_permission_missing">Allow local network access or select a device.</string>
+    <string name="path_offline">No active network.</string>
+
+    <string name="diagnostics">TLS 1.3 · HTTP/2 · Active shares: %1$d · mDNS %2$s</string>
+    <string name="mdns_on">on</string>
+    <string name="mdns_off">off</string>
+    <string name="browse_shares">Browse shares</string>
+    <string name="find_computers">Find computers</string>
+    <string name="business_address">Business IP and port (optional)</string>
+    <string name="allow_network">Allow local network access</string>
+    <string name="choose_computer">Choose one computer</string>
+    <string name="open_settings">Open app settings</string>
+    <string name="nearby_pc">Nearby PC %1$d · %2$s</string>
+    <string name="your_computers">Your computers</string>
+    <string name="no_computers">Run panectl pair on your PC to create an invitation.</string>
+    <string name="connect">Connect</string>
+    <string name="revoke">Revoke</string>
+    <string name="rotate_identity">Rotate phone identity</string>
+    <string name="rotate_title">Replace this phone’s identity?</string>
+    <string name="rotate_details">This disconnects all computers and clears all local pairings, favorites and playback progress. You’ll need to pair each computer again.</string>
+    <string name="rotate_confirm">Replace identity</string>
+    <string name="revoke_title">Revoke this local pairing?</string>
+    <string name="revoke_details">This disconnects the PC and clears its pairing and history on this phone. Also run panectl revoke on the PC to revoke the old phone’s access.</string>
+
+    <string name="default_pc_name">My PC</string>
+    <string name="verification_code">Verification code</string>
+    <string name="compare_code">Compare all six digits with the code shown by panectl pair. Confirm on the PC only if all six match.</string>
+    <string name="waiting_for_pc">Waiting for confirmation on the PC…</string>
+    <string name="scan_instructions">Scan the QR code from panectl pair or paste the invitation below. Scanning works offline.</string>
+    <string name="stop_scanning">Stop scanning</string>
+    <string name="scan_qr">Scan QR code</string>
+    <string name="pairing_invite">Pairing link or invitation JSON</string>
+    <string name="pairing_address">Pairing IP and port (optional)</string>
+    <string name="computer_name">Computer name</string>
+    <string name="verify_invite">Verify invitation</string>
+
+    <string name="browser_paused">Browsing paused. Reconnect from Your computers.</string>
+    <string name="no_shares">No authorized shares. Add a share on the PC.</string>
+    <string name="empty_folder">This folder is empty.</string>
+    <string name="browse_denied">No permission to browse</string>
+    <string name="browse_only">Browse only</string>
+    <string name="browse_play">Browse and play</string>
+    <string name="folder">Folder</string>
+    <string name="file">File</string>
+    <string name="load_more">Load more</string>
+
+    <string name="searching">Looking for nearby computers…</string>
+    <string name="camera_denied">Camera access denied. Paste the invitation below.</string>
+    <string name="camera_unavailable">Camera unavailable. Paste the invitation below.</string>
+    <string name="scan_complete">Scan complete. Check the address and continue.</string>
+    <string name="paired">Paired. Tap Connect to browse.</string>
+    <string name="share_denied">Permission denied. Check the share permissions on the PC.</string>
+    <string name="storage_unavailable">Secure storage unavailable. Reopen Pane to try again.</string>
+    <string name="discovery_stopped">Discovery stopped. Check permissions or enter a local address.</string>
+    <string name="host_key_changed">Host key changed. Verify the PC and pair again.</string>
+    <string name="invite_expired">Invitation expired. Request a new QR code.</string>
+    <string name="pairing_denied">Pairing denied or expired. Request a new invitation.</string>
+    <string name="source_changed">Source changed. Refresh the folder and reopen the file.</string>
+    <string name="invalid_invite">Check the invitation and enter a numeric LAN IP address.</string>
+    <string name="direct_unverified">The PC couldn’t verify a direct LAN connection.</string>
+    <string name="request_failed">The PC couldn’t complete this request (HTTP %1$d).</string>
+    <string name="disconnected">Disconnected. Check the PC, pairing and local network.</string>
+    <string name="computer_selected">Nearby computer selected. Its identity will be verified when you connect.</string>
+    <string name="play_permission">To play this file, allow file details and previews on the PC.</string>
+    <string name="connection_lost">Connection interrupted. Check the local network and reconnect.</string>
+    <string name="play_denied">Playback access lost. Check permissions and reconnect.</string>
+    <string name="play_unavailable">Can’t play this file. Check its format.</string>
+    <string name="service_stopped">Playback service stopped.</string>
+    <string name="identity_rotated">Phone identity replaced. Pair all computers again.</string>
+    <string name="pairing_revoked">Local pairing revoked.</string>
+
+    <string name="close">Close</string>
+    <string name="show_bars">Show system bars</string>
+    <string name="fullscreen">Fullscreen</string>
+    <string name="rotate_screen">Rotate</string>
+    <string name="pip">PiP</string>
+    <string name="pip_unavailable">Picture-in-picture unavailable</string>
+    <string name="pause">Pause</string>
+    <string name="play">Play</string>
+    <string name="seek_back">−10s</string>
+    <string name="seek_forward">+10s</string>
+    <string name="quality_original">Original</string>
+    <string name="brightness">Brightness %1$d%%</string>
+    <string name="volume">Volume %1$d / %2$d</string>
+</resources>

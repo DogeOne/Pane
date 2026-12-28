@@ -13,6 +13,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
@@ -30,7 +31,7 @@ class MainActivity : FragmentActivity() {
     private var foreground = false
     private var unlocked by mutableStateOf(false)
     private var busy by mutableStateOf(true)
-    private var problem by mutableStateOf<String?>(null)
+    private var problem by mutableStateOf<Int?>(null)
     private val lan by viewModels<LanViewModel>()
     private var pip by mutableStateOf(false)
 
@@ -56,7 +57,7 @@ class MainActivity : FragmentActivity() {
                         verticalArrangement = Arrangement.spacedBy(20.dp)
                     ) {
                         Spacer(Modifier.height(32.dp))
-                        Text("Pane", style = MaterialTheme.typography.displayMedium)
+                        Text(stringResource(R.string.app_name), style = MaterialTheme.typography.displayMedium)
                         LockPanel()
                     }
                 }
@@ -73,7 +74,7 @@ class MainActivity : FragmentActivity() {
             }
             busy = false
             if (settings == null) {
-                problem = "Secure storage unavailable. Unlock your device and retry."
+                problem = R.string.storage_locked
                 return@launch
             }
             val policy = if (settings.securityLevel == SecurityLevel.STRONG) Policy.STRONG else Policy.STRONG_OR_CREDENTIAL
@@ -88,7 +89,7 @@ class MainActivity : FragmentActivity() {
         gate.unlock { ok ->
             unlocked = ok && foreground
             busy = false
-            problem = if (ok) null else "Verification stopped. Check biometric enrollment and try again."
+            problem = if (ok) null else R.string.verification_stopped
         }
     }
 
@@ -116,9 +117,9 @@ class MainActivity : FragmentActivity() {
     }
 
     @Composable private fun LockPanel() {
-        Text("Verify your identity to access your computers.", style = MaterialTheme.typography.titleMedium)
-        problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (busy) CircularProgressIndicator() else Button(onClick = ::unlock) { Text("Unlock Pane") }
+        Text(stringResource(R.string.lock_prompt), style = MaterialTheme.typography.titleMedium)
+        problem?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+        if (busy) CircularProgressIndicator() else Button(onClick = ::unlock) { Text(stringResource(R.string.unlock)) }
     }
 
 }

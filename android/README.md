@@ -2,6 +2,8 @@
 
 Pane (`dev.pane.app`) targets Android 17, API 37, and supports API 28 and later. The Compose Material 3 app starts behind a biometric gate. The LAN trial supports offline QR or manual pairing, authorized directory browsing, original video and server transcoding.
 
+Pane follows the Android system language automatically. It supports Simplified Chinese and English, with English as the default.
+
 ## Try the LAN flow
 
 1. Start [paned](../daemon/README.md) and add a share with `--browse --stat --preview`. Run `panectl pair` on the PC. Keep the invitation private.

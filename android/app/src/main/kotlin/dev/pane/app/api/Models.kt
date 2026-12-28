@@ -20,6 +20,7 @@ data class Timeline(val duration: Long, val position: Long, val start: Long, val
     }
 }
 
+/** These values go on the wire. Display labels are resolved separately in the UI. */
 enum class Quality(val label: String) {
     ORIGINAL("original"), FULL_HD("1080p"), HD("720p"), SD("480p")
 }
@@ -37,7 +38,7 @@ data class Playlist(override val sessionId: String, override val timeline: Timel
                     val segments: List<ReadySegment>) : Delivery
 
 class LanFailure(val status: Int, val denied: Boolean = false) : IOException("LAN request failed ($status)")
-class MediaVersionMismatchException : IOException("Source changed. Refresh the folder and reopen the file.")
+class MediaVersionMismatchException : IOException("Media version mismatch")
 
 interface RangeApi {
     val mediaRevision: Long
