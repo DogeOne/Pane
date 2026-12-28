@@ -125,7 +125,10 @@ import dev.pane.app.api.*
                     Spacer(Modifier.width(6.dp))
                     Text(stringResource(if (custom) R.string.agent_choose_folder else R.string.agent_custom_path))
                 }
-                OptionsRow(R.string.agent_provider) {
+                if (choices.provider == null) {
+                    Text(stringResource(R.string.agent_no_provider), style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else OptionsRow(R.string.agent_provider) {
                     choices.providers.forEach { provider ->
                         FilterChip(provider == choices.provider, {
                             requested = selected.copy(provider = provider.id, model = "", effort = "")
@@ -133,7 +136,7 @@ import dev.pane.app.api.*
                     }
                 }
                 choices.model?.let { model ->
-                    Picker(R.string.agent_model, model, choices.provider.models, enabled,
+                    Picker(R.string.agent_model, model, choices.models, enabled,
                         { requested = selected.copy(model = it.id, effort = "") }) {
                         Text(it.label.ifBlank { it.id }, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -144,7 +147,7 @@ import dev.pane.app.api.*
                         }
                     }
                 }
-                if (choices.source == "direct" && overview.supportsOptions) OptionsRow(R.string.agent_permission) {
+                if (choices.source == "direct" && choices.provider != null && overview.supportsOptions) OptionsRow(R.string.agent_permission) {
                     permissionModes.forEach { (mode, label) ->
                         FilterChip(mode == selected.permissionMode, { requested = selected.copy(permissionMode = mode) },
                             { Text(stringResource(label)) }, enabled = enabled && (!choices.askOnly || mode == "on-request"))
@@ -160,7 +163,8 @@ import dev.pane.app.api.*
             Button({
                 vm.createAgentSession(selected.provider, title, if (custom) cwd else "", prompt,
                     if (custom) selected.copy(workspaceId = "") else selected)
-            }, Modifier.fillMaxWidth().padding(top = 10.dp), enabled = enabled && validFolder && prompt.isNotBlank()) {
+            }, Modifier.fillMaxWidth().padding(top = 10.dp),
+                enabled = enabled && choices.provider != null && validFolder && prompt.isNotBlank()) {
                 Text(stringResource(R.string.agent_start))
             }
         }

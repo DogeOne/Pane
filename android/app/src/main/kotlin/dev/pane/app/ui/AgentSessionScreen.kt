@@ -145,7 +145,8 @@ import kotlinx.coroutines.launch
                         val counts = remember(content) { diffSummary(content) }
                         Text("+${counts.additions}", color = Color(0xff12613e), style = MaterialTheme.typography.labelMedium)
                         Text("-${counts.removals}", color = Color(0xff9e2132), style = MaterialTheme.typography.labelMedium)
-                    } else when (message.status) {
+                    }
+                    when (message.status) {
                         "running" -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                         "completed" -> Icon(Glyph.Check.image, stringResource(R.string.agent_completed),
                             Modifier.size(18.dp), tint = Color(0xff12613e))
@@ -157,6 +158,10 @@ import kotlinx.coroutines.launch
             }
             if (expanded) when (type) {
                 "diff" -> {
+                    if (message.text.isNotBlank() && message.text != content) {
+                        Text(message.text, Modifier.padding(horizontal = 12.dp).padding(bottom = 12.dp),
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
                     DiffPreview(content)
                     CopyAction(content)
                 }

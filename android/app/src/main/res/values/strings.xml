@@ -357,5 +357,6 @@
     <string name="agent_retry">Retry</string>
     <string name="agent_rejection">Reject agent action</string>
     <string name="agent_no_folder">No workspace available for this source.</string>
+    <string name="agent_no_provider">No agents available for this source. Try another source.</string>
     <string name="agent_read_only_notice">Read-only session</string>
 </resources>

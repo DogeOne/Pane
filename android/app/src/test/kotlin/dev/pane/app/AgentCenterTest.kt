@@ -12,10 +12,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getAllSemanticsNodes
+import androidx.compose.ui.semantics.getOrNull
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
@@ -231,7 +238,8 @@ class AgentCenterTest {
         {"session":${p5Session(status)},"messages":[
         {"id":"m1","role":"thinking","text":"Thinking…","createdAt":"$at","kind":"thinking"},
         {"id":"m2","role":"tool","text":"output","createdAt":"$at","kind":"tool","title":"ls","status":"completed"},
-        {"id":"m3","role":"assistant","text":"","createdAt":"$at","kind":"diff","title":"UI.kt","diff":"@@ -1 +1 @@\n-old\n+new"}],
+        {"id":"m3","role":"tool","text":"Could not move UI.kt to widgets/UI.kt","createdAt":"$at","kind":"diff",
+         "title":"UI.kt","status":"failed","diff":"@@ -1 +1 @@\n-old\n+new"}],
         "pendingApprovals":[]}
     """.trimIndent().replace("\n", "")
 
@@ -262,7 +270,7 @@ class AgentCenterTest {
         assertTrue(detail.messages[2].diff.endsWith("+new"))
 
         api.createAgentSession("copilot", "", "", "start", source = "orca", workspaceId = "wt1",
-            model = session.model, effort = "high", permissionMode = " ")
+            model = session.model, effort = "high", permissionMode = "workspace-write")
         val fields = take("agents/session/create")
         fields.exactly("provider", "title", "cwd", "prompt", "source", "workspaceId", "model", "effort", "idempotencyKey")
         assertEquals("wt1", fields.string("workspaceId"))
@@ -695,6 +703,35 @@ class AgentCenterTest {
             await { !vm.state.busy }
             assertTrue(vm.state.agentQueues.isEmpty())
         } finally { release.countDown() }
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+    @Config(instrumentedPackages = ["dev.pane.app.ui"])
+    @Test fun failedDiffShowsFailureAndCountsThenExpandsToBothOutputAndPatch() {
+        connectOrca { MockResponse.Builder().code(404).build() }
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            lateinit var root: RootForTest
+            activity.setContent {
+                root = LocalView.current as RootForTest
+                MaterialTheme { AgentSessionScreen(vm, gate) }
+            }
+            main.idleFor(Duration.ofMillis(200))
+            fun nodes(merge: Boolean) = root.semanticsOwner.getAllSemanticsNodes(mergingEnabled = merge).map { it.config }
+            val header = nodes(merge = true).single { node ->
+                node.getOrNull(SemanticsProperties.Text)?.any { it.text == "UI.kt" } == true
+            }
+            assertTrue(header[SemanticsProperties.ContentDescription].contains(activity.getString(R.string.agent_failed)))
+            assertTrue(header[SemanticsProperties.Text].map { it.text }.containsAll(listOf("+1", "-1")))
+            assertTrue(header[SemanticsActions.OnClick].action!!.invoke())
+            Snapshot.sendApplyNotifications()
+            main.idleFor(Duration.ofMillis(200))
+            // The horizontally scrollable patch composes its lines during measurement.
+            root.measureAndLayoutForTest()
+            val visible = nodes(merge = false).flatMap { it.getOrNull(SemanticsProperties.Text).orEmpty() }.map { it.text }
+            val expected = listOf("Could not move UI.kt to widgets/UI.kt", "@@ -1 +1 @@", "-old", "+new")
+            assertTrue("Expanded timeline text $visible", visible.containsAll(expected))
+        }
     }
 
     // Keep the manually driven Compose frame clock in its own Robolectric sandbox.

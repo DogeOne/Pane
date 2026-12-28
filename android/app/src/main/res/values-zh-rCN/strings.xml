@@ -329,7 +329,7 @@
     <string name="agent_model">模型</string>
     <string name="agent_effort">思考强度</string>
     <string name="agent_permission">权限模式</string>
-    <string name="agent_ask">每步审批</string>
+    <string name="agent_ask">按需审批</string>
     <string name="agent_auto">工作区自动</string>
     <string name="agent_created">创建时间</string>
     <string name="agent_updated">更新时间</string>
@@ -348,5 +348,6 @@
     <string name="agent_retry">重试</string>
     <string name="agent_rejection">拒绝智能体操作</string>
     <string name="agent_no_folder">此来源暂无可用工作区。</string>
+    <string name="agent_no_provider">此来源暂无可用智能体，请尝试切换来源。</string>
     <string name="agent_read_only_notice">此会话仅供查看</string>
 </resources>

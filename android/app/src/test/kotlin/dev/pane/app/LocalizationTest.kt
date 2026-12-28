@@ -172,6 +172,7 @@ class LocalizationTest {
         assertEquals("Open Moonlight", en.getString(R.string.remote_open))
         for (tag in listOf("zh", "zh-CN", "zh-Hans-CN")) {
             val zh = localized(Locale.forLanguageTag(tag))
+            assertEquals("按需审批", zh.getString(permissionModes.getValue("on-request")))
             assertEquals("工作区自动", zh.getString(R.string.agent_auto))
             assertEquals("插队", zh.getString(R.string.agent_send_now))
             assertEquals("思考过程", zh.getString(R.string.agent_thinking))

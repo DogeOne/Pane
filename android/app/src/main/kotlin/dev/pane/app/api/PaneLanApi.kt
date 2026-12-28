@@ -168,7 +168,7 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
             addProperty("cwd", cwd)
             addProperty("prompt", prompt)
             for ((name, value) in mapOf("source" to source, "workspaceId" to workspaceId, "model" to model,
-                "effort" to effort, "permissionMode" to permissionMode)) {
+                "effort" to effort, "permissionMode" to permissionMode.takeUnless { source == "orca" })) {
                 if (!value.isNullOrBlank()) addProperty(name, value)
             }
             addProperty("idempotencyKey", UUID.randomUUID().toString())

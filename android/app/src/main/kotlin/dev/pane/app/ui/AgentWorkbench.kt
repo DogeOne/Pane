@@ -94,18 +94,19 @@ internal class AgentChoices(overview: AgentsOverview, shares: List<Share>, reque
         }
     }
     val workspace = workspaces.find { it.workspaceId == requested.workspaceId } ?: workspaces.firstOrNull()
-    val providers = overview.providers.filter { source in it.sources }.ifEmpty {
+    val providers = if (source == "direct" && overview.providers.isEmpty()) {
         legacyProviders.map { AgentProviderInfo(it, providerName(it), listOf(source), it == "codex", emptyList()) }
-    }
+    } else overview.providers.filter { source in it.sources }
     val provider = providers.find { it.id == requested.provider }
-        ?: providers.find { it.defaultProvider } ?: providers.first()
-    val model = provider.models.find { it.id == requested.model }
-        ?: provider.models.find { it.isDefault } ?: provider.models.firstOrNull()
+        ?: providers.find { it.defaultProvider } ?: providers.firstOrNull()
+    val models = provider?.models.orEmpty()
+    val model = models.find { it.id == requested.model }
+        ?: models.find { it.isDefault } ?: models.firstOrNull()
     val effort = model?.let {
         listOf(requested.effort, it.defaultEffort).firstOrNull(it.efforts::contains)
             ?: it.efforts.firstOrNull()
     }.orEmpty()
-    val askOnly = source == "direct" && provider.id == "antigravity"
-    val selected = AgentOptions(source, workspace?.workspaceId.orEmpty(), provider.id, model?.id.orEmpty(),
+    val askOnly = source == "direct" && provider?.id == "antigravity"
+    val selected = AgentOptions(source, workspace?.workspaceId.orEmpty(), provider?.id.orEmpty(), model?.id.orEmpty(),
         effort, requested.permissionMode.takeIf { !askOnly && it in permissionModes } ?: "on-request")
 }

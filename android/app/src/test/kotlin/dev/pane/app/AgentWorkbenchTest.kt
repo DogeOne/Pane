@@ -3,13 +3,37 @@ package dev.pane.app
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import dev.pane.app.api.AgentSession
+import com.google.gson.JsonObject
+import dev.pane.app.api.*
 import dev.pane.app.ui.*
 import org.junit.Assert.*
 import org.junit.Test
 import java.time.Instant
 
 class AgentWorkbenchTest {
+    @Test fun orcaWithOnlyDirectProvidersHasNoLaunchChoiceUntilSourceChanges() {
+        val providers = legacyProviders.map {
+            AgentProviderInfo(it, providerName(it), listOf("direct"), it == "codex", emptyList())
+        }
+        val overview = AgentsOverview(JsonObject(), RemoteDesktop(false, false, 47984, "", ""),
+            emptyList(), emptyList(), orcaAvailable = true,
+            workspaces = listOf(AgentWorkspace("orca_wt_123", "main", "Pane", "D:/Pane", "main", "orca", null)),
+            providers = providers)
+        val saved = AgentOptions("orca", "orca_wt_123", "codex", "old-model", "high")
+        val orca = AgentChoices(overview, emptyList(), saved)
+        assertEquals("orca_wt_123", orca.selected.workspaceId)
+        assertTrue(orca.providers.isEmpty())
+        assertNull(orca.provider)
+        assertEquals(AgentOptions("orca", "orca_wt_123"), orca.selected)
+        assertNull(AgentChoices(overview.copy(providers = emptyList()), emptyList(), saved).provider)
+
+        val direct = orca.selected.copy(source = "direct")
+        assertEquals("codex", AgentChoices(overview, emptyList(), direct).selected.provider)
+        val orcaOnly = overview.copy(providers = providers.map { it.copy(sources = listOf("orca")) })
+        assertNull(AgentChoices(orcaOnly, emptyList(), direct).provider)
+        assertEquals(providers, AgentChoices(overview.copy(providers = emptyList()), emptyList(), direct).providers)
+    }
+
     @Test fun markdownBlocksPreserveOrderingMarkersAndFenceWhitespace() {
         val blocks = parseMarkdown("# One\n## Two\n### Three\n\n- first\n* second\n10. tenth\n> quoted\n" +
             "paragraph\nwrap\n```kt\r\n    println(1)\r\n\r\n```\nafter")
