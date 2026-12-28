@@ -309,7 +309,7 @@
 
 ### P6 外网直连（IPv6 / 公网 IPv4 / DDNS / 组网双通道自动切换）
 
-- [ ] **T24｜电脑端外网直连引擎（opt-in WAN mTLS 校验、公网 IPv6/组网地址自动探测、自定义 DDNS/端口配置、`panectl wan` 与桌面端外网面板）**
+- [x] **T24｜电脑端外网直连引擎（opt-in WAN mTLS 校验、公网 IPv6/组网地址自动探测、自定义 DDNS/端口配置、`panectl wan` 与桌面端外网面板）**（已合并 `24eb9d7`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 配对端口（`44772`）保持严格仅局域网访问；业务 mTLS 端口（`44771`）新增显式开启（默认关闭）的外网直连策略（持久化于 `host.db`），支持三类经双向 TLS 1.3 公钥指纹验证的远程路径：**原生公网 IPv6 直连（`ipv6_direct`）**、**公网 IPv4 / 端口映射直连（`ipv4_direct`）**、以及独立开关控制的**私有组网直连（`overlay_direct`，如 Tailscale / ZeroTier / WireGuard）**。
