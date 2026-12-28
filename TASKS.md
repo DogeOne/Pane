@@ -298,7 +298,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/agent/... ./internal/events/... ./internal/server/... ./internal/desktop/..."`
 
-- [ ] **T23｜手机端类 Orca Agent 工作台 UI：工作区分组、Markdown/代码块复制、折叠工具与 Diff 卡片、SSE 实时流、排队追问与底栏新建**
+- [x] **T23｜手机端类 Orca Agent 工作台 UI：工作区分组、Markdown/代码块复制、折叠工具与 Diff 卡片、SSE 实时流、排队追问与底栏新建**（已合并 `220468a`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 借鉴并优化 Orca 安卓端交互逻辑重构 `AgentCenter` 与 `AgentSessionScreen`：顶部状态/来源筛选条（全部/进行中/待处理/Orca/直连）、按项目/Worktree 分组的可折叠工作区卡片（带分支、模型、活跃态、最后回复预览）、顶部紧凑会话头（点开看完整路径与元数据）。
