@@ -161,7 +161,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- [ ] **T10｜双端协议联调回归、P0→P1 准入门禁核验与可复现产物打包**（对应 P0 汇总与 P1 交付门槛）
+- [x] **T10｜双端协议联调回归、P0→P1 准入门禁核验与可复现产物打包**（对应 P0 汇总与 P1 交付门槛，已合并 `d7f3971`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - 编写双端契约回归测试（Go 与 Kotlin 共用测试向量验证轮换信令频道派生、签名载荷、幂等摘要、原画区间协议一致性）与 `scripts/verify-all.ps1` 一键全量回归脚本。
