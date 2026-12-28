@@ -333,7 +333,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- [ ] **T27｜电脑端安全原子目录重命名与同卷移动（配合手机端完整文件夹操作）**
+- [x] **T27｜电脑端安全原子目录重命名与同卷移动（配合手机端完整文件夹操作）**（已合并 `829c3dd`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 在 `daemon/internal/files/mutate_windows.go` 与 `daemon/internal/server/files_windows.go` 安全开放同卷原子目录 `rename` 与 `move`（复用已验证目录句柄的内核重命名，严禁目录 `copy` 与跨卷目录 `move`；强制拒绝移入自身/子目录、包含重叠子共享根或受保护 `DataDir` 的目录、以及包含待复核软回收站标签子项的目录）。
