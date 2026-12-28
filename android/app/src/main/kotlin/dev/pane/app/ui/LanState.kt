@@ -80,6 +80,7 @@ internal data class LanState(
     val failedHost: String? = null,
     val tried: List<TransportPathMode> = emptyList(),
     val handoffHost: String? = null,
+    val handoffRemoteOnly: Boolean = false,
     val activeEndpoint: String? = null,
     val pathMode: TransportPathMode? = null,
     val lastSyncUtc: Long? = null,

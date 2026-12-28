@@ -182,6 +182,7 @@ class WanPathTest {
         val ddns get() = "home.example.com:${server.port}"
         var network = NetworkAvailability(true, true, true, 1L)
         var lanReachable = true
+        lateinit var lanGuard: DirectPathGuard
         lateinit var vm: LanViewModel
         lateinit var report: (DirectPathState) -> Unit
         @Volatile var status = 200
@@ -198,6 +199,7 @@ class WanPathTest {
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     if (request.target != "/v1/diagnostics") return normal.dispatch(request)
+                    if (status != 200) return MockResponse.Builder().code(status).build()
                     val remote = advertise?.let {
                         ""","remoteAccess":{"enabled":$it,"allowOverlay":true,"port":44771,"customEndpoint":"$ddns","endpoints":[{"address":"$ddns","port":44771,"mode":"ipv4_direct","label":"Custom"}]}"""
                     }.orEmpty()
@@ -227,7 +229,9 @@ class WanPathTest {
                     }) { endpoint, callback ->
                         attempts.add(endpoint.authority())
                         report = callback
-                        monitored(loopbackGuard(server.port).also { if (!lanReachable) it.changed { Evidence() } })
+                        lanGuard = loopbackGuard(server.port)
+                        if (!lanReachable) lanGuard.changed { Evidence() }
+                        monitored(lanGuard)
                     }
                 }
             }
@@ -239,6 +243,19 @@ class WanPathTest {
         fun connect() {
             vm.connect(pc, "")
             await { !vm.state.busy }
+        }
+
+        fun connectWithPicker(auto: Boolean) {
+            val peer = Endpoint.parse(lan)
+            val permission = LocalNetworkPermissionController(37) { false }
+            val txt = mapOf("v" to "1", "id" to pc.id, "fp" to host.pin.take(16),
+                "pair" to "44772", "mtls" to peer.port.toString()).mapValues { it.value.toByteArray() }
+            permission.picked(DiscoveryHint.parse(PANE_NSD, peer.address, peer.port, txt), network.handle)
+            launch(permission)
+            vm.rememberAutoConnect(auto)
+            connect()
+            assertEquals(LAN, vm.state.pathMode)
+            assertEquals(LanGrant.PICKER, permission.grantForPath(peer, network.handle))
         }
 
         fun cellular() {
@@ -345,17 +362,57 @@ class WanPathTest {
         }
     }
 
-    @Test fun revokedOrUnpairedDoesNotTryAnotherCandidate() {
-        for (code in listOf(401, 403)) Fixture().use {
-            with(it) {
-                launch()
-                vm.saveRemote(pc.id, ddns)
-                status = code
-                connect()
-                assertEquals(listOf(lan), attempts)
-                assertEquals(Connection.REVOKED, vm.state.connection)
-                assertFalse(prefs.contains("manual_remote_endpoint_pc"))
-            }
+    @Test fun routeRefusalPreservesPairingAndManualOverrideForRetryWithoutProbingOtherTargets() = Fixture().use {
+        with(it) {
+            launch()
+            connect()
+            val manual = "override.example.net:${server.port}"
+            vm.saveRemote(pc.id, manual)
+            cellular()
+            status = 403
+            connect()
+            assertEquals(listOf(lan, manual), attempts)
+            assertEquals(Connection.UNVERIFIED, vm.state.connection)
+            assertEquals(R.string.route_refused, vm.state.message?.id)
+            assertEquals(HostStatus.PAIRED, repo.hosts().single().status)
+            assertNull(vm.state.handoffHost)
+            val stored = RemoteEndpointStore(prefs).read(pc.id)
+            assertEquals(manual, stored.manual)
+            assertEquals(listOf(manual, ddns), stored.candidates.map { target -> target.authority() })
+            status = 200
+            connect()
+            assertEquals(listOf(lan, manual, manual), attempts)
+            assertEquals(WAN_IPV4, vm.state.pathMode)
+            assertEquals(manual, vm.remoteAddresses(pc.id).last)
+            advertise = false
+            vm.refresh()
+            await { !vm.state.busy }
+            assertFalse(prefs.contains("synced_remote_endpoints_pc"))
+            assertEquals(manual, vm.remoteAddresses(pc.id).manual)
+            assertEquals(manual, vm.remoteAddresses(pc.id).last)
+        }
+    }
+
+    @Test fun confirmedRevocationForgetsEveryRemoteAddressAndStopsThePlan() = Fixture().use {
+        with(it) {
+            launch()
+            connect()
+            val manual = "override.example.net:${server.port}"
+            vm.saveRemote(pc.id, manual)
+            cellular()
+            connect()
+            assertEquals(manual, vm.remoteAddresses(pc.id).last)
+            val stale = report
+            vm.rememberAutoConnect(true)
+            status = 401
+            connect()
+            stale(OFFLINE)
+            main.idleFor(Duration.ofSeconds(3))
+            assertEquals(listOf(lan, manual, manual), attempts)
+            assertEquals(Connection.REVOKED, vm.state.connection)
+            assertNull(vm.state.handoffHost)
+            assertEquals(RemoteAddresses(), vm.remoteAddresses(pc.id))
+            assertEquals(RemoteAddresses(), RemoteEndpointStore(prefs).read(pc.id))
         }
     }
 
@@ -417,6 +474,65 @@ class WanPathTest {
             assertEquals(Connection.UNVERIFIED, vm.state.connection)
             assertEquals(R.string.host_key_changed, vm.state.message?.id)
             assertEquals(0, server.requestCount)
+        }
+    }
+
+    private fun pickerHandoff(pickerFirst: Boolean, auto: Boolean) = Fixture().use {
+        with(it) {
+            connectWithPicker(auto)
+            val oldRoute = report
+            cellular()
+            if (pickerFirst) vm.discovery.stop() else oldRoute(OFFLINE)
+            main.idle()
+            assertThrows(IOException::class.java) { lanGuard.requirePath() }
+            assertEquals(pc.id, vm.state.handoffHost)
+            assertTrue(vm.state.handoffRemoteOnly)
+            if (pickerFirst) oldRoute(OFFLINE) else vm.discovery.stop()
+            main.idle()
+            assertEquals(LanPermission.REVOKED_AT_RUNTIME, vm.grant)
+            assertEquals(pc.id, vm.state.handoffHost)
+            assertEquals(ddns, vm.remoteAddresses(pc.id).candidates.single().authority())
+            if (!auto) {
+                main.idleFor(Duration.ofSeconds(3))
+                assertEquals(listOf(lan), attempts)
+                vm.switchToRemote()
+            }
+            await { attempts.size >= 2 && !vm.state.busy }
+            oldRoute(PAUSED_LAN_PERMISSION_MISSING)
+            main.idleFor(Duration.ofSeconds(3))
+            assertEquals(listOf(lan, ddns), attempts)
+            assertEquals(WAN_IPV4, vm.state.pathMode)
+            assertNull(vm.state.handoffHost)
+        }
+    }
+
+    @Test fun pickerLostFirstAllowsManualRemoteSwitch() = pickerHandoff(pickerFirst = true, auto = false)
+    @Test fun networkLostFirstAllowsManualRemoteSwitch() = pickerHandoff(pickerFirst = false, auto = false)
+    @Test fun pickerLostFirstAutoConnectsOnce() = pickerHandoff(pickerFirst = true, auto = true)
+    @Test fun networkLostFirstAutoConnectsOnce() = pickerHandoff(pickerFirst = false, auto = true)
+
+    @Test fun pickerHandoffWaitsForUsableInternetAndRetiringTheHostCancelsRecovery() = Fixture().use {
+        with(it) {
+            connectWithPicker(auto = true)
+            vm.saveRemote(pc.id, "override.example.net:${server.port}")
+            val oldRoute = report
+            network = NetworkAvailability(false, false, false, null)
+            vm.discovery.stop()
+            main.idleFor(Duration.ofSeconds(3))
+            vm.switchToRemote()
+            assertEquals(pc.id, vm.state.handoffHost)
+            assertEquals(listOf(lan), attempts)
+            vm.retire(pc.id)
+            await { !vm.state.busy }
+            cellular()
+            oldRoute(OFFLINE)
+            main.idleFor(Duration.ofSeconds(3))
+            vm.switchToRemote()
+            assertEquals(Connection.REVOKED, vm.state.connection)
+            assertEquals(HostStatus.REVOKED, repo.hosts().single().status)
+            assertNull(vm.state.handoffHost)
+            assertEquals(RemoteAddresses(), RemoteEndpointStore(prefs).read(pc.id))
+            assertEquals(listOf(lan), attempts)
         }
     }
 

@@ -30,7 +30,6 @@ class RemoteTarget private constructor(
     companion object {
         private val label = Regex("[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
         private val octet = Regex("0|[1-9][0-9]{0,2}")
-        private val mesh = byteArrayOf(0xfd.toByte(), 0x7a, 0x11, 0x5c, 0xa1.toByte(), 0xe0.toByte())
 
         internal fun lan(peer: Endpoint) = RemoteTarget(checkNotNull(peer.address.hostAddress),
             peer.port, TransportPathMode.LAN, peer.address)
@@ -40,7 +39,7 @@ class RemoteTarget private constructor(
             val bytes = ip.address
             val first = bytes[0].toInt() and 255
             return when {
-                ip is Inet6Address && mesh.indices.all { bytes[it] == mesh[it] } -> TransportPathMode.OVERLAY
+                ip.isTailscaleV6() -> TransportPathMode.OVERLAY
                 ip.isLanHint() -> TransportPathMode.LAN
                 ip is Inet6Address -> if (first in 0x20..0x3f) TransportPathMode.WAN_IPV6 else null
                 first == 100 && (bytes[1].toInt() and 255) in 64..127 -> TransportPathMode.OVERLAY

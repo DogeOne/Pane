@@ -1,6 +1,8 @@
 package dev.pane.app
 
+import dev.pane.app.lan.DiscoveryHint
 import dev.pane.app.lan.Endpoint
+import dev.pane.app.lan.PANE_NSD
 import dev.pane.app.lan.RemoteTarget
 import dev.pane.app.lan.TransportPathMode.*
 import org.junit.Assert.*
@@ -22,7 +24,7 @@ class RemoteTargetTest {
             assertEquals(text, mode, target.mode)
             assertEquals(text, target.authority())
             assertEquals(text.substringAfterLast(':').toInt(), target.port)
-            if (mode == WAN_IPV4 || mode == WAN_IPV6 || text.startsWith("100."))
+            if (mode != LAN)
                 assertThrows(IllegalArgumentException::class.java) { Endpoint.parse(text) }
         }
         assertNull(RemoteTarget.parse("home.example.com:80").address)
@@ -30,6 +32,21 @@ class RemoteTargetTest {
         assertThrows(IllegalArgumentException::class.java) { RemoteTarget.parse("10.0.0.8:1", WAN_IPV4) }
         assertThrows(IllegalArgumentException::class.java) { RemoteTarget.parse("[fe80::2]:1", OVERLAY) }
         assertThrows(IllegalArgumentException::class.java) { RemoteTarget.parse("8.8.8.8:80", LAN) }
+    }
+
+    @Test fun tailscaleUlaIsOverlayOnlyWhileOrdinaryUlasRemainLanHints() {
+        val txt = mapOf("v" to "1", "id" to "pc", "fp" to "0123456789abcdef",
+            "pair" to "44772", "mtls" to "44771").mapValues { it.value.toByteArray() }
+        fun discover(ip: String) = DiscoveryHint.parse(PANE_NSD, InetAddress.getByName(ip), 44771, txt)
+        for (ip in listOf("fd7a:115c:a1e0::2", "fd7a:115c:a1e0:ffff::1")) {
+            val text = "[$ip]:44772"
+            assertEquals(OVERLAY, RemoteTarget.parse(text).mode)
+            assertThrows(IllegalArgumentException::class.java) { Endpoint.parse(text) }
+            assertThrows(IllegalArgumentException::class.java) { discover(ip) }
+        }
+        for (ip in listOf("fd12::2", "fd7a:115c:a1e1::2")) {
+            assertEquals(Endpoint.parse("[$ip]:44772"), discover(ip).pairing)
+        }
     }
 
     @Test fun rejectsUnsafeAddressesSchemesAndAmbiguousAuthorities() {

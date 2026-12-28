@@ -137,6 +137,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private var uploadFolder: SharePath? = null
     private var picked: List<Uri>? = null
     private var monitor: MonitoredPath? = null
+    private var pickerLan = false
     private var api: PaneLanApi? = null
     private var pairing: PairingClient? = null
     private var action: Job? = null
@@ -156,8 +157,9 @@ internal class LanViewModel @JvmOverloads constructor(
                 selected = null
                 discovered = emptyList()
                 if (monitor?.guard?.mode == TransportPathMode.LAN) {
-                    disconnect(Connection.PERMISSION, UiMessage(grant.guidanceRes))
-                } else if (monitor == null && state.handoffHost == null && !state.busy) {
+                    pathLost(DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
+                } else if (monitor == null && state.handoffHost == null && !state.busy &&
+                    state.connection != Connection.REVOKED) {
                     // The initial Android 17 permission check can arrive after afterUnlock().
                     // Do not retire an unlocked remote attempt waiting for Room to open.
                     state = state.copy(connection = Connection.PERMISSION, message = UiMessage(grant.guidanceRes))
@@ -242,7 +244,9 @@ internal class LanViewModel @JvmOverloads constructor(
                 mediaOrigin = null
                 state = state.denied()
             }
-            e is LanFailure && (e.status == 401 || e.status == 403) -> pairingRejected()
+            e is LanFailure && e.status == 401 -> pairingRejected()
+            // A paired phone can receive a bare 403 when the PC disallows this route.
+            e is LanFailure && e.status == 403 -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.route_refused))
             route != null && !route.isVerified -> pathLost(route)
             e is LanFailure -> note(UiMessage(R.string.request_failed, e.status))
             e is InvalidResponse -> note(UiMessage(if (state.tab == HostTab.AGENTS)
@@ -280,6 +284,7 @@ internal class LanViewModel @JvmOverloads constructor(
         host = null
         monitor?.close()
         monitor = null
+        pickerLan = false
         state = state.disconnected(reason, message)
     }
 
@@ -299,39 +304,48 @@ internal class LanViewModel @JvmOverloads constructor(
     private fun pathLost(route: DirectPathState) {
         val pc = state.computers.firstOrNull { it.id == host && !it.revoked }
         val wasConnected = api != null && state.available
+        // Picker withdrawal and network loss can arrive in either order. Retire the
+        // scoped LAN grant with its session and never reuse it during recovery.
+        val remoteOnly = pickerLan
         disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
-        if (pc != null && wasConnected && route != DirectPathState.PAUSED_LAN_PERMISSION_MISSING) {
-            state = state.copy(handoffHost = pc.id)
-            scheduleHandoff(pc)
-        }
+        if (pc == null || !wasConnected) return
+        if (remoteOnly && remoteAddresses(pc.id).candidates.isEmpty()) return
+        if (!remoteOnly && route == DirectPathState.PAUSED_LAN_PERMISSION_MISSING) return
+        state = state.copy(handoffHost = pc.id, handoffRemoteOnly = remoteOnly)
+        scheduleHandoff(pc)
+    }
+
+    private fun canUseRemote(id: String, network: NetworkAvailability) = remoteAddresses(id).candidates.any {
+        if (it.mode == TransportPathMode.OVERLAY) network.overlay else network.wan
     }
 
     private fun scheduleHandoff(pc: Computer) {
-        if (!foreground || !autoConnect || handoff?.isActive == true) return
+        if (pc.revoked || !foreground || !autoConnect || handoff?.isActive == true) return
+        val remoteOnly = state.handoffRemoteOnly
         handoff = viewModelScope.launch {
             try {
                 awaitNetwork(app, networks) { network ->
-                    (network.lan && saved[pc.id]?.let(permission::grant) != null) ||
-                        remoteAddresses(pc.id).candidates.any {
-                            if (it.mode == TransportPathMode.OVERLAY) network.overlay else network.wan
-                        }
+                    (!remoteOnly && network.lan && saved[pc.id]?.let(permission::grant) != null) ||
+                        canUseRemote(pc.id, network)
                 }
             } catch (_: RuntimeException) { return@launch }
             if (isActive && foreground && autoConnect && state.handoffHost == pc.id && !state.busy && api == null) {
                 handoff = null
-                connect(pc, "", useSaved = true)
+                connect(pc, "", useSaved = true, remoteOnly = remoteOnly)
             }
         }
     }
 
     fun switchToRemote() {
-        val pc = state.computers.firstOrNull { it.id == state.handoffHost } ?: return
+        val pc = state.computers.firstOrNull { it.id == state.handoffHost && !it.revoked } ?: return
+        if (!canUseRemote(pc.id, networks())) return note(UiMessage(R.string.path_unavailable))
         connect(pc, "", remoteOnly = true)
     }
 
     private suspend fun verify(target: RemoteTarget): MonitoredPath {
         val ticket = ++routeGeneration
         monitor?.close()
+        pickerLan = target.mode == TransportPathMode.LAN && permission.grant(target.endpoint()) == LanGrant.PICKER
         val report: (DirectPathState) -> Unit = { route ->
             app.mainExecutor.execute {
                 if (routeGeneration != ticket) return@execute
@@ -444,7 +458,6 @@ internal class LanViewModel @JvmOverloads constructor(
                 currentCoroutineContext().ensureActive()
                 when {
                     e is IllegalArgumentException -> disconnect(Connection.OFFLINE, UiMessage(R.string.invalid_endpoint))
-                    e is LanFailure && (e.status == 401 || e.status == 403) -> pairingRejected()
                     else -> handleFailure(e)
                 }
                 if (monitor != null) disconnect(Connection.OFFLINE, state.message)
@@ -1189,10 +1202,11 @@ internal class LanViewModel @JvmOverloads constructor(
                 val route = monitor?.guard?.state
                 when {
                     e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
+                    e is LanFailure && e.status == 401 -> pairingRejected()
                     route != null && !route.isVerified -> pathLost(route)
                     thumbnail && ((e is LanFailure && e.denied) || e is MediaVersionMismatchException) -> Unit
                     e is LanFailure && e.fileIdExpired -> note(UiMessage(R.string.source_changed))
-                    e is LanFailure -> if (e.status == 401 || e.status == 403)
+                    e is LanFailure -> if (e.status == 403)
                         disconnect(Connection.UNVERIFIED, UiMessage(R.string.share_denied))
                     e is MediaVersionMismatchException -> {
                         thumbnails.clear()

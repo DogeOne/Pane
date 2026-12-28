@@ -109,6 +109,7 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
         }
     }
 
+    /** Only removal or confirmed revocation invalidates the manual address. A route denial changes nothing. */
     fun forget(id: String) = prefs.edit {
         remove(synced(id))
         remove(manual(id))
