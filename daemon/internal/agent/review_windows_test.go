@@ -39,7 +39,7 @@ func TestWriteReceiptsSurviveReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextEvent(t, ch, TurnCompleted)
-	send := SendRequest{created.SessionID, "approve", "second"}
+	send := SendRequest{SessionID: created.SessionID, Message: "approve", IdempotencyKey: "second"}
 	sent, err := m.Send(ctx, "phone", send)
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +115,7 @@ func TestColdSessionReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	var m *Manager
-	opts := Options{DataDir: dir, Discover: func() []AgentSession {
+	opts := Options{DataDir: dir, OrcaRunner: func(context.Context, string, ...string) ([]byte, error) { return nil, ErrUnavailable }, Discover: func() []AgentSession {
 		if !m.mu.TryLock() {
 			t.Error("discovery ran under manager lock")
 		} else {
@@ -138,7 +138,7 @@ func TestColdSessionReconnect(t *testing.T) {
 	m.Close()
 	m = NewManager(opts)
 	defer m.Close()
-	if _, err := m.Send(t.Context(), "phone", SendRequest{id, "blocked", "send"}); !errors.Is(err, ErrReadOnlySession) {
+	if _, err := m.Send(t.Context(), "phone", SendRequest{SessionID: id, Message: "blocked", IdempotencyKey: "send"}); !errors.Is(err, ErrReadOnlySession) {
 		t.Fatal("cold send", err)
 	}
 	m.discoveryMu.Lock()

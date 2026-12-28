@@ -8,12 +8,40 @@ import (
 	"pane/daemon/internal/events"
 )
 
-func (r *rpc) newSession(cwd string) string {
+// Antigravity 1.6.4 returns the complete selection after each change.
+// Set the model first because it determines the available thought levels.
+func (r *rpc) newSession(q AgentSession) (string, int) {
 	var v struct{ SessionID string }
-	if !r.call(2, "session/new", object{"cwd": cwd, "mcpServers": []any{}}, &v) {
-		return ""
+	id := 2
+	if !r.call(id, "session/new", object{"cwd": q.CWD, "mcpServers": []any{}}, &v) || v.SessionID == "" || len(v.SessionID) > 512 {
+		return "", id
 	}
-	return v.SessionID
+	for _, option := range []struct{ key, value string }{{"model", q.Model}, {"thought_level", q.Effort}} {
+		if option.value == "" {
+			continue
+		}
+		id++
+		var result struct {
+			ConfigOptions []struct{ ID, CurrentValue string }
+		}
+		params := object{"sessionId": v.SessionID, "configId": option.key, "value": option.value}
+		if !r.call(id, "session/set_config_option", params, &result) {
+			return "", id
+		}
+		var model, effort string
+		for _, selected := range result.ConfigOptions {
+			switch selected.ID {
+			case "model":
+				model = selected.CurrentValue
+			case "thought_level":
+				effort = selected.CurrentValue
+			}
+		}
+		if q.Model != "" && model != q.Model || option.key == "thought_level" && effort != q.Effort {
+			return "", id
+		}
+	}
+	return v.SessionID, id
 }
 
 func (s *managed) prompt(text string) object {
@@ -73,17 +101,38 @@ func (s *managed) acp(p packet) *events.Event {
 	}
 	u := v.Update
 	switch u.SessionUpdate {
-	case "agent_message_chunk":
+	case "agent_message_chunk", "agent_thought_chunk":
 		var content struct{ Type, Text string }
 		if json.Unmarshal(u.Content, &content) == nil && content.Type == "text" {
-			s.message("assistant", content.Text, "", true)
+			role := "assistant"
+			if u.SessionUpdate == "agent_thought_chunk" {
+				role = "thinking"
+			}
+			s.message(role, content.Text, "", true)
 		}
 	case "tool_call", "tool_call_update":
-		text := u.Title
-		if text == "" {
-			text = u.Status
+		block := Message{Role: "tool", Title: u.Title, Status: toolStatus(u.Status)}
+		var parts []struct {
+			Type, Path, OldText, NewText string
+			Content                      struct{ Type, Text string }
 		}
-		s.message("tool", text, u.ToolCallID, false)
+		if json.Unmarshal(u.Content, &parts) == nil {
+			var output, diff strings.Builder
+			for _, part := range parts {
+				switch part.Type {
+				case "content":
+					if part.Content.Type == "text" {
+						output.WriteString(part.Content.Text)
+					}
+				case "diff":
+					block.Kind = "diff"
+					block.Title = first(part.Path, u.Title)
+					writeDiff(&diff, part.Path, part.OldText, part.NewText)
+				}
+			}
+			block.Text, block.Diff = output.String(), diff.String()
+		}
+		s.block(block, u.ToolCallID, false)
 	}
 	return nil
 }

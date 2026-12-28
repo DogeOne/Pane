@@ -35,18 +35,33 @@ const (
 )
 
 type AgentSession struct {
-	SessionID string    `json:"sessionId"`
-	Provider  string    `json:"provider"`
-	Title     string    `json:"title"`
-	CWD       string    `json:"cwd"`
-	Status    string    `json:"status"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
-	Writable  bool      `json:"writable"`
-	Source    string    `json:"source"`
+	SessionID      string    `json:"sessionId"`
+	Provider       string    `json:"provider"`
+	Title          string    `json:"title"`
+	CWD            string    `json:"cwd"`
+	Status         string    `json:"status"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
+	Writable       bool      `json:"writable"`
+	Source         string    `json:"source"`
+	WorkspaceID    string    `json:"workspaceId"`
+	WorkspaceName  string    `json:"workspaceName"`
+	RepoName       string    `json:"repoName"`
+	Branch         string    `json:"branch"`
+	Model          string    `json:"model"`
+	Effort         string    `json:"effort"`
+	PermissionMode string    `json:"permissionMode"`
+	LastPreview    string    `json:"lastPreview"`
+	Resumable      bool      `json:"resumable"`
+	CanInterrupt   bool      `json:"canInterrupt"`
+	CanSendNow     bool      `json:"canSendNow"`
 }
 
 type Message struct {
+	Kind      string    `json:"kind"`
+	Title     string    `json:"title"`
+	Status    string    `json:"status"`
+	Diff      string    `json:"diff"`
 	ID        string    `json:"id"`
 	Role      string    `json:"role"`
 	Text      string    `json:"text"`
@@ -60,6 +75,11 @@ type Detail struct {
 }
 
 type CreateRequest struct {
+	Source         string `json:"source,omitempty"`
+	WorkspaceID    string `json:"workspaceId,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	PermissionMode string `json:"permissionMode,omitempty"`
 	Provider       string `json:"provider"`
 	Title          string `json:"title"`
 	CWD            string `json:"cwd"`
@@ -68,12 +88,16 @@ type CreateRequest struct {
 }
 
 type SendRequest struct {
+	Now            bool   `json:"now,omitzero"`
 	SessionID      string `json:"sessionId"`
 	Message        string `json:"message"`
 	IdempotencyKey string `json:"idempotencyKey"`
 }
 
 type Options struct {
+	OrcaRunner  Runner
+	OrcaBin     string
+	Shares      func() []WorkspaceInfo
 	DataDir     string
 	Ledger      *idempotency.Ledger // borrowed from the host, if provided
 	DefaultDir  func() (string, error)
@@ -84,11 +108,14 @@ type Options struct {
 }
 
 type Manager struct {
-	opts    Options
-	ctx     context.Context
-	cancel  context.CancelFunc
-	workers sync.WaitGroup
-	ledger  *idempotency.Ledger
+	orca     *orcaBridge
+	history  *history
+	watchers map[string]map[chan struct{}]struct{}
+	opts     Options
+	ctx      context.Context
+	cancel   context.CancelFunc
+	workers  sync.WaitGroup
+	ledger   *idempotency.Ledger
 
 	// Serializes admission with Close and all state transitions, including
 	// approval claims. Never held across child I/O or callbacks.
@@ -103,6 +130,7 @@ type Manager struct {
 }
 
 type managed struct {
+	dirty, resuming bool
 	AgentSession
 	manager          *Manager
 	ctx              context.Context
@@ -137,6 +165,11 @@ func NewManager(o Options) *Manager {
 	if m.ledger == nil && o.DataDir != "" {
 		m.ledger, _ = idempotency.Open(filepath.Join(o.DataDir, "operations.db"))
 	}
+	m.watchers = make(map[string]map[chan struct{}]struct{})
+	m.orca = newOrcaBridge(m, o)
+	if m.ledger != nil && o.DataDir != "" {
+		m.history = m.openHistory(filepath.Join(o.DataDir, "agent_history.db"))
+	}
 	m.workers.Go(m.sweep)
 	return m
 }
@@ -146,13 +179,16 @@ func (m *Manager) Close() {
 	m.cancel()
 	m.mu.Unlock()
 	m.workers.Wait()
+	if m.history != nil {
+		m.history.close()
+	}
 	if m.opts.Ledger == nil && m.ledger != nil {
 		_ = m.ledger.Close()
 	}
 }
 
 func (m *Manager) sweep() {
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(300 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		select {
@@ -171,6 +207,7 @@ func (m *Manager) sweep() {
 				}
 			}
 			m.mu.Unlock()
+			m.flushHistory()
 		}
 	}
 }
@@ -182,10 +219,17 @@ func (m *Manager) emit(e *events.Event) {
 }
 
 func (m *Manager) Create(ctx context.Context, device string, q CreateRequest) (AgentSession, error) {
-	if (q.Provider != Codex && q.Provider != Antigravity) || len(q.Title) > 512 || len(q.Prompt) > 64<<10 || len(q.CWD) > 32767 {
+	if !validCreate(q) || len(q.Title) > 512 || len(q.Prompt) > 64<<10 || len(q.CWD) > 32767 {
 		return AgentSession{}, crypto.ErrWire
 	}
-	body := idempotency.Body{Target: q.Provider, Arguments: object{"cwd": q.CWD, "title": q.Title, "prompt": q.Prompt}}
+	args := object{"cwd": q.CWD, "title": q.Title, "prompt": q.Prompt}
+	for key, v := range map[string]string{"source": q.Source, "workspaceId": q.WorkspaceID, "model": q.Model, "effort": q.Effort, "permissionMode": q.PermissionMode} {
+		if v != "" {
+			args[key] = v
+		}
+	}
+	body := idempotency.Body{Target: q.Provider, Arguments: args}
+	var workspace WorkspaceInfo
 	var release func()
 	defer func() {
 		if release != nil {
@@ -196,15 +240,22 @@ func (m *Manager) Create(ctx context.Context, device string, q CreateRequest) (A
 		m.mu.Lock()
 		full := m.active >= maxSessions
 		m.mu.Unlock()
-		if full {
+		if full && q.Source != "orca" {
 			return ErrCapacity
 		}
+		if q.Source != "orca" && m.history == nil {
+			return ErrUnavailable
+		}
 		var err error
-		if q.CWD == "" {
+		if q.Source != "orca" && q.WorkspaceID == "" && q.CWD == "" {
 			q.CWD, err = m.opts.DefaultDir()
 			if err != nil {
 				return ErrUnavailable
 			}
+		}
+		workspace, err = m.resolveWorkspace(ctx, &q)
+		if err != nil {
+			return err
 		}
 		if !filepath.IsAbs(q.CWD) || len(filepath.VolumeName(q.CWD)) != 2 {
 			return crypto.ErrWire
@@ -214,16 +265,29 @@ func (m *Manager) Create(ctx context.Context, device string, q CreateRequest) (A
 		if err != nil {
 			return crypto.ErrWire
 		}
+		if workspace.Path == "" || !samePath(workspace.Path, q.CWD) {
+			workspace = localWorkspace(q.CWD)
+		}
+		workspace.fillGit()
 		return nil
 	}
 	return once(ctx, m, device, q.IdempotencyKey, "create_task", body, prepare, func() (AgentSession, error) {
+		if q.Source == "orca" {
+			return m.orca.launch(ctx, q, workspace)
+		}
+		if q.PermissionMode == "" {
+			q.PermissionMode = "on-request"
+		}
+		now := time.Now().UTC()
+		session := AgentSession{SessionID: crypto.Nonce(), Provider: q.Provider, Title: first(strings.TrimSpace(q.Title), q.Provider), CWD: q.CWD, Source: "pane_managed", CreatedAt: now, UpdatedAt: now,
+			WorkspaceID: workspace.WorkspaceID, WorkspaceName: workspace.Name, RepoName: workspace.Repo, Branch: workspace.Branch, Model: q.Model, Effort: q.Effort, PermissionMode: q.PermissionMode}
 		unpin := release
 		release = nil // transfer ownership to the process, including launch failure
-		return m.create(ctx, q, unpin)
+		return m.start(ctx, session, nil, q.Prompt, unpin)
 	})
 }
 
-func (m *Manager) create(ctx context.Context, q CreateRequest, release func()) (result AgentSession, err error) {
+func (m *Manager) start(ctx context.Context, q AgentSession, prior *managed, prompt string, release func()) (result AgentSession, err error) {
 	m.mu.Lock()
 	if m.ctx.Err() != nil || m.active >= maxSessions {
 		m.mu.Unlock()
@@ -265,36 +329,47 @@ func (m *Manager) create(ctx context.Context, q CreateRequest, release func()) (
 		return result, ErrUnavailable
 	}
 	var remote string
+	requestID := 2
 	if q.Provider == Codex {
-		remote = r.startThread(cwd)
+		var saved string
+		// Codex does not create a resumable rollout until the first turn.
+		// Never substitute a new thread for one with an existing transcript.
+		if prior != nil && len(prior.messages) > 0 {
+			saved = prior.remote
+		}
+		remote = r.startThread(q, saved)
 	} else {
-		remote = r.newSession(cwd)
+		remote, requestID = r.newSession(q)
 	}
 	if remote == "" || len(remote) > 512 || !timeout.Stop() || !stop() || ctx.Err() != nil || life.Err() != nil {
 		return result, ErrUnavailable
 	}
-	title := strings.TrimSpace(q.Title)
-	if title == "" {
-		title = q.Provider
-	}
 	now := time.Now().UTC()
-	s := &managed{AgentSession: AgentSession{SessionID: crypto.Nonce(), Provider: q.Provider, Title: title, CWD: cwd, Source: "pane_managed", Status: "idle", Writable: true, CreatedAt: now, UpdatedAt: now},
-		manager: m, ctx: life, cancel: cancel, instance: crypto.Nonce(), remote: remote, requestID: 2, out: make(chan object, 32), deadline: now.Add(idleLimit)}
+	q.Writable, q.Resumable, q.Status = true, false, "idle"
+	s := &managed{AgentSession: q,
+		ctx: life, cancel: cancel, instance: crypto.Nonce(), remote: remote, requestID: requestID, out: make(chan object, 32), deadline: now.Add(idleLimit)}
+	if prior != nil {
+		s.messages, s.bytes = slices.Clone(prior.messages), prior.bytes
+	}
+	if strings.TrimSpace(prompt) != "" {
+		if err = s.send(prompt); err != nil {
+			return result, err
+		}
+	}
+	// Commit a replacement thread ID before the writer can send its first turn.
+	if (prior == nil || prior.remote != remote) && m.history.save(s.snapshot()) != nil {
+		return result, ErrUnavailable
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if life.Err() != nil || ctx.Err() != nil {
 		return result, ErrUnavailable
 	}
-	if strings.TrimSpace(q.Prompt) != "" {
-		if err = s.send(q.Prompt); err != nil {
-			return result, err
-		}
-	}
 	// Retain a small, bounded history of stopped sessions.
-	if len(m.sessions) >= 32 {
+	if prior == nil && len(m.sessions) >= historyLimit {
 		var oldest *managed
 		for _, x := range m.sessions {
-			if !x.Writable && (oldest == nil || x.UpdatedAt.Before(oldest.UpdatedAt)) {
+			if !x.Writable && !x.resuming && (oldest == nil || x.UpdatedAt.Before(oldest.UpdatedAt)) {
 				oldest = x
 			}
 		}
@@ -302,7 +377,9 @@ func (m *Manager) create(ctx context.Context, q CreateRequest, release func()) (
 			delete(m.sessions, oldest.SessionID)
 		}
 	}
+	s.manager = m
 	m.sessions[s.SessionID] = s
+	s.changed()
 	go func() { defer cleanup(); s.serve(r) }()
 	return s.AgentSession, nil
 }
@@ -325,11 +402,24 @@ func (m *Manager) Send(ctx context.Context, device string, q SendRequest) (Agent
 	if !crypto.ValidID(q.SessionID) || strings.TrimSpace(q.Message) == "" || len(q.Message) > 64<<10 {
 		return AgentSession{}, crypto.ErrWire
 	}
-	body := idempotency.Body{Target: q.SessionID, Arguments: object{"message": q.Message}}
+	args := object{"message": q.Message}
+	if q.Now {
+		args["now"] = true
+	}
+	body := idempotency.Body{Target: q.SessionID, Arguments: args}
+	if strings.HasPrefix(q.SessionID, "orca_") {
+		return m.orca.send(ctx, device, q, body)
+	}
 	prepare := func() error {
 		m.discoverIfUnmanaged(q.SessionID)
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if prior := m.sessions[q.SessionID]; prior != nil && prior.Resumable {
+			if prior.resuming {
+				return ErrConflict
+			}
+			return nil
+		}
 		s, err := m.lookup(q.SessionID)
 		if err == nil && s.turn != "" {
 			return ErrConflict
@@ -338,6 +428,20 @@ func (m *Manager) Send(ctx context.Context, device string, q SendRequest) (Agent
 	}
 	return once(ctx, m, device, q.IdempotencyKey, "send_message", body, prepare, func() (AgentSession, error) {
 		m.mu.Lock()
+		if prior := m.sessions[q.SessionID]; prior != nil && prior.Resumable {
+			if prior.resuming {
+				m.mu.Unlock()
+				return AgentSession{}, ErrConflict
+			}
+			prior.resuming = true
+			m.mu.Unlock()
+			defer func() { m.mu.Lock(); prior.resuming = false; m.mu.Unlock() }()
+			release, err := files.PinWorkspace(prior.CWD, m.opts.DataDir)
+			if err != nil {
+				return AgentSession{}, ErrUnavailable
+			}
+			return m.start(ctx, prior.AgentSession, prior, q.Message, release)
+		}
 		defer m.mu.Unlock()
 		s, err := m.lookup(q.SessionID)
 		if err != nil {
@@ -369,6 +473,7 @@ func (s *managed) send(text string) error {
 	}
 	s.turn = crypto.Nonce()
 	s.Status = "running"
+	s.CanInterrupt = true
 	s.message("user", text, "", false)
 	s.deadline = s.UpdatedAt.Add(turnLimit)
 	if s.Provider == Codex {
@@ -380,6 +485,12 @@ func (s *managed) send(text string) error {
 func (m *Manager) Interrupt(ctx context.Context, id string) (AgentSession, error) {
 	if !crypto.ValidID(id) {
 		return AgentSession{}, crypto.ErrWire
+	}
+	if strings.HasPrefix(id, "orca_") {
+		if _, err := m.orca.session(ctx, id); err != nil {
+			return AgentSession{}, err
+		}
+		return AgentSession{}, ErrReadOnlySession
 	}
 	m.discoverIfUnmanaged(id)
 	m.mu.Lock()
@@ -393,6 +504,8 @@ func (m *Manager) Interrupt(ctx context.Context, id string) (AgentSession, error
 	}
 	if s.turn != "" && s.Status != "interrupting" {
 		s.Status = "interrupting"
+		s.CanInterrupt = false
+		s.changed()
 		s.UpdatedAt = time.Now().UTC()
 		s.deadline = s.UpdatedAt.Add(15 * time.Second)
 		// A Codex turn may still be waiting for its ID. Bind cancellation to
@@ -435,6 +548,8 @@ func (s *managed) finish(failed bool) *events.Event {
 	s.turn, s.remoteTurn = "", ""
 	s.patches = nil
 	s.Status = "idle"
+	s.CanInterrupt = false
+	s.changed()
 	s.UpdatedAt = time.Now().UTC()
 	s.deadline = s.UpdatedAt.Add(idleLimit)
 	return e
@@ -448,6 +563,8 @@ func (m *Manager) disconnected(s *managed) {
 		s.Status = "failed"
 	}
 	s.Writable = false
+	s.Resumable = s.Provider == Codex && s.remote != "" && s.Status == "stopped"
+	s.changed()
 	s.UpdatedAt = time.Now().UTC()
 	m.mu.Unlock()
 	if m.ctx.Err() == nil {
@@ -467,23 +584,40 @@ func (m *Manager) Counts() (active, pending int) {
 }
 
 func (m *Manager) Overview() ([]AgentSession, []Approval) {
+	d := m.Dashboard(m.ctx)
+	return d.Sessions, d.PendingApprovals
+}
+
+func (m *Manager) localSessions() ([]AgentSession, []Approval) {
 	m.refresh()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	list := make([]AgentSession, 0, len(m.sessions)+len(m.discovered))
+	known := make(map[string]bool)
 	for _, s := range m.sessions {
 		list = append(list, s.AgentSession)
+		if s.Provider == Codex && s.remote != "" {
+			known["cli_"+crypto.SHA256([]byte(Codex+s.remote))] = true
+		}
 	}
 	for _, s := range m.discovered {
-		list = append(list, s)
+		if !known[s.SessionID] {
+			list = append(list, s)
+		}
 	}
-	newestFirst(list)
 	return list, m.approvals("")
 }
 
 func (m *Manager) Session(id string) (Detail, error) {
+	return m.SessionContext(m.ctx, id)
+}
+
+func (m *Manager) SessionContext(ctx context.Context, id string) (Detail, error) {
 	if !crypto.ValidID(id) {
 		return Detail{}, crypto.ErrWire
+	}
+	if strings.HasPrefix(id, "orca_") {
+		return m.orca.read(ctx, id)
 	}
 	m.discoverIfUnmanaged(id)
 	m.mu.Lock()

@@ -94,6 +94,7 @@ func (s *managed) ask(id json.RawMessage, summary, detail string, allow, deny ob
 		session: s, request: id, allow: allow, deny: deny}
 	m.pending[a.ApprovalID] = a
 	s.Status = "awaiting_approval"
+	s.changed()
 	s.UpdatedAt = now
 	target := a.target()
 	return &events.Event{Agent: s.Provider, DedupeKey: ApprovalRequired + "_" + a.ApprovalID, EventType: ApprovalRequired, ApprovalRef: &target, Delivery: events.DirectOnly}
@@ -102,6 +103,7 @@ func (s *managed) ask(id json.RawMessage, summary, detail string, allow, deny ob
 func (m *Manager) removeApproval(a *pending) {
 	delete(m.pending, a.ApprovalID)
 	s := a.session
+	s.changed()
 	s.UpdatedAt = time.Now().UTC()
 	if s.Status == "awaiting_approval" && len(m.approvals(s.SessionID)) == 0 {
 		s.Status = "running"

@@ -61,6 +61,8 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	// playback nor bulk writes can take a control or cancellation slot.
 	var slots chan struct{}
 	switch {
+	case op == "agents/stream":
+		slots = c.server.agentStreams
 	case strings.HasPrefix(op, "agents/"):
 		slots = c.server.agentSlots
 	case strings.HasPrefix(op, "files/download/") || strings.HasPrefix(op, "files/upload/") || op == "files/organize":
@@ -101,7 +103,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(400)
 			return
 		}
-	} else if op != "playback/progress" && op != "agents/session" && r.URL.RawQuery != "" {
+	} else if op != "playback/progress" && op != "agents/session" && op != "agents/stream" && r.URL.RawQuery != "" {
 		w.WriteHeader(400)
 		return
 	}
