@@ -301,6 +301,7 @@ internal class LanViewModel @JvmOverloads constructor(
             sortBy = preferredSort, sortOrder = preferredOrder, viewMode = preferredView)
         folders.save(state)
         syncAlerts(client, repository)
+        if (state.alerts.ledgerReset) refreshOverview(client)
     }
 
     fun showShares() {
@@ -338,6 +339,14 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private suspend fun loadAgents(client: PaneLanApi, repository: PaneRepository) {
         syncAlerts(client, repository)
+        refreshOverview(client)
+        if (foreground && state.agentsVisible) {
+            val alerts = state.alerts.acknowledge(client, repository, checkNotNull(host))
+            state = state.copy(alerts = alerts)
+        }
+    }
+
+    private suspend fun refreshOverview(client: PaneLanApi) {
         val overview = request { client.agentsOverview(it) }
         state = state.copy(agents = overview, alerts = state.alerts.reconcile(overview.pendingApprovals))
     }
@@ -398,7 +407,7 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun interruptAgentSession() {
-        if (state.agentDetail?.session?.status != "running") return
+        if (state.agentDetail?.session?.canInterrupt != true) return
         updateAgentSession { client, id -> request { client.interruptAgentSession(id, it) } }
     }
 
@@ -449,19 +458,19 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
-    fun openRemote(gate: AuthGate, launch: (RemoteDesktop) -> Unit) {
+    fun openRemote(gate: AuthGate, launch: () -> Unit) {
         val client = api ?: return
         val snapshot = state
         val desktop = snapshot.agents?.remoteDesktop ?: return
         if (!foreground || !snapshot.agentsVisible || snapshot.busy || !desktop.canLaunch) return
-        val binding = checkNotNull(host) + "/" + desktop.moonlightUri
+        val binding = checkNotNull(host) + "/" + desktop.hostAddress
         val target = Target(OperationType.REMOTE_CONTROL, desktop.hostAddress, binding.encodeToByteArray().sha256().hex())
         gate.authorize(target) { token ->
             if (!foreground || api !== client || state !== snapshot) return@authorize
             if (token == null || !gate.consume(token, target)) return@authorize note(UiMessage(R.string.verification_stopped))
             try {
                 client.requireActive()
-                launch(desktop)
+                launch()
             } catch (e: IOException) {
                 handleFailure(e)
             }

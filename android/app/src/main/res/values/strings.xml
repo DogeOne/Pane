@@ -265,7 +265,7 @@
     <string name="agent_no_alerts">No new alerts from this PC.</string>
     <string name="agent_alert_failed">Couldn’t sync alerts. Pull down to retry.</string>
     <string name="agent_history_incomplete">Some older alerts are missing. Check the latest session status below.</string>
-    <string name="agent_more_alerts">Pull down to sync more alerts.</string>
+    <string name="agent_unread_count">Unread alerts, %1$d</string>
     <string name="agent_show_all">Show all</string>
     <string name="agent_collapse">Show less</string>
     <string name="agent_reply">Needs a reply</string>
@@ -280,5 +280,5 @@
     <string name="remote_copy_ip">Copy IP</string>
     <string name="remote_ip_copied">IP address copied</string>
     <string name="remote_open">Open Moonlight</string>
-    <string name="remote_unavailable">Couldn’t open Moonlight. Install it or add this PC in Moonlight using its IP address.</string>
+    <string name="remote_unavailable">Install Moonlight, then copy the IP address above to add this PC.</string>
 </resources>

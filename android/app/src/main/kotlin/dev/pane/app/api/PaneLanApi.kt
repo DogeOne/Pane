@@ -207,7 +207,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         val notification = if (reply.status == 204) null else reply.checked(request = call.id)!!.asJsonObject.notification()
         val latest = reply.headers.values("Pane-Latest-Seq").single().toLong()
         val incomplete = reply.headers.values("Pane-History-Incomplete").single().toBooleanStrict()
-        require(latest in sinceSeq..9007199254740991L)
+        require(latest in 0..9007199254740991L)
+        require(latest >= sinceSeq || (reply.status == 204 && incomplete))
         if (notification != null) require(notification.seq > sinceSeq && notification.seq <= latest)
         EventPage(notification, latest, incomplete)
     }

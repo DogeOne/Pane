@@ -129,7 +129,6 @@ private fun providerName(provider: String) = if (provider == "codex") "Codex" el
                     if (alert.sessionId != null) vm.openAgentSession(alert.sessionId) else choosing = alert.agent
                 }
             }
-            if (state.alerts.more) item { Hint(R.string.agent_more_alerts) }
             item {
                 Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.agent_sessions), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
@@ -327,7 +326,7 @@ private fun providerName(provider: String) = if (provider == "codex") "Codex" el
             maxLines = 4, label = { Text(stringResource(R.string.agent_message)) })
         Spacer(Modifier.width(6.dp))
         Column {
-            if (session.status == "running") TextButton(vm::interruptAgentSession, enabled = !vm.state.busy) {
+            if (session.canInterrupt) TextButton(vm::interruptAgentSession, enabled = !vm.state.busy) {
                 Text(stringResource(R.string.agent_interrupt), color = MaterialTheme.colorScheme.error)
             }
             Button({ vm.sendAgentMessage(text) { text = ""; list.requestScrollToItem(0) } },

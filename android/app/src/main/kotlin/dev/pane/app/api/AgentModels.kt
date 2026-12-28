@@ -12,8 +12,9 @@ data class AgentSession(
     val sessionId: String, val provider: String, val title: String, val cwd: String, val status: String,
     val createdAt: Instant, val updatedAt: Instant, val writable: Boolean, val source: String
 ) {
-    val active get() = status == "running" || status == "waiting_approval" ||
-        status == "awaiting_approval" || status == "interrupting"
+    private val inTurn get() = status == "running" || status == "waiting_approval" || status == "awaiting_approval"
+    val active get() = inTurn || status == "interrupting"
+    val canInterrupt get() = writable && inTurn
     val canSend get() = writable && status in setOf("idle", "completed", "interrupted", "failed")
 }
 
@@ -31,12 +32,10 @@ data class RemoteDesktop(
     val sunshineInstalled: Boolean, val sunshineRunning: Boolean, val sunshinePort: Int,
     val hostAddress: String, val moonlightUri: String
 ) {
-    // This is the only external URI allowed from the host. Never pass arbitrary schemes,
-    // credentials, paths or query strings to another application.
+    // Bind the confirmation to a numeric LAN address. The launcher never uses the host's URI.
     val canLaunch: Boolean get() {
         val host = if (':' in hostAddress) "[$hostAddress]" else hostAddress
-        return moonlightUri == "moonlight://$host" &&
-            runCatching { Endpoint.parse("$host:$sunshinePort") }.isSuccess
+        return runCatching { Endpoint.parse("$host:$sunshinePort") }.isSuccess
     }
 }
 

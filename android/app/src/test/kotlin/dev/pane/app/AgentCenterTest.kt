@@ -1,8 +1,10 @@
 package dev.pane.app
 
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Looper
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -216,9 +218,13 @@ class AgentCenterTest {
         val first = runBlocking { AgentFeed().pull(api, repo, "pc") }
         assertEquals(listOf(7L, 5L), first.recent.map { it.seq })
         assertTrue(first.historyIncomplete)
-        assertFalse(first.more)
+        assertEquals(2, first.unreadCount(Instant.now()))
+        assertEquals(1, first.unreadCount(Instant.parse(expires)))
+        assertEquals(2L, repo.cursor("pc")?.lastAckSeq)
+        val seen = runBlocking { first.acknowledge(api, repo, "pc") }
+        assertEquals(0, seen.unreadCount(Instant.now()))
         assertEquals(SyncCursorEntity("pc", 12, 100, true), repo.cursor("pc"))
-        val again = runBlocking { first.pull(api, repo, "pc") }
+        val again = runBlocking { seen.pull(api, repo, "pc") }
         assertEquals(first.recent, again.recent)
         assertEquals(listOf(5L), again.reconcile(emptyList()).recent.map { it.seq })
         assertTrue(first.recent.first().expired(Instant.parse(expires)))
@@ -231,20 +237,44 @@ class AgentCenterTest {
         assertNull(repo.cursor("pc"))
     }
 
-    @Test fun pullsStopAtFiftyAndNeverAdvancePastAnInvalidResponse() {
+    @Test fun fullBacklogDrainsTo204InOnePullAndOnlyFiftyRecentAlertsRemain() {
+        repo.save(SyncCursorEntity("pc", 3, 90, false))
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val seq = since(request)
-                return events(request, 100, payload = alert(minOf(seq + 1, 50), "key_$seq"))
+                if (seq == 104L) return events(request, 107)
+                val key = if (seq == 90L || seq == 100L) "repeated" else "key_$seq"
+                return events(request, 107, payload = alert(seq + 1, key))
             }
         }
-        val page = runBlocking { AgentFeed().pull(api, repo, "pc") }
-        assertTrue(page.more)
-        assertEquals(50, page.recent.size)
-        assertEquals(50, server.requestCount)
-        assertEquals(50L, repo.cursor("pc")?.lastAckSeq)
-        assertThrows(InvalidResponse::class.java) { runBlocking { page.pull(api, repo, "pc") } }
-        assertEquals(50L, repo.cursor("pc")?.lastAckSeq)
+        val feed = runBlocking { AgentFeed().pull(api, repo, "pc") }
+        assertEquals(102, server.requestCount)
+        assertEquals((104L downTo 54L).filterNot { it == 91L }, feed.recent.map { it.seq })
+        assertEquals(3L, repo.cursor("pc")?.lastAckSeq)
+        runBlocking { feed.acknowledge(api, repo, "pc") }
+        assertEquals(SyncCursorEntity("pc", 107, 100, false), repo.cursor("pc"))
+    }
+
+    @Test fun malformedCatchUpCannotAdvanceOrRewindTheCursor() {
+        val previous = SyncCursorEntity("pc", 8, 90, true)
+        repo.save(previous)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = when (server.requestCount) {
+                1 -> events(request, 5, gap = false)
+                2 -> events(request, 5, gap = true, payload = alert(4, "invalid"))
+                3 -> events(request, 10, payload = alert(9, "valid"))
+                else -> events(request, 10, payload = alert(9, "repeated_seq"))
+            }
+        }
+        repeat(3) {
+            assertThrows(InvalidResponse::class.java) { runBlocking { AgentFeed().pull(api, repo, "pc") } }
+            assertEquals(previous, repo.cursor("pc"))
+        }
+        assertThrows(IllegalArgumentException::class.java) { repo.save(previous.copy(lastAckSeq = 5)) }
+        assertThrows(IllegalArgumentException::class.java) { repo.resetEventCursor(previous, EventPage(null, 5, false)) }
+        repo.save(previous.copy(lastAckSeq = 9))
+        assertThrows(IllegalStateException::class.java) { repo.resetEventCursor(previous, EventPage(null, 5, true)) }
+        assertEquals(9L, repo.cursor("pc")?.lastAckSeq)
     }
 
     @Test fun daemonLedgerEventsPreserveDirectOnlyAndOnlyLinkKnownSessions() {
@@ -295,13 +325,14 @@ class AgentCenterTest {
     @Volatile private var detailReads = 0
     @Volatile private var decisions = 0
 
-    private fun connect() {
+    private fun launchHost(catchUp: (RecordedRequest) -> MockResponse = { request ->
+        if (since(request) == 0L) events(request, 3, true, alert(2, "completed")) else events(request, 3)
+    }) {
         server.serveMovie()
         val normal = server.dispatcher
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.target) {
-                "/v1/events/catch-up" -> if (since(request) == 0L) events(request, 3, true, alert(2, "completed"))
-                    else events(request, 3)
+                "/v1/events/catch-up" -> catchUp(request)
                 "/v1/agents/overview" -> body(overview(pending))
                 "/v1/agents/session?sessionId=desktop" -> body(detail("idle", desktop = true))
                 "/v1/agents/session?sessionId=sid" -> {
@@ -313,6 +344,7 @@ class AgentCenterTest {
                     body(session(status))
                 }
                 "/v1/agents/session/interrupt" -> {
+                    pending = ""
                     status = "interrupted"
                     body(session(status))
                 }
@@ -340,17 +372,92 @@ class AgentCenterTest {
             }
         }
         vm = ViewModelProvider.create(store, factory)[LanViewModel::class]
+        connectShares()
+    }
+
+    private fun connectShares() {
+        connected = false
         vm.connect(Computer("pc", "PC", false), "")
         await { connected }
         main.idleFor(Duration.ofMillis(400))
         ready()
-        assertEquals(3L, repo.cursor("pc")?.lastAckSeq)
+        assertEquals(HostTab.SHARES, vm.state.tab)
+    }
+
+    private fun connect() {
+        launchHost()
+        assertNull(repo.cursor("pc"))
         assertEquals("sid", vm.state.alerts.recent.single().sessionId)
         vm.selectTab(HostTab.AGENTS)
         ready()
+        assertEquals(3L, repo.cursor("pc")?.lastAckSeq)
         assertTrue(vm.state.agentsVisible)
         assertTrue(vm.state.alerts.historyIncomplete)
         assertEquals(2, vm.state.agents!!.sessions.size)
+    }
+
+    @Test fun unseenBadgeSurvivesReconnectUntilAgentsIsOpened() {
+        launchHost()
+        assertEquals(1, vm.state.alerts.unreadCount(Instant.now()))
+        assertNull(repo.cursor("pc"))
+        vm.back()
+        assertEquals(Screen.COMPUTERS, vm.state.screen)
+        connectShares()
+        assertEquals("completed", vm.state.alerts.recent.single().dedupeKey)
+        assertEquals(1, vm.state.alerts.unreadCount(Instant.now()))
+        assertNull(repo.cursor("pc"))
+        vm.refreshVisible()
+        ready()
+        assertNull(repo.cursor("pc"))
+        vm.selectTab(HostTab.AGENTS)
+        ready()
+        assertEquals(1, vm.state.alerts.recent.size)
+        assertEquals(0, vm.state.alerts.unreadCount(Instant.now()))
+        assertEquals(SyncCursorEntity("pc", 3, 100, true), repo.cursor("pc"))
+        vm.back()
+        connectShares()
+        assertTrue(vm.state.alerts.recent.isEmpty())
+    }
+
+    @Test fun confirmedLedgerRollbackResetsCursorRefreshesOverviewAndAcceptsLowSequences() {
+        repo.save(SyncCursorEntity("pc", 5, 90, false))
+        launchHost { request ->
+            when (since(request)) {
+                5L -> events(request, 2, gap = true)
+                2L -> events(request, 3, payload = alert(3, "after_reset"))
+                else -> events(request, 3)
+            }
+        }
+        assertEquals(SyncCursorEntity("pc", 2, 100, true), repo.cursor("pc"))
+        assertNotNull(vm.state.agents)
+        assertTrue(vm.state.alerts.historyIncomplete)
+        assertFalse(vm.state.alerts.unavailable)
+        vm.selectTab(HostTab.AGENTS)
+        ready()
+        assertEquals("after_reset", vm.state.alerts.recent.single().dedupeKey)
+        assertEquals(SyncCursorEntity("pc", 3, 100, true), repo.cursor("pc"))
+    }
+
+    @Test fun interruptCancelsTurnsWaitingForApprovalWithoutSubmittingAnyDecision() {
+        connect()
+        for (waiting in listOf("waiting_approval", "awaiting_approval")) {
+            status = waiting
+            pending = approval
+            vm.openAgentSession("sid")
+            ready()
+            val session = vm.state.agentDetail!!.session
+            assertTrue(session.canInterrupt)
+            assertFalse(session.copy(writable = false).canInterrupt)
+            assertFalse(session.copy(status = "interrupting").canInterrupt)
+            assertEquals(1, vm.state.approvals.size)
+            vm.interruptAgentSession()
+            ready()
+            assertEquals("interrupted", vm.state.agentDetail!!.session.status)
+            assertTrue(vm.state.approvals.isEmpty())
+            assertEquals(0, decisions)
+            vm.back()
+            ready()
+        }
     }
 
     @Test fun discoveredSessionsAreReadOnlyAndManagedSessionsCreateInterruptAndSend() {
@@ -516,17 +623,46 @@ class AgentCenterTest {
         assertTrue(vm.state.approvals.isEmpty())
     }
 
-    @Test fun sunshineStatusAndValidatedMoonlightIntentHandleMissingActivity() {
+    private fun addLauncher(packageName: String) {
+        val manager = shadowOf(app.packageManager)
+        val component = ComponentName(packageName, "$packageName.Launcher")
+        manager.addActivityIfNotPresent(component)
+        manager.addIntentFilterForActivity(component, IntentFilter(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        })
+    }
+
+    @Test fun moonlightPrefersOfficialLauncherThenForkAndNeverPassesTheHostUri() {
+        val launched = mutableListOf<Intent>()
+        val context = object : ContextWrapper(app) {
+            override fun startActivity(value: Intent) { launched.add(value) }
+        }
+        openMoonlight(context)
+        assertTrue(launched.isEmpty())
+        assertEquals(app.getString(R.string.remote_unavailable), ShadowToast.getTextOfLatestToast())
+        addLauncher("com.limelight.noir")
+        openMoonlight(context)
+        addLauncher("com.limelight")
+        openMoonlight(context)
+        assertEquals(listOf("com.limelight.noir", "com.limelight"), launched.map { it.component?.packageName })
+        for (intent in launched) {
+            assertEquals(Intent.ACTION_MAIN, intent.action)
+            assertNull(intent.data)
+            assertNull(intent.extras)
+        }
+    }
+
+    @Test fun sunshineStatusAndAuthorizedMoonlightLaunchHandleRemovedActivity() {
         connect()
         val desktop = vm.state.agents!!.remoteDesktop
         assertEquals(R.string.remote_sunshine_stopped, desktop.statusLabel)
         assertEquals(R.string.remote_sunshine_missing, desktop.copy(sunshineInstalled = false).statusLabel)
         assertEquals(R.string.remote_sunshine_running, desktop.copy(sunshineRunning = true).statusLabel)
-        assertFalse(desktop.copy(moonlightUri = "https://192.168.8.106").canLaunch)
-        assertFalse(desktop.copy(moonlightUri = "moonlight://192.168.8.107").canLaunch)
+        assertTrue(desktop.copy(moonlightUri = "").canLaunch)
         assertFalse(desktop.copy(hostAddress = "example.com", moonlightUri = "moonlight://example.com").canLaunch)
         assertTrue(desktop.copy(hostAddress = "fd00::2", moonlightUri = "moonlight://[fd00::2]").canLaunch)
 
+        addLauncher("com.limelight")
         var intent: Intent? = null
         val missing = object : ContextWrapper(app) {
             override fun startActivity(value: Intent) {
@@ -535,14 +671,14 @@ class AgentCenterTest {
             }
         }
         accept = false
-        vm.openRemote(gate) { openMoonlight(missing, it) }
+        vm.openRemote(gate) { openMoonlight(missing) }
         assertNull(intent)
         accept = true
-        vm.openRemote(gate) { openMoonlight(missing, it) }
+        vm.openRemote(gate) { openMoonlight(missing) }
         assertEquals(OperationType.REMOTE_CONTROL, prompts.last().first.operationType)
         assertEquals(Policy.STRONG, prompts.last().second)
-        assertEquals(Intent.ACTION_VIEW, intent!!.action)
-        assertEquals(desktop.moonlightUri, intent!!.dataString)
+        assertEquals("com.limelight", intent!!.component?.packageName)
+        assertNull(intent!!.data)
         assertEquals(app.getString(R.string.remote_unavailable), ShadowToast.getTextOfLatestToast())
         assertTrue(vm.state.available)
     }

@@ -4,7 +4,6 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.os.Build
 import android.widget.Toast
 import androidx.annotation.StringRes
@@ -16,7 +15,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.core.net.toUri
 import dev.pane.app.R
 import dev.pane.app.api.RemoteDesktop
 import dev.pane.app.auth.AuthGate
@@ -28,13 +26,15 @@ internal val RemoteDesktop.statusLabel get() = when {
     else -> R.string.remote_sunshine_missing
 }
 
-internal fun openMoonlight(context: Context, desktop: RemoteDesktop) {
-    if (desktop.canLaunch) {
+internal fun openMoonlight(context: Context) {
+    // Launch the app without disclosing the PC's address to a URI handler.
+    for (packageName in listOf("com.limelight", "com.limelight.noir")) {
         try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, desktop.moonlightUri.toUri()))
+            val launcher = context.packageManager.getLaunchIntentForPackage(packageName) ?: continue
+            context.startActivity(launcher)
             return
         } catch (_: ActivityNotFoundException) {
-            // No handler installed.
+            // The app may have been removed since resolution.
         } catch (_: SecurityException) {
             // Managed devices can restrict external intents.
         }
@@ -63,7 +63,7 @@ internal fun openMoonlight(context: Context, desktop: RemoteDesktop) {
                     Text(stringResource(R.string.remote_copy_ip))
                 }
             }
-            OutlinedButton({ vm.openRemote(gate) { openMoonlight(context, it) } }, Modifier.fillMaxWidth(),
+            OutlinedButton({ vm.openRemote(gate) { openMoonlight(context) } }, Modifier.fillMaxWidth(),
                 enabled = desktop.canLaunch && !vm.state.busy) { Text(stringResource(R.string.remote_open)) }
         }
     }

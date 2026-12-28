@@ -41,6 +41,7 @@ class LocalizationTest {
             R.string.brightness -> context.getString(id, 75)
             R.string.volume -> context.getString(id, 3, 10)
             R.string.agent_expires -> context.getString(id, 3, 5)
+            R.string.agent_unread_count -> context.getString(id, 3)
             R.string.trash_details -> context.getString(id, "10 MB", "12/28")
             R.string.hashing, R.string.committing, R.string.verifying -> context.getString(id, "2 MB")
             R.string.transfer_progress -> context.getString(id, 20, "2 MB", "10 MB")
@@ -145,12 +146,14 @@ class LocalizationTest {
     @Test fun agentCenterUsesTheActiveLocaleForActionsStatusAndCountdown() {
         val en = localized(Locale.US)
         assertEquals("Agents", en.getString(HostTab.AGENTS.label))
+        assertEquals("Unread alerts, 3", en.getString(R.string.agent_unread_count, 3))
         assertEquals("Expires in 3:05", en.getString(R.string.agent_expires, 3, 5))
         assertEquals("Read-only · Desktop", en.getString(R.string.agent_desktop))
         assertEquals("Open Moonlight", en.getString(R.string.remote_open))
         for (tag in listOf("zh", "zh-CN", "zh-Hans-CN")) {
             val zh = localized(Locale.forLanguageTag(tag))
             assertEquals("3:05 后过期", zh.getString(R.string.agent_expires, 3, 5))
+            assertEquals("3 条未读通知", zh.getString(R.string.agent_unread_count, 3))
             assertEquals("只读 · 桌面会话", zh.getString(R.string.agent_desktop))
             assertEquals("批准", zh.getString(R.string.agent_approve))
             assertEquals("拒绝", zh.getString(R.string.agent_reject))

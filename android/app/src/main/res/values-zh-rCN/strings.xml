@@ -256,7 +256,7 @@
     <string name="agent_no_alerts">这台电脑暂无新通知。</string>
     <string name="agent_alert_failed">通知同步失败，请下拉重试。</string>
     <string name="agent_history_incomplete">部分较早的通知已丢失，请查看下方会话的最新状态。</string>
-    <string name="agent_more_alerts">下拉可继续同步通知。</string>
+    <string name="agent_unread_count">%1$d 条未读通知</string>
     <string name="agent_show_all">展开全部</string>
     <string name="agent_collapse">收起</string>
     <string name="agent_reply">等待回复</string>
@@ -271,5 +271,5 @@
     <string name="remote_copy_ip">复制 IP</string>
     <string name="remote_ip_copied">已复制 IP 地址</string>
     <string name="remote_open">打开 Moonlight</string>
-    <string name="remote_unavailable">无法打开 Moonlight。请先安装，或在 Moonlight 中通过 IP 地址添加这台电脑。</string>
+    <string name="remote_unavailable">请先安装 Moonlight，再复制上方的 IP 地址添加这台电脑。</string>
 </resources>
