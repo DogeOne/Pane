@@ -111,6 +111,7 @@ internal class LanViewModel @JvmOverloads constructor(
     val temporary = TemporaryOpens(app)
     private var expireHandoff: Job? = null
     private val previewJobs = mutableSetOf<Job>()
+    private var filmstripLoad: Job? = null
     private var foreground = true
     private var lockDelayMs = 0L
     var sprite by mutableStateOf<Sprite?>(null)
@@ -1208,6 +1209,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private fun clearPreviews() {
         previewJobs.toList().forEach { it.cancel() }
+        filmstripLoad = null
         thumbnails.clear()
         sprite = null
     }
@@ -1287,9 +1289,16 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     suspend fun loadFilmstrip(movie: Movie) {
-        if (sprite != null) return
-        val result = withReader { it.sprite(movie.share, movie.path, movie.version) }
-        if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER) sprite = result
+        // Foreground and a recreated player can both request the same preview.
+        if (movie.audioOnly || playback?.movie !== movie || sprite != null || filmstripLoad != null) return
+        val job = currentCoroutineContext().job
+        filmstripLoad = job
+        try {
+            val result = withReader { it.sprite(movie.share, movie.path, movie.version) }
+            if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER) sprite = result
+        } finally {
+            if (filmstripLoad === job) filmstripLoad = null
+        }
     }
 
     private fun childPath(entry: Entry) = listOf(state.path, entry.name).filter { it.isNotEmpty() }.joinToString("/")
@@ -1409,6 +1418,7 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     private fun playbackClosed(reason: PlaybackCloseReason) {
+        filmstripLoad = null
         sprite = null
         when (reason) {
             PlaybackCloseReason.CONNECTION_LOST ->
@@ -1493,6 +1503,10 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun foreground() {
         foreground = true
+        val movie = playback?.movie
+        if (state.screen == Screen.PLAYER && state.available && sprite == null && movie != null && !movie.audioOnly) {
+            viewModelScope.launch { loadFilmstrip(movie) }
+        }
         state.computers.firstOrNull { it.id == state.handoffHost }?.let(::scheduleHandoff)
         expireHandoff?.cancel()
         if (temporary.handedOff) temporary.clear()

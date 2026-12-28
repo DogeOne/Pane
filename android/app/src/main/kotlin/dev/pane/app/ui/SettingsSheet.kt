@@ -27,14 +27,14 @@ import dev.pane.app.data.SecuritySettings
 ) {
     val security = activity.security
     var verifying by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<Int?>(null) }
     fun change(next: SecuritySettings) {
         if (next == security || verifying) return
-        failed = false
+        error = null
         verifying = true
         activity.changeSecurity(next) { applied ->
             verifying = false
-            failed = !applied
+            if (!applied) error = activity.securityFailureMessage
         }
     }
 
@@ -75,8 +75,8 @@ import dev.pane.app.data.SecuritySettings
             SettingSwitch(R.string.block_screenshots, security.blockScreenshots, enabled = !verifying) {
                 change(security.copy(blockScreenshots = it))
             }
-            if (failed) Text(stringResource(R.string.verification_stopped),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            error?.let { Text(stringResource(it), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error) }
             HorizontalDivider()
             SectionTitle(R.string.settings_identity)
             OutlinedButton(rotate, enabled = !vm.state.busy && !verifying) {

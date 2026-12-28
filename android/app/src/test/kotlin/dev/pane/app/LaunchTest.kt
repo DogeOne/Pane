@@ -4,6 +4,7 @@ import android.hardware.biometrics.BiometricManager
 import android.os.Looper
 import android.view.WindowManager
 import android.view.inspector.WindowInspector
+import androidx.biometric.BiometricManager as AndroidXBiometrics
 import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.node.RootForTest
@@ -146,6 +147,42 @@ class LaunchTest {
             assertTrue(activity.secure)
             assertNull(activity.pendingPrompt)
         }
+    }
+
+    @Test fun noBiometricHardwareCannotEnableIrreversibleProtections() =
+        assertProtectionUnavailable(AndroidXBiometrics.BIOMETRIC_ERROR_NO_HARDWARE)
+
+    @Test fun noEnrolledBiometricCannotEnableIrreversibleProtections() =
+        assertProtectionUnavailable(AndroidXBiometrics.BIOMETRIC_ERROR_NONE_ENROLLED)
+
+    private fun assertProtectionUnavailable(status: Int) {
+        Shadow.extract<ShadowBiometricManager>(context.getSystemService(BiometricManager::class.java)).apply {
+            setCanAuthenticate(false)
+            setAuthenticatorType(status)
+        }
+        assertEquals(status, AndroidXBiometrics.from(context)
+            .canAuthenticate(AndroidXBiometrics.Authenticators.BIOMETRIC_STRONG))
+        fun assertOpen(activity: MainActivity) {
+            assertEquals(SecuritySettings(), SecurityPreferences(context).read())
+            assertEquals(SecuritySettings(), activity.security)
+            assertFalse(activity.secure)
+            assertTrue(activity.unlocked)
+            assertNull(activity.pendingPrompt)
+        }
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val modes = AppLockMode.entries.filterNot { it == AppLockMode.OFF }.map { SecuritySettings(it) }
+            for (next in modes + SecuritySettings(blockScreenshots = true)) {
+                var applied: Boolean? = null
+                activity.changeSecurity(next) { applied = it }
+                assertEquals(false, applied)
+                assertEquals(R.string.strong_biometric_required, activity.securityFailureMessage)
+                assertOpen(activity)
+            }
+            controller.pause().stop().restart().start().resume()
+            assertOpen(activity)
+        }
+        Robolectric.buildActivity(MainActivity::class.java).use { assertOpen(it.setup().get()) }
     }
 
     @Test fun alwaysPromptsOnColdLaunchAndEveryReturn() {

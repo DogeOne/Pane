@@ -4,6 +4,7 @@
     <string name="lock_prompt">请先验证身份，再访问你的电脑。</string>
     <string name="storage_locked">无法访问安全存储。请解锁设备后重试。</string>
     <string name="verification_stopped">验证已中止。请检查设备的生物识别设置后重试。</string>
+    <string name="strong_biometric_required">此设备目前无法使用强生物识别验证。请先在系统设置中设置受支持的指纹或面容验证，再开启此保护。</string>
     <string name="delete_file">确认移入回收站</string>
     <string name="agent_approval">批准智能体操作</string>
     <string name="remote_control">允许远程控制</string>

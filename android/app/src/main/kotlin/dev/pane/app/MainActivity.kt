@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import dev.pane.app.auth.*
+import dev.pane.app.data.AppLockMode
 import dev.pane.app.data.PaneRepository
 import dev.pane.app.data.SecurityLevel
 import dev.pane.app.data.SecurityPreferences
@@ -38,6 +39,8 @@ class MainActivity : FragmentActivity() {
     private lateinit var auth: AuthGate
     private val preferences by lazy { SecurityPreferences(this) }
     internal var security by mutableStateOf(SecuritySettings())
+        private set
+    internal var securityFailureMessage = R.string.verification_stopped
         private set
     internal var unlocked by mutableStateOf(false)
         private set
@@ -101,7 +104,15 @@ class MainActivity : FragmentActivity() {
     }
 
     internal fun changeSecurity(next: SecuritySettings, result: (Boolean) -> Unit) {
+        securityFailureMessage = R.string.verification_stopped
         if (!foreground || !unlocked) return result(false)
+        // Relaxing either protection always requires a strong biometric, even with credential unlock.
+        val enablingLock = next.appLockMode != AppLockMode.OFF && next.appLockMode != security.appLockMode
+        val enablingBlock = next.blockScreenshots && !security.blockScreenshots
+        if ((enablingLock || enablingBlock) && !prompt.strongAvailable()) {
+            securityFailureMessage = R.string.strong_biometric_required
+            return result(false)
+        }
         preferences.update(next, auth) { applied ->
             if (applied) {
                 security = next

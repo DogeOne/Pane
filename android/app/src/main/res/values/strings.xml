@@ -11,6 +11,7 @@
     <string name="lock_prompt">Verify your identity to access your computers.</string>
     <string name="storage_locked">Secure storage unavailable. Unlock your device and try again.</string>
     <string name="verification_stopped">Verification stopped. Check your biometric settings and try again.</string>
+    <string name="strong_biometric_required">Strong biometric verification is unavailable. Set up a supported fingerprint or face unlock in device settings before enabling this protection.</string>
     <string name="delete_file">Confirm move to Trash</string>
     <string name="agent_approval">Approve agent action</string>
     <string name="remote_control">Allow remote control</string>

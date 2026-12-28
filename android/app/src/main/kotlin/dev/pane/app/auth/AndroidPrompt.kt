@@ -27,7 +27,10 @@ internal class PromptSlot : ViewModel() {
     var draining = false
 }
 
-class AndroidPrompt(private val activity: FragmentActivity) : Prompt {
+class AndroidPrompt(
+    private val activity: FragmentActivity,
+    private val canAuthenticate: (Int) -> Int = BiometricManager.from(activity)::canAuthenticate
+) : Prompt {
     private val slot = ViewModelProvider(activity)[PromptSlot::class.java]
     private val prompt: BiometricPrompt = BiometricPrompt(activity, ContextCompat.getMainExecutor(activity),
         object : BiometricPrompt.AuthenticationCallback() {
@@ -56,11 +59,12 @@ class AndroidPrompt(private val activity: FragmentActivity) : Prompt {
         try { prompt.cancelAuthentication() } finally { callback(false) }
     }
 
+    internal fun strongAvailable() = canAuthenticate(BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
+
     override fun authenticate(target: Target?, policy: Policy, result: (Boolean) -> Unit) {
         val credential = policy == Policy.STRONG_OR_CREDENTIAL && Build.VERSION.SDK_INT >= 30
         val allowed = if (credential) BIOMETRIC_STRONG or DEVICE_CREDENTIAL else BIOMETRIC_STRONG
-        if (slot.draining || slot.pending != null ||
-            BiometricManager.from(activity).canAuthenticate(allowed) != BiometricManager.BIOMETRIC_SUCCESS) {
+        if (slot.draining || slot.pending != null || canAuthenticate(allowed) != BiometricManager.BIOMETRIC_SUCCESS) {
             return result(false)
         }
         slot.pending = result
