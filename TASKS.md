@@ -220,10 +220,26 @@
 
 ---
 
-## 五、后续阶段路线图（P2–P6，待 P0/P1 真机验收通过后展开子任务）
+## 五、后续阶段路线图（P2–P6，按用户确认优先级推进）
 
-- **P2 文件管理**：全文/增量搜索、预览、收藏、上传重名保留/覆盖确认、新建/复制/移动/重命名/可恢复回收、跨卷移动与断点续传复测。
-- **P3 视频播放**：9 组播放器体验全量验收、自动/手动画质切换、长片与 4K/HDR/复杂 ASS/PGS 字幕实机验收。
-- **P4 Agent 中心**：Codex + Antigravity 各 8 项共 16 项能力实机验收、直连本地通知与断线重连补收去重、不可写项外部入口引导。
-- **P5 远程桌面**：第三方远控实测选型（Sunshine+Moonlight / Chrome 远控 / 向日葵）、亮屏/熄屏/合盖/锁屏/重启未登录验收与虚拟显示器评估。
-- **P6 联调发布**：内外网直连全量验收、换网/故障恢复/脱敏诊断、Release APK + Windows 安装包与实测限制清单。
+### P2 完整文件管理（含标签式软回收站）
+
+- [ ] **T15｜电脑端标签式软回收站 + 桌面端回收站复核清理与 `panectl trash`**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 在 `daemon/internal/store` 新增 `trash_tags` 表（随共享移除级联清理），保留原盘物理文件不动；在 `daemon/internal/server` 新增手机端 mTLS 接口 `POST /v1/trash/tag`、`GET /v1/trash/list`、`POST /v1/trash/restore`，并在 `files/browse` 与 `files/search` 自动过滤已打标条目（保持既有 v1 `files.schema.json` 与 `files/recycle` 返回 `recycle_unavailable` 完全兼容）。
+    - 在 `daemon/internal/desktop` 开放 `recycle` 共享权限开关（标记回收·桌面端复核），新增本地管理路由 `/trash/list`、`/trash/restore`、`/trash/recycle-os`（校验路径位于共享根内且无符号链接逃逸后调用 Windows 原生 `IFileOperation` 移入系统回收站，绝不永久删除），并在 `pane-desktop.exe` 桌面界面新增中/英双语「回收站」页面与 `panectl trash` 命令。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/store/... ./internal/server/... ./internal/desktop/... ./cmd/panectl/..."`
+
+- [ ] **T16｜手机端 P2 完整文件管理（搜索、收藏、上传/下载进度与断点校验、新建/重命名/复制/移动、生物识别确认软回收站）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 接入全目录/当前目录搜索（`/v1/files/search` 分页）、本地 Room 收藏夹（`FavoriteEntity`）、单/多文件上传（`OpenDocument` 流式 SHA-256 + `upload/start|chunk|commit` + 进度与取消）、文件下载（`download/chunk|finish` + 整文件 SHA-256 校验写入系统下载目录）、文件夹与文件整理（新建文件夹/重命名/复制/移动，带幂等绑定与目标目录选择器）。
+    - 接入标签式软回收站：删除项需经 `AuthGate` 强生物识别确认后调用 `/v1/trash/tag`（原盘文件保留），并在手机端提供「共享目录 / 收藏 / 回收站」视图支持一键还原；全部新文案完整覆盖中/英双语资源。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
+
+- **P3 视频播放**：多音轨与字幕轨道切换（SRT/ASS/WebVTT 外挂与内封 + PGS 烧录）、自动/手动画质切换优化、长片体验打磨。
+- **P4 Agent 中心 + 远控预留**：Codex（App Server）+ Antigravity（ACP）实时会话查看、审批卡片确认、发消息/中断、直连本地通知与离线补收去重、Sunshine/Moonlight 远控快捷入口。
+- **P5–P6 远控实测与公网直连**：留到局域网全功能完成后再展开（公网 IPv6/IPv4 WebRTC 直连、换网/故障恢复、Release APK + Windows 安装包）。
