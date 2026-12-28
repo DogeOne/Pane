@@ -195,6 +195,29 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/desktop/... ./cmd/pane-desktop/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -ldflags='-H=windowsgui' -o ../build/pane-desktop.exe ./cmd/pane-desktop"`
 
+- [ ] **T13｜电脑端 Windows 资源管理器自然排序 + 安全受控缩略图与胶片预览条接口**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 在 `daemon/internal/files` 实现与 Windows 资源管理器一致的目录排序：文件夹永远优先，默认调用 `shlwapi.dll!StrCmpLogicalW` 自然排序（`第2集` 排在 `第10集` 前），支持 `POST /v1/files/browse?sortBy=name|modified|size|type&sortOrder=asc|desc`（不破坏 v1 `files.schema.json` 请求体），先全目录排序再分页、且只对返回页签发 `FileID`。
+    - 在 `daemon/internal/media` 与 `daemon/internal/server` 新增两个安全受控辅助接口（严格走 `OpenVerifiedReader(..., Preview, &version)` 与权限/版本核验，绝不向 FFmpeg 暴露原始路径，并发与播放槽位隔离，带受控内存 LRU 缓存）：
+      - `POST /v1/media/thumbnail`：返回图片/视频 JPEG 缩略图及视频 `durationMs`（视频跳过片头黑帧抽代表帧，图片支持自动旋转缩放）。
+      - `POST /v1/media/filmstrip`：利用 Range 快速 seek 抽取 4–40 帧拼成轻量 JPEG 胶片雪碧图及每帧时间戳，供手机端 iOS 相册式底部拖动预览进度条使用。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/files/... ./internal/media/... ./internal/server/..."`
+
+- [ ] **T14｜手机端类 Windows/MaterialFiles 文件浏览器（记忆滚动位置、排序、缩略图/网格、图片预览）+ iOS 相册式胶片拖动视频播放器**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 重构文件浏览器（借鉴 Windows 资源管理器、`files-community/Files` 与 `zhanghai/MaterialFiles`）：
+      - 完整记忆每层路径的滚动位置与已加载快照，从视频播放器、图片预览或子文件夹返回时精确还原原位不跳顶；
+      - 顶部提供排序切换（名称/修改日期/大小/类型 + 升/降序，默认匹配 Windows 自然排序并持久记住）、列表/网格双视图切换、可点击自动滚动面包屑与右侧快速滚动条；
+      - 屏幕可见项按需并发拉取并内存缓存视频/图片缩略图（视频带时长角标，退出/撤权清空、不写入系统相册），点击图片进入全屏缩放/左右滑切大图预览器。
+    - 重构视频播放器（模仿 iOS 相册视频播放器体验）：
+      - 底部替换粗糙滑块为连续胶片帧缩略图进度条（Filmstrip Scrubber），按住左右拖动实时在指尖上方弹出当前帧高清预览窗与精准时间戳，带触觉反馈，松手即丝滑跳转；
+      - 渐变通透控件、清晰矢量图标、3.5s 自动隐藏、双击左右 ±10s/中间暂停、长按 2× 临时倍速、锁屏防误触、静音/倍速/画质/旋转/画中画；完整简体中文/英文双语资源。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
+
 ---
 
 ## 五、后续阶段路线图（P2–P6，待 P0/P1 真机验收通过后展开子任务）
