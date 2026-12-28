@@ -195,7 +195,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/desktop/... ./cmd/pane-desktop/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -ldflags='-H=windowsgui' -o ../build/pane-desktop.exe ./cmd/pane-desktop"`
 
-- [ ] **T13｜电脑端 Windows 资源管理器自然排序 + 安全受控缩略图与胶片预览条接口**
+- [x] **T13｜电脑端 Windows 资源管理器自然排序 + 安全受控缩略图与胶片预览条接口**（已合并 `32ed493`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 在 `daemon/internal/files` 实现与 Windows 资源管理器一致的目录排序：文件夹永远优先，默认调用 `shlwapi.dll!StrCmpLogicalW` 自然排序（`第2集` 排在 `第10集` 前），支持 `POST /v1/files/browse?sortBy=name|modified|size|type&sortOrder=asc|desc`（不破坏 v1 `files.schema.json` 请求体），先全目录排序再分页、且只对返回页签发 `FileID`。
@@ -205,7 +205,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/files/... ./internal/media/... ./internal/server/..."`
 
-- [ ] **T14｜手机端类 Windows/MaterialFiles 文件浏览器（记忆滚动位置、排序、缩略图/网格、图片预览）+ iOS 相册式胶片拖动视频播放器**
+- [x] **T14｜手机端类 Windows/MaterialFiles 文件浏览器（记忆滚动位置、排序、缩略图/网格、图片预览）+ iOS 相册式胶片拖动视频播放器**（已合并 `40412b7`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 重构文件浏览器（借鉴 Windows 资源管理器、`files-community/Files` 与 `zhanghai/MaterialFiles`）：
