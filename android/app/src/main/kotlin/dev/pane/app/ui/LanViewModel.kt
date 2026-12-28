@@ -17,6 +17,7 @@ import dev.pane.app.netguard.MonitoredPath
 import dev.pane.app.player.*
 import dev.pane.app.transport.*
 import kotlinx.coroutines.*
+import java.io.IOException
 import java.time.Instant
 
 internal class LanViewModel @JvmOverloads constructor(
@@ -41,7 +42,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private var preferredSort = SortBy.entries.firstOrNull { it.name == prefs.getString("sort", null) } ?: SortBy.NAME
     private var preferredOrder = SortOrder.entries.firstOrNull { it.name == prefs.getString("order", null) } ?: SortOrder.ASC
     private var preferredView = ViewMode.entries.firstOrNull { it.name == prefs.getString("view", null) } ?: ViewMode.LIST
-    private val folders = mutableMapOf<FolderKey, FolderSnapshot>()
+    private val folders = FolderHistory()
     val thumbnails = ThumbnailStore()
     private val previewJobs = mutableSetOf<Job>()
     private var foreground = true
@@ -259,11 +260,11 @@ internal class LanViewModel @JvmOverloads constructor(
             shares = shares.sortedWith { a, b -> WindowsNaturalComparator.compareNames(a.id, b.id) },
             lastSyncUtc = sync, share = null, path = "", entries = emptyList(), nextCursor = null,
             scroll = ScrollMemory(), sortBy = preferredSort, sortOrder = preferredOrder, viewMode = preferredView)
-        folders[FolderKey(null)] = FolderSnapshot(state)
+        folders.save(state)
     }
 
     fun showShares() {
-        val snapshot = folders[FolderKey(null)]
+        val snapshot = folders.visit(FolderKey(null))
         if (snapshot != null) state = snapshot.restore(state, null, "")
         else if (state.available) run { loadShares(checkNotNull(api), it) }
     }
@@ -272,7 +273,7 @@ internal class LanViewModel @JvmOverloads constructor(
         if (state.busy || !state.available || folder !in state.shares) return
         if (!folder.browse) return note(UiMessage(R.string.share_denied))
         if (cursor == null) {
-            folders[FolderKey(folder.id, path)]?.let {
+            folders.visit(FolderKey(folder.id, path))?.let {
                 state = it.restore(state, folder, path)
                 return
             }
@@ -290,7 +291,7 @@ internal class LanViewModel @JvmOverloads constructor(
         }
         val mode = if (state.share == folder && state.path == path) state.viewMode else preferredView
         state = state.page(folder, path, page, cursor).copy(lastSyncUtc = sync, sortBy = by, sortOrder = order, viewMode = mode)
-        folders[FolderKey(folder.id, path)] = FolderSnapshot(state)
+        folders.save(state)
     }
 
     fun sort(by: SortBy, order: SortOrder) {
@@ -309,7 +310,7 @@ internal class LanViewModel @JvmOverloads constructor(
         preferredView = if (state.viewMode == ViewMode.LIST) ViewMode.GRID else ViewMode.LIST
         state = state.copy(viewMode = preferredView)
         val key = FolderKey(state.share?.id, state.path)
-        folders[key]?.let { folders[key] = it.copy(viewMode = preferredView) }
+        if (key in folders) folders.save(state)
         prefs.edit { putString("view", preferredView.name) }
     }
 
@@ -325,7 +326,7 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     // UI and cache publication run on Main. Cancel before eviction so a late decode cannot repopulate the cache.
-    private suspend fun <T> preview(block: suspend (String, PaneLanApi) -> T): T? = coroutineScope {
+    private suspend fun <T> preview(thumbnail: Boolean = false, block: suspend (String, PaneLanApi) -> T): T? = coroutineScope {
         val computer = host ?: return@coroutineScope null
         val client = api ?: return@coroutineScope null
         if (!foreground || !state.available || state.share?.preview != true) return@coroutineScope null
@@ -338,11 +339,17 @@ internal class LanViewModel @JvmOverloads constructor(
         } catch (e: Exception) {
             ensureActive()
             if (client === api) {
+                val route = monitor?.guard?.state
                 when {
                     e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
-                    e is LanFailure && (e.status == 401 || e.status == 403) ->
+                    route != null && route != DirectPathState.VERIFIED_LAN ->
+                        disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
+                    thumbnail && ((e is LanFailure && e.denied) || e is MediaVersionMismatchException) -> Unit
+                    e is LanFailure -> if (e.status == 401 || e.status == 403)
                         disconnect(Connection.UNVERIFIED, UiMessage(R.string.share_denied))
                     e is MediaVersionMismatchException -> thumbnails.clear()
+                    e is InvalidResponse || e is android.graphics.ImageDecoder.DecodeException -> Unit
+                    e is IOException -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
                 }
             }
             null
@@ -351,11 +358,12 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
-    suspend fun thumbnail(entry: Entry): Preview? = preview { computer, client ->
+    suspend fun thumbnail(entry: Entry): Preview? = preview(thumbnail = true) { computer, client ->
         val share = checkNotNull(state.share)
         val path = childPath(entry)
         val key = ThumbnailKey(computer, entry.version)
-        thumbnails.load(key) { client.preview(share, path, entry, key.maxSize) }
+        if (!share.stat && Instant.now() >= entry.expiresAt) thumbnails[key]
+        else thumbnails.load(key) { client.preview(share, path, entry, key.maxSize) }
     }
 
     // Original reads pin a grant. Close that connection as soon as this one preview is done.

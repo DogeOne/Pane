@@ -27,6 +27,37 @@ internal data class FolderSnapshot(
     )
 }
 
+/** Keep the active path back to Shares intact. Only inactive branches compete for the LRU budget. */
+internal class FolderHistory(private val maxInactive: Int = 16) {
+    private val snapshots = LinkedHashMap<FolderKey, FolderSnapshot>(16, .75f, true)
+
+    fun clear() = snapshots.clear()
+    operator fun contains(key: FolderKey) = snapshots.containsKey(key)
+
+    fun save(state: LanState) {
+        val active = FolderKey(state.share?.id, state.path)
+        snapshots[active] = FolderSnapshot(state)
+        trim(active)
+    }
+
+    fun visit(key: FolderKey): FolderSnapshot? = snapshots[key]?.also { trim(key) }
+
+    private fun trim(active: FolderKey) {
+        if (snapshots.size <= maxInactive) return
+        fun pinned(key: FolderKey) = key.shareId == null || (key.shareId == active.shareId &&
+            (key.path.isEmpty() || key.path == active.path || active.path.startsWith(key.path + "/")))
+
+        var excess = snapshots.keys.count { !pinned(it) } - maxInactive
+        val oldest = snapshots.keys.iterator()
+        while (excess > 0 && oldest.hasNext()) {
+            if (!pinned(oldest.next())) {
+                oldest.remove()
+                excess--
+            }
+        }
+    }
+}
+
 internal val Entry.extension get() = name.substringAfterLast('.', "").lowercase()
 private val images = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif")
 private val videos = setOf("mp4", "mkv", "mov", "webm", "avi", "mpeg", "mpg", "ts", "m2ts", "mts", "wmv",

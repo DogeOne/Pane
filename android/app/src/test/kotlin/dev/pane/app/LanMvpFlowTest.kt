@@ -345,6 +345,107 @@ class LanMvpFlowTest {
         }
     }
 
+    private fun Fixture.openMovieFolder(stat: Boolean = true) {
+        server.serveMovie(stat = stat)
+        launch()
+        vm.connect(saved, "")
+        await { watching || !vm.state.busy }
+        main.idleFor(Duration.ofMillis(400))
+        await { !vm.state.busy }
+        vm.open(vm.state.shares.single())
+        await { !vm.state.busy }
+        assertEquals(Screen.FOLDER, vm.state.screen)
+        assertEquals(stat, vm.state.share?.stat)
+        vm.state.scroll[ViewMode.LIST] = ScrollPosition(12, 43)
+    }
+
+    private fun Fixture.thumbnailFor(item: Entry): Preview? {
+        var result: Preview? = null
+        val job = vm.viewModelScope.launch { result = vm.thumbnail(item) }
+        await { job.isCompleted }
+        return result
+    }
+
+    @Test fun individualThumbnailDenialsPreserveFolderAndScrollButDeviceRejectionDisconnects() = Fixture().use {
+        with(it) {
+            openMovieFolder(stat = false)
+            val before = vm.state
+            val item = before.entries.single()
+            val key = ThumbnailKey(saved.id, fileVersion(57))
+            val preview = Preview(Bitmap.createBitmap(5, 5, Bitmap.Config.ARGB_8888).asImageBitmap(), null)
+            runBlocking { vm.thumbnails.load(key) { preview } }
+            val requests = server.requestCount
+            assertNull(thumbnailFor(item.copy(expiresAt = Instant.EPOCH)))
+            assertEquals(requests, server.requestCount)
+            for (code in listOf("file_id_expired", "access_denied", "version_mismatch", null)) {
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val body = if (code == null) """{"code":"access_denied"}"""
+                            else """{"kind":"file_error","code":"$code"}"""
+                        return MockResponse.Builder().code(403).body(body).build()
+                    }
+                }
+                assertNull(thumbnailFor(item))
+                if (code != null) {
+                    assertTrue(watching)
+                    assertTrue(vm.state.available)
+                    assertSame(before.entries, vm.state.entries)
+                    assertEquals(before, vm.state)
+                    assertEquals(ScrollPosition(12, 43), vm.state.scroll[ViewMode.LIST])
+                    assertSame(preview, vm.thumbnails[key])
+                }
+            }
+            assertEquals(requests + 4, server.requestCount)
+            assertEquals(Connection.UNVERIFIED, vm.state.connection)
+            assertFalse(watching)
+            assertTrue(vm.state.entries.isEmpty())
+            assertNull(vm.thumbnails[key])
+        }
+    }
+
+    @Test fun expiredThumbnailRetriesOnceWithFreshStatOnlyForTheListedVersion() = Fixture().use {
+        with(it) {
+            openMovieFolder()
+            val before = vm.state
+            val item = before.entries.single()
+            var renewed = item.version
+            val routes = mutableListOf<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                    if (request.target == "/v1/files/stat") {
+                        routes.add("stat")
+                        val live = """{"kind":"entry","fileId":"new","expiresAt":"2030-01-01T00:00:00Z","fileVersion":${renewed.canonical},"name":"film.mp4","isDirectory":false}"""
+                        body.add("payload", Wire.parse(live.toByteArray()))
+                        return MockResponse.Builder().body(body.toString()).build()
+                    }
+                    routes.add(body.string("fileId"))
+                    return MockResponse.Builder().code(403)
+                        .body("""{"kind":"file_error","code":"file_id_expired"}""").build()
+                }
+            }
+            assertNull(thumbnailFor(item))
+            assertEquals(listOf("grant", "stat", "new"), routes)
+            routes.clear()
+            renewed = fileVersion(521)
+            assertNull(thumbnailFor(item))
+            assertEquals(listOf("grant", "stat"), routes)
+            assertEquals(before, vm.state)
+            assertTrue(watching)
+        }
+    }
+
+    @Test fun lostThumbnailTransportTearsDownTheBrowser() = Fixture().use {
+        with(it) {
+            openMovieFolder()
+            server.close()
+            assertNull(thumbnailFor(vm.state.entries.single()))
+            assertEquals(Connection.OFFLINE, vm.state.connection)
+            assertFalse(watching)
+            assertTrue(vm.state.entries.isEmpty())
+        }
+    }
+
     @Test fun thumbnailLruIsByteBoundedAndClearsOnLockAndDisconnect() = Fixture().use {
         with(it) {
             launch()

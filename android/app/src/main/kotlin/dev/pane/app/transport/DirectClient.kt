@@ -20,6 +20,8 @@ import javax.net.SocketFactory
 import javax.net.ssl.SSLPeerUnverifiedException
 import java.security.cert.X509Certificate
 
+internal class InvalidResponse(message: String) : IOException(message)
+
 class Reply internal constructor(val status: Int, val body: JsonElement?, val headers: Headers, val epoch: Long?)
 
 /** Cancellation may race construction of the HTTP/2 stream. Remember it even before attach. */
@@ -184,7 +186,7 @@ internal class DirectClient(
                 val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
                     try { Wire.parse(source.readByteArray()) }
                     catch (_: IllegalArgumentException) {
-                        if (response.isSuccessful) throw IOException("Invalid response JSON")
+                        if (response.isSuccessful) throw InvalidResponse("Invalid response JSON")
                         // paned may send only a status or a plain-text denial. Never expose its text.
                         null
                     }

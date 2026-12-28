@@ -5,11 +5,11 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
 import dev.pane.app.protocol.*
 import dev.pane.app.transport.BusinessClient
+import dev.pane.app.transport.InvalidResponse
 import dev.pane.app.transport.MediaCall
 import dev.pane.app.transport.Reply
 import kotlinx.coroutines.*
 import java.io.Closeable
-import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 
@@ -60,19 +60,28 @@ private fun JsonObject.payload(request: String, lane: String): JsonObject {
 
 private fun Reply.checked(expected: Int = 200, request: String? = null, lane: String = "control"): JsonElement? {
     val ok = status == expected
-    val value = if (request == null || body == null) body
-        else body.asJsonObject.payload(request, if (ok) lane else "control")
+    val value = if (request == null || body == null) body else try {
+        body.asJsonObject.payload(request, if (ok) lane else "control")
+    } catch (e: RuntimeException) {
+        // Never mistake a malformed or unbound denial for a failure of one item.
+        if (status == 401 || status == 403) throw LanFailure(status)
+        throw e
+    }
     val obj = value?.takeIf { it.isJsonObject }?.asJsonObject
+    val fileCode = if (obj?.get("kind") == JsonPrimitive("file_error")) {
+        (obj.get("code") as? JsonPrimitive)?.takeIf { it.isString }?.asString?.takeIf { it.isNotBlank() }
+    } else null
+    if (status == 401 || (status == 403 && fileCode == null)) throw LanFailure(status)
     if (obj?.get("kind") == JsonPrimitive("media_abort") || obj?.get("code") == JsonPrimitive("version_mismatch"))
         throw MediaVersionMismatchException()
-    if (!ok) throw LanFailure(status, status == 403 && obj?.get("kind") == JsonPrimitive("file_error"))
+    if (!ok) throw LanFailure(status, fileCode)
     return value
 }
 
 private inline fun <T> decode(block: () -> T): T = try {
     block()
 } catch (_: RuntimeException) {
-    throw IOException("Invalid Pane response")
+    throw InvalidResponse("Invalid Pane response")
 }
 
 /** Blocking v1 operations. Only call on an IO dispatcher or a Media3 loader thread. */

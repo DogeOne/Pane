@@ -44,7 +44,10 @@ data class ReadySegment(val id: String, val start: Long, val duration: Long)
 data class Playlist(override val sessionId: String, override val timeline: Timeline,
                     val segments: List<ReadySegment>) : Delivery
 
-class LanFailure(val status: Int, val denied: Boolean = false) : IOException("LAN request failed ($status)")
+/** Only a structured file_error carries a code. A bare 403 rejects the session. */
+class LanFailure(val status: Int, val code: String? = null) : IOException("LAN request failed ($status)") {
+    val denied get() = status == 403 && code != null
+}
 class MediaVersionMismatchException : IOException("Media version mismatch")
 
 interface RangeApi {

@@ -8,11 +8,11 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import dev.pane.app.api.*
 import dev.pane.app.protocol.FileVersion
+import dev.pane.app.transport.InvalidResponse
 import dev.pane.app.transport.MediaCall
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.time.Instant
 import kotlin.coroutines.resumeWithException
@@ -62,14 +62,20 @@ private fun jpeg(bytes: ByteArray, width: Int, height: Int): ImageBitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeStream(bytes.inputStream(), null, bounds)
     if (bounds.outMimeType != "image/jpeg" || bounds.outWidth != width || bounds.outHeight != height)
-        throw IOException("Invalid preview dimensions")
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() ?: throw IOException("Invalid JPEG")
+        throw InvalidResponse("Invalid preview dimensions")
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() ?: throw InvalidResponse("Invalid JPEG")
 }
 
 internal suspend fun PaneLanApi.preview(share: Share, path: String, entry: Entry, size: Int): Preview {
-    val live = if (share.stat && Instant.now().plusSeconds(5) >= entry.expiresAt)
-        fresh(share.id, path, entry.version) else entry
-    val thumb = request { thumbnail(live.fileId, live.version, size, it) }
+    suspend fun fetch(live: Entry) = request { thumbnail(live.fileId, live.version, size, it) }
+    // The PC clock can be ahead of ours. Renew once, and only cache under the listed version.
+    val renew = share.stat && Instant.now().plusSeconds(5) >= entry.expiresAt
+    val thumb = if (renew) fetch(fresh(share.id, path, entry.version)) else try {
+        fetch(entry)
+    } catch (e: LanFailure) {
+        if (!share.stat || !e.denied || e.code != "file_id_expired") throw e
+        fetch(fresh(share.id, path, entry.version))
+    }
     return withContext(Dispatchers.Default) {
         Preview(jpeg(thumb.bytes, thumb.width, thumb.height), thumb.durationMs)
     }

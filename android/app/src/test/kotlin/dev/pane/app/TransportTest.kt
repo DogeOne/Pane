@@ -54,7 +54,9 @@ class TransportTest {
             assertEquals("256", page.nextCursor)
             assertTrue(lan.browse("videos", "", page.nextCursor).entries.isEmpty())
             assertEquals(page.entries.single(), lan.stat("videos", "film.mp4"))
-            assertTrue(assertThrows(LanFailure::class.java) { lan.browse("blocked", "") }.denied)
+            val blocked = assertThrows(LanFailure::class.java) { lan.browse("blocked", "") }
+            assertTrue(blocked.denied)
+            assertEquals("access_denied", blocked.code)
             assertEquals(1234, lan.probeMedia("grant", version).durationMs)
             server.takeRequest()
             val browse = Wire.parse(server.takeRequest().body!!.toByteArray()).asJsonObject

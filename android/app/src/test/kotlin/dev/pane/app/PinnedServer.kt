@@ -102,7 +102,7 @@ internal fun MockWebServer.confirmPairing(host: DeviceIdentity, phone: DeviceIde
     return expected
 }
 
-internal fun MockWebServer.serveMovie(version: FileVersion = fileVersion()) {
+internal fun MockWebServer.serveMovie(version: FileVersion = fileVersion(), stat: Boolean = true) {
     val file = """{"kind":"entry","fileId":"grant","expiresAt":"2030-01-01T00:00:00Z","fileVersion":${version.canonical},"name":"film.mp4","isDirectory":false}"""
     dispatcher = object : Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse {
@@ -110,7 +110,7 @@ internal fun MockWebServer.serveMovie(version: FileVersion = fileVersion()) {
             return when (request.target.substringBefore('?')) {
                 "/v1/diagnostics" -> result.body("""{"activeShares":1,"mdns":true}""").build()
                 "/v1/playback/progress" -> result.code(if (request.method == "PUT") 204 else 404).build()
-                "/v1/shares" -> result.body("""[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":true,"preview":true,"download":false,"upload":false,"organize":false,"recycle":false}]""").build()
+                "/v1/shares" -> result.body("""[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":$stat,"preview":true,"download":false,"upload":false,"organize":false,"recycle":false}]""").build()
                 "/v1/media/probe" -> result.body("""{"durationMs":1234,"bitrate":321,"container":"mov","tracks":[{"index":0,"codec_type":"video","codec_name":"h264"}]}""").build()
                 else -> {
                     val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
