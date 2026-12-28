@@ -17,9 +17,9 @@
 ## 二、Orca Orchestration 执行规范与安全闸门
 
 - **执行模式**：严格按本文件顺序逐项执行，所有开发与审查均通过独立 Orca worker 完成（禁止用普通子代理替代）。
-- **模型与推理等级**（`T01` 开发之后最低不得低于 `xhigh`，高危核心任务 `T02–T05` 开发使用 `max`）：
-  - 开发 Worker：统一使用 `codex` / `gpt-6.3-astra`（`T02–T05` 使用 `max`，其余后续任务使用 `xhigh`）。
-  - 审查 Worker：使用 `codex / gpt-6.3-astra`（独立新 worker，统一使用 `xhigh`；因 Orca `worker-start` 接口限制 `gemini-4-neon` 最高 `high`）。
+- **模型与推理等级**（按任务复杂度在 `high`–`ultra` 之间自选，常规开发/审查/复审优先 `high`–`xhigh`，高难并发或顽固回归按需升级 `max`/`ultra`）：
+  - 开发 Worker：统一使用 `codex` / `gpt-6.3-astra`（按复杂度自选 `high`–`ultra`）。
+  - 审查 Worker：使用 `codex / gpt-6.3-astra`（独立新 worker，按复杂度自选 `high`–`xhigh`）。
 - **单任务闭环**：
   1. 在新子 worktree（`--worktree new-child`）启动开发 worker，完成实现、跑通指定验证命令并 `git commit`，汇报改动摘要与命令输出。
   2. 在**同一 worktree** 启动独立审查 worker，基于与 `master` 的 `git diff` 严格审查，只报真实缺陷并按 `Critical / Important / Minor` 分级，最终输出 `PASS` 或 `REJECT`。
@@ -124,7 +124,7 @@
 
 ## 四、Phase 1（P1）：首个局域网试用版（Windows 守护进程 + Android 原生应用）
 
-- [ ] **T07｜Windows `paned` / `panectl` 局域网服务端完整集成与离线局域网端到端验证**（对应 P1 电脑端）
+- [x] **T07｜Windows `paned` / `panectl` 局域网服务端完整集成与离线局域网端到端验证**（对应 P1 电脑端，已合并 `44476ff`；已知待办：250ms 仅时间戳 `os.Chtimes` 轮询窗口、M1 取消空闲下载 `Close` 计数清理、M2 同 ID 越权请求隔离）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - 整合 `T02`–`T06` 交付可执行程序 `daemon/cmd/paned` 与本地管理 CLI `daemon/cmd/panectl`：
