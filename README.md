@@ -52,7 +52,11 @@ Open a second terminal under the same Windows account at the repository root. Re
 .\build\panectl.exe pair --ttl 5m
 ```
 
-Unlock Pane, allow LAN access and choose **Pair a computer**. Scan the QR. Compare **all six digits** and enter `y` on the PC only if they match. Tap **Connect**, open `movies` and select a video. If discovery fails, use the PC’s numeric LAN address with pairing port `44772` and business port `44771`. [Connection guide](android/README.md)
+1. Unlock Pane, allow LAN access, tap **Find computers** and select your PC under **Nearby PC**.
+2. Tap **Pair a computer** → **Scan QR code**. Scanning fills in the invitation. Tap **Verify invitation** to start the exchange.
+3. Compare **all six digits** on both screens. Enter `y` on the PC only if they match. Tap **Connect**, open `movies` and select a video.
+
+If discovery fails, enter the PC’s LAN address and port in **Pairing IP and port** before verifying, or create the invitation with `.\build\panectl.exe pair --lan-hint 192.168.1.10:44772`. Replace the example IP with your PC’s address. The default pairing and business ports are `44772` and `44771` respectively. [Connection guide](android/README.md)
 
 > [!IMPORTANT]
 > **Security boundaries**<br>

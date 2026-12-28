@@ -25,7 +25,38 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
 
 function Invoke-PaneScript([string]$Name, [string[]]$Tasks) {
     $options = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$PSScriptRoot\$Name.ps1")
-    Invoke-Checked "$PSHOME\powershell.exe" ($options + $Tasks)
+    try {
+        if ($Name -like '*build-android') { $env:TEMP = $env:TMP = $androidTemp }
+        Invoke-Checked "$PSHOME\powershell.exe" ($options + $Tasks)
+    } finally {
+        $env:TEMP = $env:TMP = $temp
+    }
+}
+
+function Test-GoResults([string[]]$Lines) {
+    # A successful package exit alone can mean that a filter ran zero tests.
+    $packages = @{}
+    $passed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($line in $Lines) {
+        if (!$line.StartsWith('{')) { Write-Host $line; continue }
+        $event = $line | ConvertFrom-Json
+        if ($event.Action -cne 'pass') { continue }
+        if ($event.PSObject.Properties['Test']) {
+            $packages[$event.Package] = $true
+            [void]$passed.Add("$($event.Package)/$($event.Test)")
+        } else {
+            if (!$packages.ContainsKey($event.Package)) { throw "No passing tests in $($event.Package)" }
+            Write-Host "PASS $($event.Package) $($event.Elapsed)s"
+        }
+    }
+    foreach ($test in 'crypto/TestSharedVectorsPairingSecret','pairing/TestSharedVectorsPairingProof',
+                       'server/TestSharedVectors','server/TestSharedVectors/RFC8785','server/TestSharedVectors/A1',
+                       'server/TestSharedVectors/Idempotency','server/TestSharedVectors/Media') {
+        if (!$passed.Contains("pane/daemon/internal/$test")) { throw "Missing passing Go vector test: $test" }
+        Write-Host "PASS $test"
+    }
+    if ($packages.Count -lt 20) { throw "Expected at least 20 tested Go packages, got $($packages.Count)" }
+    return $packages.Count
 }
 
 function Get-ToolVersion([string]$Program, [string]$Option, [string]$Pattern) {
@@ -85,11 +116,10 @@ function Invoke-Verification {
     Write-Output '[3/6] Go vet and uncached tests'
     Push-Location "$root\daemon"
     try {
+        $env:GOFLAGS = '-mod=readonly'
         Invoke-Checked "$go\go.exe" @('vet','./...')
-        $tests = Invoke-Checked "$go\go.exe" @('test','-count=1','./...')
-        $tests
-        $count = @($tests -cmatch '^ok\s+pane/daemon/').Count
-        if ($count -lt 20) { throw "Expected at least 20 tested Go packages, got $count" }
+        $tests = Invoke-Checked "$go\go.exe" @('test','-count=1','-json','./...')
+        $count = Test-GoResults $tests
     } finally { Pop-Location }
     $results.Add("Go vet and $count packages including shared v1 vectors")
 
@@ -151,11 +181,22 @@ if ($env:TEMP -and [IO.Path]::IsPathRooted($env:TEMP) -and
         [Environment]::GetEnvironmentVariable('TEMP','User'), [Environment]::GetEnvironmentVariable('TEMP','Machine'))) {
     $parent = $env:TEMP
 }
-$temp = Join-Path $parent ('pane-' + [Guid]::NewGuid().ToString('N').Substring(0,12))
+$leaf = 'p' + [Guid]::NewGuid().ToString('N').Substring(0,4)
+$temp = Join-Path $parent $leaf
 New-Item -ItemType Directory -Path $temp | Out-Null
+$androidTemp = $temp
 Push-Location $root
 try {
-    foreach ($name in 'TEMP','TMP','GOTMPDIR','GOCACHE','CGO_ENABLED','GOTOOLCHAIN','PATH','JAVA_HOME',
+    # Robolectric appends the test name and SQLite needs room for its journal.
+    # Give only Android a shorter root when the caller's private path is long.
+    if ($temp.Length -gt 95) {
+        $shortRoot = "$build\.t"
+        $createdRoot = !(Test-Path -LiteralPath $shortRoot)
+        $short = Join-Path $shortRoot $leaf
+        New-Item -ItemType Directory -Path $short | Out-Null
+        $androidTemp = $short
+    }
+    foreach ($name in 'TEMP','TMP','GOTMPDIR','GOCACHE','CGO_ENABLED','GOTOOLCHAIN','GOFLAGS','PATH','JAVA_HOME',
                        'ANDROID_HOME','ANDROID_SDK_ROOT','FFREPORT') {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
     }
@@ -173,8 +214,17 @@ try {
     foreach ($name in $previous.Keys) {
         [Environment]::SetEnvironmentVariable($name,$previous[$name],'Process')
     }
-    # Only this run's newly created private directory belongs to us.
-    [IO.Directory]::Delete($temp,$true)
+    # Never delete the caller's root or another run's temporary files.
+    try {
+        if ($androidTemp -ne $temp) {
+            [IO.Directory]::Delete($androidTemp,$true)
+            if ($createdRoot -and !(Get-ChildItem -LiteralPath $shortRoot -Force)) {
+                [IO.Directory]::Delete($shortRoot)
+            }
+        }
+    } finally {
+        [IO.Directory]::Delete($temp,$true)
+    }
 }
 
 Write-Output ''

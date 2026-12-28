@@ -52,7 +52,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 .\build\panectl.exe pair --ttl 5m
 ```
 
-解锁 Pane，允许访问局域网，选择「Pair a computer」（配对电脑）后扫码。逐位核对两端的 **六位数**，完全一致才在电脑上输入 `y`。点「Connect」（连接），打开 `movies` 并选择视频。发现失败时，可手动填电脑的局域网 IP，默认配对端口为 `44772`，业务端口为 `44771`。[连接说明](android/README.md)
+1. 解锁 Pane 并允许访问局域网，点 **Find computers**（查找电脑），在 **Nearby PC** 列表中选中你的电脑。
+2. 点 **Pair a computer**（配对电脑）→ **Scan QR code**（扫描二维码）。扫码会填入邀请，再点 **Verify invitation**（验证邀请）开始配对。
+3. 逐位核对两端的 **六位数**，完全一致才在电脑上输入 `y`。点 **Connect**（连接），打开 `movies` 并选择视频。
+
+如果找不到电脑，请先在 **Pairing IP and port** 中填写电脑的局域网 IP 和配对端口，再验证邀请。也可以用 `.\build\panectl.exe pair --lan-hint 192.168.1.10:44772` 生成带地址的邀请。请把示例 IP 换成电脑的实际地址。默认配对端口为 `44772`，业务端口为 `44771`。[连接说明](android/README.md)
 
 > [!IMPORTANT]
 > **安全边界提示**<br>
