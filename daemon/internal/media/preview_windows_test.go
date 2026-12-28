@@ -151,6 +151,44 @@ func TestPreviewFramePositions(t *testing.T) {
 	}
 }
 
+func TestFilmstripMissingStreamDuration(t *testing.T) {
+	// Matroska may only supply a container duration. Exercise the dense
+	// decoder's clean EOF when the video ends before the audio does.
+	b := newBench(t, func(t *testing.T, root string) string {
+		tool(t, "ffmpeg", "-nostdin", "-f", "lavfi", "-i", "color=white:s=160x90:r=30:d=3",
+			"-f", "lavfi", "-i", "anullsrc=r=48000:d=4", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le", filepath.Join(root, "tail.mkv"))
+		return "tail.mkv"
+	}, Config{})
+	strip, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src})
+	must(t, err)
+	im := checkJPEG(t, strip, 960, 360)
+	if len(strip.TimestampsMs) != 24 || color.GrayModel.Convert(im.At(880, 315)).(color.Gray).Y < 245 {
+		t.Fatal("missing final video frame on audio tail")
+	}
+}
+
+func TestFilmstripAccurateLongGOP(t *testing.T) {
+	// Fixed 25 s GOPs deliberately miss every 15.25 s sample after zero.
+	b := newBench(t, func(t *testing.T, root string) string {
+		tool(t, "ffmpeg", "-nostdin", "-f", "lavfi", "-i", "nullsrc=s=160x90:r=10:d=61,geq=lum='16+219*T/61':cb=128:cr=128",
+			"-c:v", "libx264", "-preset", "ultrafast", "-g", "250", "-sc_threshold", "0", filepath.Join(root, "ramp.mp4"))
+		return "ramp.mp4"
+	}, Config{})
+	strip, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src, FrameCount: 4})
+	must(t, err)
+	im := checkJPEG(t, strip, 640, 90)
+	if strip.DurationMs != 61000 || len(strip.TimestampsMs) != 4 {
+		t.Fatalf("duration %d, times %v", strip.DurationMs, strip.TimestampsMs)
+	}
+	for i, ms := range strip.TimestampsMs {
+		got := int(color.GrayModel.Convert(im.At(i*160+80, 45)).(color.Gray).Y)
+		want := int(ms * 255 / strip.DurationMs)
+		if ms != int64(i)*15250 || got < want-4 || got > want+4 {
+			t.Errorf("tile %d at %d ms has gray %d, want %d", i, ms, got, want)
+		}
+	}
+}
+
 func TestFilmstripLongRangeSeeks(t *testing.T) {
 	b := newBench(t, func(t *testing.T, root string) string {
 		tool(t, "ffmpeg", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=1:duration=7200", "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", filepath.Join(root, "movie.mp4"))

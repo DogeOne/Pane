@@ -137,10 +137,11 @@ func (p *Peer) preview(parent context.Context, ref Source, width, count int, cac
 const previewFormats = playbackFormats + ",mpeg,asf,jpeg_pipe,png_pipe,webp_pipe,webp_anim,bmp_pipe,gif,gif_pipe"
 
 type previewMeta struct {
-	stream    string
-	duration  int64 // zero only for images
-	aspect    float64
-	transport bool
+	stream        string
+	duration      int64 // zero only for images
+	videoDuration int64 // may be absent or shorter than the audio
+	aspect        float64
+	transport     bool
 }
 
 // Probe the container, not the filename. No packet scan or playback slot is
@@ -148,7 +149,7 @@ type previewMeta struct {
 func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error) {
 	var data []byte
 	args := []string{"-threads", "1", "-show_entries",
-		"format=format_name,duration,start_time:format_tags=major_brand:stream=index,codec_type,width,height,sample_aspect_ratio:stream_disposition=attached_pic:stream_side_data=rotation", "-of", "json"}
+		"format=format_name,duration,start_time:format_tags=major_brand:stream=index,codec_type,width,height,duration,sample_aspect_ratio:stream_disposition=attached_pic:stream_side_data=rotation", "-of", "json"}
 	if err := e.run(ctx, "ffprobe", f.args(previewFormats, args, nil), collect(&data, 1<<20)); err != nil {
 		return previewMeta{}, err
 	}
@@ -193,6 +194,7 @@ func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error
 			continue
 		}
 		meta.stream = stream.ID()
+		meta.videoDuration, _ = millis(stream.Duration)
 		meta.aspect = float64(stream.Width) / float64(stream.Height)
 		if sar := rate(strings.Replace(stream.SAR, ":", "/", 1)); sar > 0 && !math.IsInf(sar, 0) {
 			meta.aspect *= sar

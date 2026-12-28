@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -158,6 +160,58 @@ func TestMediaPreviewHTTP(t *testing.T) {
 		if denied != files.Reject(files.VersionMismatch) {
 			t.Fatal(denied)
 		}
+	}
+}
+
+func TestFilmstripHTTPVideoTail(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		video, fps int
+		audio      string
+		count      int
+	}{
+		{"longer-audio", 3, 30, "3.2", 0},
+		{"past-last-frame", 16, 1, "16", 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := setupPhone(t, false)
+			// Only the last second is white. Blank or missing trailing cells
+			// must not pass merely because the JPEG has the correct size.
+			video := fmt.Sprintf("nullsrc=s=160x90:r=%d:d=%d,geq=lum='if(gte(T,%d),235,16)':cb=128:cr=128", tc.fps, tc.video, tc.video-1)
+			cmd := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", video,
+				"-f", "lavfi", "-i", "anullsrc=r=48000:d="+tc.audio, "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", filepath.Join(x.share.Path, "tail.mp4"))
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			src := x.p.statFile("tail.mp4")
+			var strip media.Preview
+			x.p.raw("POST", "media/filmstrip", media.FilmstripRequest{Source: src, FrameCount: tc.count}, &strip, 200)
+			count := tc.count
+			if count == 0 {
+				count = 24
+			}
+			if strip.DurationMs != int64(tc.video*1000) || len(strip.TimestampsMs) != count {
+				t.Fatalf("duration %d ms, timestamps %v", strip.DurationMs, strip.TimestampsMs)
+			}
+			raw, err := crypto.Decode(strip.Data)
+			must(t, err)
+			sheet, err := jpeg.Decode(bytes.NewReader(raw))
+			must(t, err)
+			if strip.Cols != 6 || strip.Rows != (count+5)/6 || sheet.Bounds() != image.Rect(0, 0, strip.Cols*160, strip.Rows*90) {
+				t.Fatalf("unexpected sprite geometry %v", sheet.Bounds())
+			}
+			for i, ms := range strip.TimestampsMs {
+				if ms != int64(i)*strip.DurationMs/int64(count) {
+					t.Fatalf("tile %d at %d ms", i, ms)
+				}
+				if ms >= strip.DurationMs-1000 {
+					c := sheet.At(i%strip.Cols*160+80, i/strip.Cols*90+45)
+					if gray := color.GrayModel.Convert(c).(color.Gray).Y; gray < 245 {
+						t.Fatalf("tile %d at %d ms has gray %d, want white", i, ms, gray)
+					}
+				}
+			}
+		})
 	}
 }
 
