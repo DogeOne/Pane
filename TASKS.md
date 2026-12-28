@@ -224,7 +224,7 @@
 
 ### P2 完整文件管理（含标签式软回收站）
 
-- [ ] **T15｜电脑端标签式软回收站 + 桌面端回收站复核清理与 `panectl trash`**
+- [x] **T15｜电脑端标签式软回收站 + 桌面端回收站复核清理与 `panectl trash`**（已合并 `a0e2f34`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 在 `daemon/internal/store` 新增 `trash_tags` 表（随共享移除级联清理），保留原盘物理文件不动；在 `daemon/internal/server` 新增手机端 mTLS 接口 `POST /v1/trash/tag`、`GET /v1/trash/list`、`POST /v1/trash/restore`，并在 `files/browse` 与 `files/search` 自动过滤已打标条目（保持既有 v1 `files.schema.json` 与 `files/recycle` 返回 `recycle_unavailable` 完全兼容）。
@@ -232,7 +232,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/store/... ./internal/server/... ./internal/desktop/... ./cmd/panectl/..."`
 
-- [ ] **T16｜手机端 P2 完整文件管理（搜索、收藏、上传/下载进度与断点校验、新建/重命名/复制/移动、生物识别确认软回收站）**
+- [x] **T16｜手机端 P2 完整文件管理（搜索、收藏、上传/下载进度与断点校验、新建/重命名/复制/移动、生物识别确认软回收站）**（已合并 `0085d33`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 接入全目录/当前目录搜索（`/v1/files/search` 分页）、本地 Room 收藏夹（`FavoriteEntity`）、单/多文件上传（`OpenDocument` 流式 SHA-256 + `upload/start|chunk|commit` + 进度与取消）、文件下载（`download/chunk|finish` + 整文件 SHA-256 校验写入系统下载目录）、文件夹与文件整理（新建文件夹/重命名/复制/移动，带幂等绑定与目标目录选择器）。
@@ -240,6 +240,32 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- **P3 视频播放**：多音轨与字幕轨道切换（SRT/ASS/WebVTT 外挂与内封 + PGS 烧录）、自动/手动画质切换优化、长片体验打磨。
-- **P4 Agent 中心 + 远控预留**：Codex（App Server）+ Antigravity（ACP）实时会话查看、审批卡片确认、发消息/中断、直连本地通知与离线补收去重、Sunshine/Moonlight 远控快捷入口。
+### P3 视频播放深度打磨（多音轨、字幕与画质切换）
+
+- [ ] **T17｜双端多音轨与字幕轨道切换（WebVTT 软字幕渲染 + PGS 位图字幕烧录 + 原画/自动画质切换）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 电脑端：在 `/v1/media/probe` 轨道中返回语言与字幕类型（`language`、`subtitleKind`），新增 `POST /v1/media/subtitle` 调用 `Peer.Text` 安全输出 WebVTT 文本字幕（继续走已验证句柄）。
+    - 手机端：在 iOS 相册风格播放器底部接入 **音轨** 与 **字幕** 选择菜单及 `自动/原画/1080p/720p/480p` 画质切换；文本字幕（SRT/ASS/WebVTT）以原片时间轴叠加渲染（不强制转码），PGS/DVD/DVB 位图字幕自动切换转码并保留精确进度烧录呈现，双语资源完整覆盖。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1`
+
+### P4 Agent 中心与远控入口（Codex App Server + Antigravity ACP + 直连通知 + Sunshine/Moonlight）
+
+- [ ] **T18｜电脑端 Agent 中心桥接（Codex App Server / Antigravity ACP 会话、审批、发消息、中断、直连通知推送与 Sunshine 状态探测）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 在 `daemon/internal/agent` 与 `daemon/internal/server` 新增面向真实本地 CLI 协议的托管会话桥接（`codex app-server --stdio` 与 `agy acp --stdio`，无黑框，退出时零进程残留），支持创建会话、查看消息流、发送后续消息、中断当前轮次、单胜者幂等审批决定并自动写入 `daemon/internal/events` 直连通知账本；同时只读探测本地 Sunshine 远控服务状态与已有 CLI 会话列表。
+    - 在 `pane-desktop.exe` 总览增加 Agent 活跃会话与 Sunshine 状态摘要。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/agent/... ./internal/events/... ./internal/server/... ./internal/desktop/..."`
+
+- [ ] **T19｜手机端完整 Agent 中心（会话/消息/发指令/中断、生物识别确认审批卡片、直连离线通知补收与 Sunshine/Moonlight 远控入口）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 在已连接电脑视图新增 **智能体 / Agents** 与 **远程桌面 / Remote** 入口：实时查看 Codex / Antigravity 会话与消息流、新建会话、发消息、中断任务、经 `AuthGate` 强生物识别确认后批准或拒绝审批卡片；
+    - 接入 `/v1/events/catch-up`（基于 Room `SyncCursorEntity` 持久化游标，支持断线重连补收与去重、过期审批自动过滤）；提供 Sunshine/Moonlight 状态与一键唤起入口；双语资源全覆盖。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
+
 - **P5–P6 远控实测与公网直连**：留到局域网全功能完成后再展开（公网 IPv6/IPv4 WebRTC 直连、换网/故障恢复、Release APK + Windows 安装包）。
