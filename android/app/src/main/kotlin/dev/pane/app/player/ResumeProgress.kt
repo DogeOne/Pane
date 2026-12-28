@@ -7,7 +7,11 @@ import dev.pane.app.protocol.FileVersion
 import java.io.IOException
 import java.time.Instant
 
-data class Movie(val host: String, val share: String, val path: String, val version: FileVersion, val duration: Long)
+data class Movie(val host: String, val share: String, val path: String, val version: FileVersion, val duration: Long,
+                 val tracks: List<Track> = emptyList()) {
+    val audioTracks = tracks.filter { it.type == "audio" }
+    val subtitleTracks = tracks.filter { it.type == "subtitle" && (it.subtitleKind == "text" || it.subtitleKind == "bitmap") }
+}
 
 /** A stale PC record is a reset, not a reason to resurrect an old local position. */
 internal class ResumeProgress(

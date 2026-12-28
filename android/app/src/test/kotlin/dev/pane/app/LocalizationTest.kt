@@ -32,7 +32,8 @@ class LocalizationTest {
 
     private fun checkText(context: Context, id: Int, expectChinese: Boolean) {
         val text = when (id) {
-            R.string.quality_choice, R.string.speed_choice -> context.getString(id, "2×")
+            R.string.quality_choice, R.string.speed_choice, R.string.audio_choice,
+            R.string.subtitle_choice, R.string.subtitle_burn -> context.getString(id, "2×")
             R.string.request_failed -> UiMessage(id, 503).resolve(context)
             R.string.last_sync -> context.getString(id, context.getString(R.string.never_synced))
             R.string.diagnostics -> context.getString(id, 2, context.getString(R.string.mdns_on))
@@ -120,8 +121,9 @@ class LocalizationTest {
         val zh = localized(Locale.SIMPLIFIED_CHINESE)
         assertEquals("The PC couldn’t complete this request (HTTP 503).", error.resolve(en))
         assertEquals("电脑无法完成此请求（HTTP 503）。", error.resolve(zh))
-        assertEquals(listOf("original", "1080p", "720p", "480p"), Quality.entries.map { it.label })
-        assertEquals(listOf("原画", "1080p", "720p", "480p"), Quality.entries.map { zh.getString(it.labelRes) })
+        assertEquals(listOf("original", "auto", "1080p", "720p", "480p"), Quality.entries.map { it.label })
+        assertEquals(listOf("原画", "自动", "1080p", "720p", "480p"), Quality.entries.map { zh.getString(it.labelRes) })
+        assertEquals("Auto", en.getString(Quality.AUTO.labelRes))
     }
 
     @Test fun fileActionsAndTransfersAreLocalized() {

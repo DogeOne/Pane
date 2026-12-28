@@ -36,6 +36,17 @@ var kinds = map[string]string{
 	"events/catch-up": "catch_up",
 }
 
+type subtitleRequest struct {
+	media.Source
+	TrackID string `json:"trackId"`
+}
+
+type subtitleResponse struct {
+	subtitleRequest
+	ContentType string `json:"contentType"`
+	Data        string `json:"dataBase64Url"`
+}
+
 func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Pane-Media-Cache-Epoch", strconv.FormatUint(c.cacheEpoch.Load(), 10))
 	op, ok := strings.CutPrefix(r.URL.Path, "/v1/")
@@ -52,7 +63,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasPrefix(op, "files/download/") || strings.HasPrefix(op, "files/upload/") || op == "files/organize":
 		slots = c.server.bulk
-	case op == "media/thumbnail":
+	case op == "media/thumbnail" || op == "media/subtitle":
 		slots = c.server.thumb
 	case op == "media/filmstrip":
 		slots = c.server.filmstrip
@@ -149,7 +160,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, known := kinds[op]; !known {
 		switch op {
-		case "media/probe", "media/thumbnail", "media/filmstrip", "media/stop", "media/hls-playlist":
+		case "media/probe", "media/thumbnail", "media/filmstrip", "media/subtitle", "media/stop", "media/hls-playlist":
 		default:
 			w.WriteHeader(404)
 			return
@@ -226,7 +237,16 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		var info media.Info
 		info, err = c.media.Inspect(ctx, src)
-		result = map[string]any{"container": info.Container, "durationMs": info.DurationMs, "bitrate": info.Bitrate, "tracks": info.Streams}
+		result = map[string]any{"container": info.Container, "durationMs": info.DurationMs, "bitrate": info.Bitrate, "tracks": info.ProbeTracks()}
+	case "media/subtitle":
+		req, e := crypto.DecodeWire[subtitleRequest](raw)
+		if e != nil || !crypto.ValidID(req.FileID) || !crypto.ValidID(req.Version.FileID) || !crypto.ValidID(req.TrackID) {
+			w.WriteHeader(400)
+			return
+		}
+		var data []byte
+		data, err = c.media.Text(ctx, req.Source, req.TrackID)
+		result = subtitleResponse{req, "text/vtt", crypto.Encode(data)}
 	case "media/stop", "media/hls-playlist":
 		req, e := crypto.DecodeWire[struct {
 			Session string `json:"sessionId"`
@@ -260,9 +280,11 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			finish(delivered && ctx.Err() == nil && epoch.Err() == nil)
 		}()
 	}
-	if output != nil {
+	// Releasing a mismatched grant also queues an abort. It must not reset
+	// the denial itself while the 403 is being written.
+	if output != nil && !errors.Is(err, files.VersionMismatch) {
 		if a := c.beginWrite(output); a != nil {
-			if op == "media/thumbnail" || op == "media/filmstrip" {
+			if op == "media/thumbnail" || op == "media/filmstrip" || op == "media/subtitle" {
 				failure(w, "", files.VersionMismatch)
 				return
 			}

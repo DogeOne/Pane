@@ -231,6 +231,7 @@ func TestPreviewSlotsIsolatePlayback(t *testing.T) {
 	}
 	freeThumb := fill(s.thumb)
 	p.raw("POST", "media/thumbnail", src, nil, 429)
+	p.raw("POST", "media/subtitle", subtitleRequest{src, "2"}, nil, 429)
 	p.raw("POST", "media/filmstrip", src, nil, 200)
 	freeFilm := fill(s.filmstrip)
 	p.raw("POST", "media/filmstrip", src, nil, 429)
@@ -242,6 +243,7 @@ func TestPreviewSlotsIsolatePlayback(t *testing.T) {
 	freeThumb()
 	freePlayback := fill(s.playback)
 	p.raw("POST", "media/thumbnail", src, nil, 200)
+	p.raw("POST", "media/subtitle", subtitleRequest{src, "2"}, nil, 422)
 	freeFilm()
 	p.raw("POST", "media/filmstrip", src, nil, 200)
 	freePlayback()

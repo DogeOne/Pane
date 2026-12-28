@@ -49,7 +49,10 @@ data class Filmstrip(val durationMs: Long, val frameWidth: Int, val frameHeight:
                      val rows: Int, val timestampsMs: List<Long>, val bytes: ByteArray)
 
 data class Probe(val durationMs: Long, val container: String, val bitrate: Long, val tracks: List<Track>)
-data class Track(val index: Long, val type: String, val codec: String)
+data class Track(val index: Long, val type: String, val codec: String,
+                 val language: String? = null, val subtitleKind: String? = null) {
+    val id get() = index.toString()
+}
 data class SavedProgress(val version: FileVersion, val positionMs: Long, val durationMs: Long, val updatedAt: Instant)
 data class Timeline(val duration: Long, val position: Long, val start: Long, val end: Long, val segmentStart: Long) {
     init {
@@ -60,10 +63,11 @@ data class Timeline(val duration: Long, val position: Long, val start: Long, val
 
 /** These values go on the wire. Display labels are resolved separately in the UI. */
 enum class Quality(val label: String) {
-    ORIGINAL("original"), FULL_HD("1080p"), HD("720p"), SD("480p")
+    ORIGINAL("original"), AUTO("auto"), FULL_HD("1080p"), HD("720p"), SD("480p")
 }
 data class StartRequest(val fileId: String, val version: FileVersion, val targetPtsMs: Long,
-                        val quality: Quality, val hls: Boolean = false, val audioOnly: Boolean = false)
+                        val quality: Quality, val hls: Boolean = false, val audioOnly: Boolean = false,
+                        val audioTrack: String = "default", val subtitleTrack: String = "none")
 
 sealed interface Delivery {
     val sessionId: String

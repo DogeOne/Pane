@@ -778,7 +778,7 @@ internal class LanViewModel @JvmOverloads constructor(
             val movie = connect {}.use { probe ->
                 val grant = probe.freshGrant(share.id, path, entry.version)
                 val info = grant.withId { probe.probeMedia(it, entry.version) }
-                Movie(computer, share.id, path, entry.version, info.durationMs)
+                Movie(computer, share.id, path, entry.version, info.durationMs, info.tracks)
             }
             val progress = ResumeProgress(movie, repository, client)
             PlaybackRequest(movie, progress.load(), progress, ::connect) { reason ->
