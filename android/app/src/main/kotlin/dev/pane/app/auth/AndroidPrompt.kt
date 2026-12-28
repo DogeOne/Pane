@@ -1,6 +1,7 @@
 package dev.pane.app.auth
 
 import android.os.Build
+import androidx.annotation.StringRes
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.*
 import androidx.biometric.BiometricPrompt
@@ -8,6 +9,16 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import dev.pane.app.R
+
+@get:StringRes
+internal val OperationType.promptTitle: Int
+    get() = when (this) {
+        OperationType.DELETE_FILE -> R.string.delete_file
+        OperationType.AGENT_APPROVAL -> R.string.agent_approval
+        OperationType.REMOTE_CONTROL -> R.string.remote_control
+        OperationType.REDUCE_SECURITY_LEVEL -> R.string.reduce_security_level
+    }
 
 // AndroidX routes callbacks through a single activity-scoped ViewModel, including across recreation.
 internal class PromptSlot : ViewModel() {
@@ -53,10 +64,10 @@ class AndroidPrompt(private val activity: FragmentActivity) : Prompt {
         }
         slot.pending = result
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(target?.operationType?.name?.replace('_', ' ') ?: "Unlock Pane")
+            .setTitle(activity.getString(target?.operationType?.promptTitle ?: R.string.unlock))
             .setAllowedAuthenticators(allowed)
         if (target != null) info.setDescription(target.targetId + "\n" + target.targetDigest)
-        if (!credential) info.setNegativeButtonText("Cancel")
+        if (!credential) info.setNegativeButtonText(activity.getString(R.string.cancel))
         try { prompt.authenticate(info.build()) } catch (_: RuntimeException) { complete(false) }
     }
 }

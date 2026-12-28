@@ -1,0 +1,47 @@
+package dev.pane.app.ui
+
+import android.content.Context
+import androidx.annotation.StringRes
+import dev.pane.app.R
+import dev.pane.app.api.Quality
+import dev.pane.app.lan.LanPermission
+import dev.pane.app.netguard.DirectPathState
+
+/** Keep unresolved resources in retained state so banners follow configuration changes. */
+internal data class UiMessage(@param:StringRes @get:StringRes val id: Int, val httpStatus: Int? = null) {
+    fun resolve(context: Context): String =
+        if (httpStatus == null) context.getString(id) else context.getString(id, httpStatus)
+}
+
+@get:StringRes
+internal val LanPermission.guidanceRes: Int
+    get() = when (this) {
+        LanPermission.NOT_REQUIRED -> R.string.lan_not_required
+        LanPermission.UNKNOWN -> R.string.lan_unknown
+        LanPermission.PROMPT_REQUIRED -> R.string.lan_prompt_required
+        LanPermission.GRANTED -> R.string.lan_granted
+        LanPermission.DENIED -> R.string.lan_denied
+        LanPermission.PERMANENTLY_DENIED -> R.string.lan_permanently_denied
+        LanPermission.REVOKED_AT_RUNTIME -> R.string.lan_revoked_at_runtime
+        LanPermission.SYSTEM_PICKER_GRANTED -> R.string.lan_system_picker_granted
+    }
+
+@get:StringRes
+internal val DirectPathState.diagnosticRes: Int
+    get() = when (this) {
+        DirectPathState.VERIFIED_LAN -> R.string.path_verified_lan
+        DirectPathState.PAUSED_NETWORK_CHANGE -> R.string.path_paused_network_change
+        DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE -> R.string.path_paused_insufficient_evidence
+        DirectPathState.PAUSED_PROXY_OR_REDIRECT_RISK -> R.string.path_paused_proxy_or_redirect_risk
+        DirectPathState.PAUSED_LAN_PERMISSION_MISSING -> R.string.path_paused_lan_permission_missing
+        DirectPathState.OFFLINE -> R.string.path_offline
+    }
+
+@get:StringRes
+internal val Quality.labelRes: Int
+    get() = when (this) {
+        Quality.ORIGINAL -> R.string.quality_original
+        Quality.FULL_HD -> R.string.quality_full_hd
+        Quality.HD -> R.string.quality_hd
+        Quality.SD -> R.string.quality_sd
+    }

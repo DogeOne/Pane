@@ -1,0 +1,106 @@
+package dev.pane.app
+
+import android.content.Context
+import android.content.res.Configuration
+import dev.pane.app.api.Quality
+import dev.pane.app.auth.OperationType
+import dev.pane.app.auth.promptTitle
+import dev.pane.app.lan.LanPermission
+import dev.pane.app.netguard.DirectPathState
+import dev.pane.app.ui.*
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+import java.util.Locale
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+@ConscryptMode(ConscryptMode.Mode.OFF)
+class LocalizationTest {
+    private fun localized(locale: Locale): Context = RuntimeEnvironment.getApplication()
+        .createConfigurationContext(Configuration().apply { setLocale(locale) })
+
+    private val chinese = Regex("[一-鿿]")
+    private val invariant = setOf(
+        R.string.app_name, R.string.business_example, R.string.pairing_example,
+        R.string.quality_full_hd, R.string.quality_hd, R.string.quality_sd
+    )
+
+    private fun checkText(context: Context, id: Int, expectChinese: Boolean) {
+        val text = when (id) {
+            R.string.request_failed -> UiMessage(id, 503).resolve(context)
+            R.string.last_sync -> context.getString(id, context.getString(R.string.never_synced))
+            R.string.diagnostics -> context.getString(id, 2, context.getString(R.string.mdns_on))
+            R.string.nearby_pc -> context.getString(id, 1, "abcd12")
+            R.string.brightness -> context.getString(id, 75)
+            R.string.volume -> context.getString(id, 3, 10)
+            else -> UiMessage(id).resolve(context)
+        }
+        val name = context.resources.getResourceEntryName(id)
+        assertTrue(name, text.isNotBlank())
+        assertEquals("$name = $text", expectChinese && id !in invariant, chinese.containsMatchIn(text))
+    }
+
+    private fun checkCatalog(locale: Locale, expectChinese: Boolean) {
+        val context = localized(locale)
+        val mapped = Screen.entries.map { it.title } + Connection.entries.map { it.labelRes } +
+            LanPermission.entries.map { it.guidanceRes } + DirectPathState.entries.map { it.diagnosticRes } +
+            Quality.entries.map { it.labelRes } + OperationType.entries.map { it.promptTitle }
+        mapped.forEach { checkText(context, it, expectChinese) }
+
+        // The app R class contains only our resources. Cover new banners, prompts and buttons automatically.
+        R.string::class.java.fields.filter { it.type == Int::class.javaPrimitiveType }.forEach {
+            checkText(context, it.getInt(null), expectChinese)
+        }
+    }
+
+    @Test fun simplifiedChineseCoversEveryScreenAndMessage() {
+        checkCatalog(Locale.SIMPLIFIED_CHINESE, true)
+        with(localized(Locale.SIMPLIFIED_CHINESE)) {
+            assertEquals("解锁 Pane", getString(R.string.unlock))
+            assertEquals("局域网已验证", getString(Connection.VERIFIED.labelRes))
+            assertTrue(getString(LanPermission.PROMPT_REQUIRED.guidanceRes).contains("局域网"))
+            assertTrue(getString(R.string.compare_code).contains("完全一致"))
+            assertEquals("共享目录", getString(Screen.SHARES.title))
+            assertEquals("可浏览和播放", getString(R.string.browse_play))
+            assertEquals("播放", getString(R.string.play))
+            assertEquals("亮度 75%", getString(R.string.brightness, 75))
+            assertEquals("原画", getString(Quality.ORIGINAL.labelRes))
+        }
+    }
+
+    @Test fun englishCoversEveryScreenAndMessage() {
+        checkCatalog(Locale.US, false)
+        with(localized(Locale.US)) {
+            assertEquals("Unlock Pane", getString(R.string.unlock))
+            assertEquals("LAN verified", getString(Connection.VERIFIED.labelRes))
+            assertTrue(getString(LanPermission.PROMPT_REQUIRED.guidanceRes).contains("local network"))
+            assertTrue(getString(R.string.compare_code).contains("all six digits"))
+            assertEquals("Shares", getString(Screen.SHARES.title))
+            assertEquals("Browse and play", getString(R.string.browse_play))
+            assertEquals("Play", getString(R.string.play))
+            assertEquals("Volume 3 / 10", getString(R.string.volume, 3, 10))
+            assertEquals("Original", getString(Quality.ORIGINAL.labelRes))
+        }
+    }
+
+    @Test fun simplifiedChineseFallbacksCoverTheCatalog() {
+        for (tag in listOf("zh", "zh-Hans-CN", "zh-SG")) {
+            checkCatalog(Locale.forLanguageTag(tag), true)
+        }
+    }
+
+    @Test fun retainedMessagesFollowTheLocaleAndWireQualityDoesNot() {
+        val error = UiMessage(R.string.request_failed, 503)
+        val en = localized(Locale.US)
+        val zh = localized(Locale.SIMPLIFIED_CHINESE)
+        assertEquals("The PC couldn’t complete this request (HTTP 503).", error.resolve(en))
+        assertEquals("电脑无法完成此请求（HTTP 503）。", error.resolve(zh))
+        assertEquals(listOf("original", "1080p", "720p", "480p"), Quality.entries.map { it.label })
+        assertEquals(listOf("原画", "1080p", "720p", "480p"), Quality.entries.map { zh.getString(it.labelRes) })
+    }
+}

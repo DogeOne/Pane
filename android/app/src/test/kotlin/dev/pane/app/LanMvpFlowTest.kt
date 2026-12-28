@@ -173,7 +173,7 @@ class LanMvpFlowTest {
             vm.pair(Wire.canonical(qr).decodeToString(), hint.pairing.authority(), "Laptop")
             main.idleFor(Duration.ofMillis(400))
             await { !vm.state.busy }
-            assertEquals(vm.state.message, Screen.COMPUTERS, vm.state.screen)
+            assertEquals(vm.state.message?.resolve(app), Screen.COMPUTERS, vm.state.screen)
             assertEquals(setOf(saved, Computer("pc", "Laptop", false)), vm.state.computers.toSet())
             assertEquals(2, server.requestCount)
         }
@@ -194,13 +194,13 @@ class LanMvpFlowTest {
                     await { watching || !vm.state.busy }
                     main.idleFor(Duration.ofMillis(400))
                     await { !vm.state.busy }
-                    assertEquals(vm.state.message, Screen.SHARES, vm.state.screen)
+                    assertEquals(vm.state.message?.resolve(app), Screen.SHARES, vm.state.screen)
                     vm.open(vm.state.shares.single())
                     await { !vm.state.busy }
                     assertEquals("256", vm.state.nextCursor)
                     vm.choose(vm.state.entries.single())
                     await { vm.state.screen == Screen.PLAYER || vm.state.message != null }
-                    assertEquals(vm.state.message, Screen.PLAYER, vm.state.screen)
+                    assertEquals(vm.state.message?.resolve(app), Screen.PLAYER, vm.state.screen)
                     assertNotNull(vm.playback?.player?.clock)
                     check()
                 }
@@ -221,7 +221,7 @@ class LanMvpFlowTest {
         assertNull(vm.state.nextCursor)
         assertNull(vm.state.diagnostics)
         assertTrue(vm.state.shares.isEmpty() && vm.state.entries.isEmpty())
-        assertTrue(vm.state.message.orEmpty().startsWith(message))
+        assertTrue(vm.state.message?.resolve(app).orEmpty().startsWith(message))
         assertEquals(listOf(saved), vm.state.computers)
         assertNotNull(vm.state.lastSyncUtc)
         assertNull(shadowOf(app).nextStartedActivity)
@@ -307,7 +307,7 @@ class LanMvpFlowTest {
 
     @Test fun pinChangeAndRevocationClearSasAndAllReadCapabilities() {
         val pending = LanState(Screen.PAIR).challenge("543210")
-        val failed = pending.disconnected(Connection.UNVERIFIED, "Host key changed.")
+        val failed = pending.disconnected(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
         assertNull(failed.sas)
         assertFalse(failed.busy)
         val folder = connected.page(share, "folder", Page(listOf(entry), "cursor"), null)
@@ -336,7 +336,7 @@ class LanMvpFlowTest {
         val app = shadowOf(RuntimeEnvironment.getApplication())
         val playing = connected.page(share, "folder", Page(listOf(entry), "cursor"), null).copy(screen = Screen.PLAYER)
         for (path in DirectPathState.entries.filterNot { it == DirectPathState.VERIFIED_LAN }) {
-            val paused = playing.disconnected(Connection.from(path), path.diagnostic)
+            val paused = playing.disconnected(Connection.from(path), UiMessage(path.diagnosticRes))
             assertFalse(paused.available)
             assertEquals(Screen.SHARES, paused.screen)
             assertTrue(paused.entries.isEmpty())

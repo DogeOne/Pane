@@ -6,6 +6,7 @@ import android.os.IBinder
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.pane.app.R
 import dev.pane.app.api.*
 import dev.pane.app.data.*
 import dev.pane.app.lan.*
@@ -46,7 +47,7 @@ internal class LanViewModel @JvmOverloads constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            note("Secure storage unavailable. Reopen Pane to try again.")
+            note(UiMessage(R.string.storage_unavailable))
             null
         }
     }
@@ -64,7 +65,7 @@ internal class LanViewModel @JvmOverloads constructor(
             if (permission.grant() == null && grant != LanPermission.SYSTEM_PICKER_GRANTED) {
                 selected = null
                 discovered = emptyList()
-                disconnect(Connection.PERMISSION, grant.guidance)
+                disconnect(Connection.PERMISSION, UiMessage(grant.guidanceRes))
             } else if (state.connection == Connection.PERMISSION) {
                 state = state.copy(connection = Connection.OFFLINE, message = null)
             }
@@ -73,7 +74,7 @@ internal class LanViewModel @JvmOverloads constructor(
     val discovery = AndroidDiscovery(app, permission, { hint ->
         discovered = (discovered.filterNot { it.id == hint.id } + hint).takeLast(16)
         if (permission.state == LanPermission.SYSTEM_PICKER_GRANTED) select(hint)
-    }, { note("Discovery stopped. Check access or enter a local address.") })
+    }, { note(UiMessage(R.string.discovery_stopped)) })
 
     init {
         permission.refresh()
@@ -90,7 +91,7 @@ internal class LanViewModel @JvmOverloads constructor(
             lastSyncUtc = timestamp)
     }
 
-    fun note(message: String?) { state = state.copy(message = message) }
+    fun note(message: UiMessage?) { state = state.copy(message = message) }
 
     private fun run(block: suspend (PaneRepository) -> Unit) {
         if (state.busy) return
@@ -98,7 +99,7 @@ internal class LanViewModel @JvmOverloads constructor(
         action = viewModelScope.launch {
             try {
                 val repository = local.await()
-                if (repository == null) note("Secure storage unavailable. Reopen Pane to try again.")
+                if (repository == null) note(UiMessage(R.string.storage_unavailable))
                 else block(repository)
             } catch (e: CancellationException) {
                 throw e
@@ -106,18 +107,18 @@ internal class LanViewModel @JvmOverloads constructor(
                 if (!isActive) return@launch
                 val route = monitor?.guard?.state
                 when {
-                    e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, "Host key changed. Verify the PC and pair again.")
-                    e is ExpiredInvite -> note("Invitation expired. Request a fresh QR code.")
-                    e is PairingDeniedException -> note("Pairing denied or expired. Request a new invitation.")
-                    e is MediaVersionMismatchException -> note("Source changed. Refresh the folder.")
-                    e is IllegalArgumentException -> note("Check the invitation and numeric LAN address.")
+                    e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
+                    e is ExpiredInvite -> note(UiMessage(R.string.invite_expired))
+                    e is PairingDeniedException -> note(UiMessage(R.string.pairing_denied))
+                    e is MediaVersionMismatchException -> note(UiMessage(R.string.source_changed))
+                    e is IllegalArgumentException -> note(UiMessage(R.string.invalid_invite))
                     e is LanFailure && e.denied -> state = state.denied()
                     e is LanFailure && e.status == 403 ->
-                        disconnect(Connection.UNVERIFIED, "PC could not verify the direct LAN connection.")
+                        disconnect(Connection.UNVERIFIED, UiMessage(R.string.direct_unverified))
                     route != null && route != DirectPathState.VERIFIED_LAN ->
-                        disconnect(Connection.from(route), route.diagnostic)
-                    e is LanFailure -> note("The PC could not complete this request (HTTP ${e.status}).")
-                    else -> disconnect(Connection.OFFLINE, "Disconnected. Check the PC, pairing and local network.")
+                        disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
+                    e is LanFailure -> note(UiMessage(R.string.request_failed, e.status))
+                    else -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
                 }
             } finally {
                 if (isActive) state = state.copy(busy = false, sas = null)
@@ -125,7 +126,7 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun disconnect(reason: Connection, message: String?) {
+    private fun disconnect(reason: Connection, message: UiMessage?) {
         action?.cancel()
         routeGeneration++
         pairing?.close()
@@ -143,7 +144,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun select(hint: DiscoveryHint) {
         selected = hint
-        note("Selected a nearby computer. Its identity will be checked when connecting.")
+        note(UiMessage(R.string.computer_selected))
     }
 
     private suspend fun verify(peer: Endpoint): MonitoredPath {
@@ -153,7 +154,7 @@ internal class LanViewModel @JvmOverloads constructor(
             app.mainExecutor.execute {
                 if (routeGeneration != ticket) return@execute
                 if (route != DirectPathState.VERIFIED_LAN && (api != null || pairing != null)) {
-                    disconnect(Connection.from(route), route.diagnostic)
+                    disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
                 } else state = state.copy(connection = Connection.from(route))
             }
         }
@@ -189,7 +190,7 @@ internal class LanViewModel @JvmOverloads constructor(
             }
             pairing = exchange
             withContext(Dispatchers.IO) {
-                exchange.pair(name.trim().ifBlank { "My PC" }.take(48)) { code ->
+                exchange.pair(name.trim().ifBlank { app.getString(R.string.default_pc_name) }.take(48)) { code ->
                     app.mainExecutor.execute {
                         if (pairing === exchange) state = state.challenge(code)
                     }
@@ -259,7 +260,7 @@ internal class LanViewModel @JvmOverloads constructor(
         val share = state.share ?: return
         val path = listOf(state.path, entry.name).filter { it.isNotEmpty() }.joinToString("/")
         if (entry.directory) return open(share, path)
-        if (!share.preview || !share.stat) return note("The PC must grant stat and preview to play this file.")
+        if (!share.preview || !share.stat) return note(UiMessage(R.string.play_permission))
         run { repository ->
             val computer = checkNotNull(host)
             val client = checkNotNull(api)
@@ -293,15 +294,15 @@ internal class LanViewModel @JvmOverloads constructor(
     private fun playbackClosed(reason: PlaybackCloseReason) {
         when (reason) {
             PlaybackCloseReason.CONNECTION_LOST ->
-                disconnect(Connection.OFFLINE, "Connection interrupted. Check the LAN and reconnect.")
+                disconnect(Connection.OFFLINE, UiMessage(R.string.connection_lost))
             PlaybackCloseReason.HOST_KEY_CHANGED ->
-                disconnect(Connection.UNVERIFIED, "Host key changed. Verify the PC and pair again.")
+                disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
             PlaybackCloseReason.ACCESS_DENIED ->
-                disconnect(Connection.UNVERIFIED, "Playback authorization lost. Check access and reconnect.")
+                disconnect(Connection.UNVERIFIED, UiMessage(R.string.play_denied))
             PlaybackCloseReason.MEDIA_INVALIDATED ->
-                state = state.copy(screen = Screen.FOLDER, message = "Source changed. Refresh the folder and reopen the file.")
+                state = state.copy(screen = Screen.FOLDER, message = UiMessage(R.string.source_changed))
             PlaybackCloseReason.UNAVAILABLE ->
-                state = state.copy(screen = Screen.FOLDER, message = "Playback unavailable. Check the file format.")
+                state = state.copy(screen = Screen.FOLDER, message = UiMessage(R.string.play_unavailable))
             PlaybackCloseReason.VOLUNTARY_CLOSE -> state = state.copy(screen = Screen.FOLDER, message = null)
         }
     }
@@ -321,7 +322,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     override fun onServiceDisconnected(name: ComponentName) {
         playback = null
-        disconnect(Connection.OFFLINE, "Playback service stopped.")
+        disconnect(Connection.OFFLINE, UiMessage(R.string.service_stopped))
     }
 
     fun retire(id: String?) {
@@ -332,7 +333,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 if (id == null) repository.rotateIdentity() else repository.revoke(id)
             }
             reload(repository)
-            note(if (id == null) "Phone identity rotated. Pair all computers again." else "Local pairing revoked.")
+            note(UiMessage(if (id == null) R.string.identity_rotated else R.string.pairing_revoked))
         }
     }
 
