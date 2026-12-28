@@ -13,6 +13,23 @@ import (
 	"pane/daemon/internal/scheduler"
 )
 
+func TestProbeTracksPreserveStreamMetadata(t *testing.T) {
+	info := Info{Streams: []Track{
+		{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+		{Index: 1, Type: "audio", Codec: "aac"},
+		{Index: 2, Type: "subtitle", Codec: "ass"},
+		{Index: 3, Type: "subtitle", Codec: "dvd_subtitle"},
+		{Index: 4, Type: "subtitle", Codec: "unknown"},
+	}}
+	info.Streams[1].Tags.Language = "eng"
+	for i, track := range info.ProbeTracks() {
+		if track.Track != info.Streams[i] || track.Language != info.Streams[i].Tags.Language ||
+			track.Kind != []string{"", "", "text", "bitmap", ""}[i] {
+			t.Fatalf("unexpected probe metadata: %+v", track)
+		}
+	}
+}
+
 func TestProbe(t *testing.T) {
 	b := newBench(t, fixture, Config{})
 	info, err := b.Inspect(t.Context(), b.src)

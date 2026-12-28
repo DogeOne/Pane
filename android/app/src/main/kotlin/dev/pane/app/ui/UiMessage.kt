@@ -41,6 +41,7 @@ internal val DirectPathState.diagnosticRes: Int
 internal val Quality.labelRes: Int
     get() = when (this) {
         Quality.ORIGINAL -> R.string.quality_original
+        Quality.AUTO -> R.string.quality_auto
         Quality.FULL_HD -> R.string.quality_full_hd
         Quality.HD -> R.string.quality_hd
         Quality.SD -> R.string.quality_sd

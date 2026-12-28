@@ -110,7 +110,7 @@ class BusinessClient internal constructor(
             "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/download/chunk",
             "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
             "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
-            "media/thumbnail", "media/filmstrip", "events/catch-up", "trash/tag", "trash/restore"))
+            "media/thumbnail", "media/filmstrip", "media/subtitle", "events/catch-up", "trash/tag", "trash/restore"))
         if (route == "trash/tag") {
             val snapshot = value.deepCopy()
             check(gate != null && token != null && gate.consume(token, trashTarget(snapshot)))

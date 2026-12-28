@@ -118,6 +118,13 @@
     <string name="seek_back">快退 10 秒</string>
     <string name="seek_forward">快进 10 秒</string>
     <string name="quality_original">原画</string>
+    <string name="quality_auto">自动</string>
+    <string name="audio_choice">音轨 · %1$s</string>
+    <string name="subtitle_choice">字幕 · %1$s</string>
+    <string name="audio_default">默认</string>
+    <string name="subtitle_off">关闭</string>
+    <string name="subtitle_burn">%1$s (转码)</string>
+    <string name="subtitle_unavailable">无法加载字幕</string>
     <string name="brightness">亮度 %1$d%%</string>
     <string name="volume">音量 %1$d / %2$d</string>
 

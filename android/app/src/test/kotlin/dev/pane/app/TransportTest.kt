@@ -247,6 +247,40 @@ class TransportTest {
         }
     }
 
+    @Test fun probeAndSubtitleUsePlainBoundResponsesAndStrictBase64Url() {
+        start()
+        val version = fileVersion()
+        val text = "WEBVTT\n\n00:01.200 --> 00:02.000\n字幕 🎬\n"
+        val encoded = text.toByteArray().base64Url()
+        val response = """{"fileId":"grant","fileVersion":${version.canonical},"trackId":"3","contentType":"text/vtt","dataBase64Url":"$encoded"}"""
+        enqueue("0", """{"container":"mkv","durationMs":3000,"bitrate":321,"tracks":[
+            {"index":1,"codec_type":"audio","codec_name":"aac","language":"eng"},
+            {"index":3,"codec_type":"subtitle","codec_name":"subrip","language":"zho","subtitleKind":"text"},
+            {"index":4,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","subtitleKind":"bitmap"}]}""")
+        enqueue("0", response)
+        enqueue("0", response.replace("grant", "other"))
+        enqueue("0", response.replace(version.canonical, fileVersion(111).canonical))
+        val invalid = listOf(response.replace("\"3\"", "\"4\""), response.replace("text/vtt", "image/jpeg"),
+            response.replace(encoded, "$encoded="), response.replace(encoded, "_w"), response.dropLast(1) + ""","extra":1}""")
+        invalid.forEach { enqueue("0", it) }
+        api().use { client ->
+            assertEquals(listOf(Track(1, "audio", "aac", "eng"), Track(3, "subtitle", "subrip", "zho", "text"),
+                Track(4, "subtitle", "hdmv_pgs_subtitle", null, "bitmap")), client.probeMedia("grant", version).tracks)
+            server.takeRequest()
+            fun fetch() = client.subtitle("grant", version, "3")
+            assertEquals(text, fetch())
+            val call = server.takeRequest()
+            assertEquals("/v1/media/subtitle", call.target)
+            val fields = Wire.parse(call.body!!.toByteArray()).asJsonObject
+            fields.exactly("fileId", "fileVersion", "trackId")
+            assertEquals("grant", fields.string("fileId"))
+            assertEquals(version.json(), fields["fileVersion"])
+            assertEquals("3", fields.string("trackId"))
+            repeat(2) { assertThrows(MediaVersionMismatchException::class.java) { fetch() } }
+            repeat(invalid.size) { assertThrows(IOException::class.java) { fetch() } }
+        }
+    }
+
     @Test fun startsAndPullsAreBoundToLaneSequenceAndDelivery() {
         start()
         val time = """{"originalDurationMs":9999,"originalPositionMs":500,"windowStartPtsMs":500,"windowEndPtsMs":1500,"segmentStartPtsMs":500}"""
@@ -276,14 +310,20 @@ class TransportTest {
             assertEquals("playback", envelope.string("lane"))
             val fields = envelope.getAsJsonObject("payload")
             assertEquals(500, fields["targetPtsMs"].asLong)
+            assertEquals("default", fields.string("audioTrack"))
+            assertEquals("none", fields.string("subtitleTrack"))
             assertTrue(fields.getAsJsonObject("delivery")["sequential"].asBoolean)
             assertEquals(1, it.pullFmp4Segment("active", 1).sequence)
             assertThrows(IOException::class.java) { it.pullFmp4Segment("active", 2) }
             assertThrows(IOException::class.java) { it.pullFmp4Segment("old", 1) }
             repeat(3) { server.takeRequest() }
-            val hls = it.startPlayback(request.copy(hls = true)) as Playlist
-            val delivery = Wire.parse(server.takeRequest().body!!.toByteArray()).asJsonObject
-                .getAsJsonObject("payload").getAsJsonObject("delivery")
+            val hls = it.startPlayback(request.copy(hls = true, quality = Quality.AUTO,
+                audioTrack = "2", subtitleTrack = "4")) as Playlist
+            val start = Wire.parse(server.takeRequest().body!!.toByteArray()).asJsonObject.getAsJsonObject("payload")
+            assertEquals("auto", start.string("quality"))
+            assertEquals("2", start.string("audioTrack"))
+            assertEquals("4", start.string("subtitleTrack"))
+            val delivery = start.getAsJsonObject("delivery")
             assertEquals("session", delivery.string("scope"))
             assertFalse(delivery["prepopulate"].asBoolean)
             assertEquals(hls, it.getHlsPlaylist("active"))

@@ -12,6 +12,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -24,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -31,24 +33,34 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.Player
+import androidx.media3.common.util.Util
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import dev.pane.app.MainActivity
 import dev.pane.app.R
 import dev.pane.app.api.Quality
+import dev.pane.app.api.Track
+import dev.pane.app.player.Movie
 import dev.pane.app.player.PlaybackController
+import dev.pane.app.player.SubtitleCue
+import dev.pane.app.player.WebVttParser
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-private enum class Menu { QUALITY, SPEED }
+private enum class Menu { QUALITY, SPEED, AUDIO, SUBTITLES }
 private val speeds = listOf(.5f, .75f, 1f, 1.25f, 1.5f, 2f, 2.5f, 3f)
 private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×"
 
@@ -73,6 +85,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
     var visible by remember { mutableStateOf(true) }
     var locked by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf<Menu?>(null) }
+    var controlsHeight by remember { mutableIntStateOf(0) }
     var interaction by remember { mutableIntStateOf(0) }
     var boostFrom by remember { mutableStateOf<Float?>(null) }
     var badge by remember { mutableStateOf<String?>(null) }
@@ -105,6 +118,9 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
         badge = text
         side = direction
         interaction++
+    }
+    LaunchedEffect(controller.subtitleUnavailable) {
+        if (controller.subtitleUnavailable) hint(activity.getString(R.string.subtitle_unavailable))
     }
     fun seek(at: Long) {
         position = at.coerceIn(0, duration)
@@ -144,6 +160,10 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                 this.player = player
             }
         }, modifier = Modifier.fillMaxSize(), onRelease = { it.player = null })
+        if (preview == null && controller.activeSubtitleCues.isNotEmpty()) {
+            Captions(player, controller.activeSubtitleCues, if (visible && !locked && !pip) controlsHeight else 0,
+                pip, Modifier.align(Alignment.BottomCenter))
+        }
         if (pip) return@Box
         Box(Modifier.fillMaxSize().pointerInput(player, locked) {
             if (locked) detectTapGestures { show() }
@@ -251,7 +271,9 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                     }
                 }
                 if (preview == null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(26.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val lift = landscape && controller.activeSubtitleCues.isNotEmpty()
+                    Row(Modifier.offset(y = if (lift) (-48).dp else 0.dp),
+                        horizontalArrangement = Arrangement.spacedBy(26.dp), verticalAlignment = Alignment.CenterVertically) {
                         SkipButton(false) { jump(-1) }
                         IconButton(::toggle, Modifier.size(68.dp).background(Color.Black.copy(.42f), CircleShape)) {
                             Icon((if (playing) Glyph.Pause else Glyph.Play).image,
@@ -260,12 +282,21 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                         SkipButton(true) { jump(1) }
                     }
                 }
-                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { controlsHeight = it.height }
                     .background(Brush.verticalGradient(listOf(Color.Transparent, scrim)))
-                    .safeDrawingPadding().padding(16.dp, 14.dp, 16.dp, 8.dp)) {
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
+                    .padding(16.dp, 14.dp, 16.dp, 8.dp)) {
+                    val width = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp() / fontScale }
+                    val hasTracks = movie.audioTracks.isNotEmpty() || movie.subtitleTracks.isNotEmpty()
+                    val inline = width >= 580.dp
+                    val open: (Menu?) -> Unit = { menu = it; show() }
+                    if (hasTracks && !inline) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TrackChoices(movie, controller, menu, open)
+                        }
+                    }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        val separate = LocalWindowInfo.current.containerSize.width <
-                            with(LocalDensity.current) { 360.dp.toPx() * fontScale }
+                        val separate = width < 360.dp || (hasTracks && inline && width < 740.dp)
                         Text(stamp(preview ?: position) + (if (separate) "\n" else " / ") + stamp(duration),
                             Modifier.weight(1f), fontFamily = FontFamily.Monospace, fontSize = 12.sp,
                             lineHeight = 16.sp, maxLines = 2)
@@ -273,6 +304,10 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                             muted = !muted
                             player.volume = if (muted) 0f else 1f
                             show()
+                        }
+                        if (hasTracks && inline) {
+                            TrackChoices(movie, controller, menu, open)
+                            Spacer(Modifier.width(6.dp))
                         }
                         val labels = Quality.entries.map { stringResource(it.labelRes) }
                         Choice(labels[quality.ordinal], labels, R.string.quality_choice, menu == Menu.QUALITY,
@@ -298,6 +333,79 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
     }
 }
 
+@Composable private fun Captions(player: Player, cues: List<SubtitleCue>, controlsHeight: Int, pip: Boolean, modifier: Modifier) {
+    var text by remember(cues) { mutableStateOf("") }
+    LaunchedEffect(player, cues) {
+        var previous = -1L
+        while (true) {
+            val at = player.currentPosition
+            if (at != previous) {
+                text = withContext(Dispatchers.Default) {
+                    WebVttParser.activeAt(cues, at).joinToString("\n") { it.text }
+                }
+                previous = at
+            }
+            delay(if (player.isPlaying) 50L else 150L)
+        }
+    }
+    val inset by animateDpAsState(when {
+        pip -> 6.dp
+        controlsHeight == 0 -> 24.dp
+        else -> with(LocalDensity.current) { controlsHeight.toDp() }
+    }, label = "captions")
+    if (text.isNotBlank()) {
+        Text(text, modifier.padding(bottom = inset).padding(horizontal = if (pip) 6.dp else 20.dp)
+            .background(Color.Black.copy(.72f), RoundedCornerShape(12.dp))
+            .padding(horizontal = if (pip) 6.dp else 14.dp, vertical = if (pip) 2.dp else 6.dp),
+            color = Color.White, textAlign = TextAlign.Center, fontWeight = FontWeight.Medium,
+            fontSize = if (pip) 12.sp else 19.sp, lineHeight = if (pip) 15.sp else 25.sp)
+    }
+}
+
+internal fun trackLabel(track: Track, locale: Locale): String {
+    val codec = when (track.codec) {
+        "hdmv_pgs_subtitle" -> "PGS"
+        "dvd_subtitle" -> "DVD"
+        "dvb_subtitle" -> "DVB"
+        "subrip" -> "SRT"
+        "webvtt" -> "WebVTT"
+        "mov_text" -> "TX3G"
+        else -> track.codec.uppercase(Locale.ROOT)
+    }
+    val language = track.language?.let { Util.normalizeLanguageCode(it) }?.takeUnless { it == "und" }
+        ?.let { Locale.forLanguageTag(it).getDisplayLanguage(locale) }
+    return if (language.isNullOrBlank()) codec else "$language ($codec)"
+}
+
+@Composable private fun RowScope.TrackChoices(movie: Movie, controller: PlaybackController, menu: Menu?, open: (Menu?) -> Unit) {
+    val locale = LocalConfiguration.current.locales[0]
+    @Composable fun tracksChoice(type: Menu, tracks: List<Track>, title: Int, initial: Int,
+                                 selected: String, choose: (String) -> Unit) {
+        val labels = tracks.map { track ->
+            val label = trackLabel(track, locale)
+            if (track.subtitleKind == "bitmap") stringResource(R.string.subtitle_burn, label) else label
+        }
+        val counts = labels.groupingBy { it }.eachCount()
+        val choices = listOf(stringResource(initial)) + labels.mapIndexed { index, label ->
+            if (counts[label] == 1) label else "$label · #${tracks[index].id}"
+        }
+        val current = choices[tracks.indexOfFirst { it.id == selected } + 1]
+        Choice(current, choices, title, menu == type, { open(if (it) type else null) },
+            Modifier.weight(1f, fill = false), showTitle = true) { index ->
+            choose(tracks.getOrNull(index - 1)?.id ?: if (type == Menu.AUDIO) "default" else "none")
+        }
+    }
+    if (movie.audioTracks.isNotEmpty()) {
+        tracksChoice(Menu.AUDIO, movie.audioTracks, R.string.audio_choice, R.string.audio_default,
+            controller.selectedAudioTrackId, controller::selectAudioTrack)
+    }
+    if (movie.subtitleTracks.isNotEmpty()) {
+        if (movie.audioTracks.isNotEmpty()) Spacer(Modifier.width(6.dp))
+        tracksChoice(Menu.SUBTITLES, movie.subtitleTracks, R.string.subtitle_choice, R.string.subtitle_off,
+            controller.selectedSubtitleTrackId, controller::selectSubtitleTrack)
+    }
+}
+
 @Composable private fun BadgeText(label: String) {
     Surface(color = Color.Black.copy(.72f), shape = CircleShape) {
         Text(label, Modifier.padding(16.dp, 9.dp), color = Color.White, style = MaterialTheme.typography.labelLarge)
@@ -315,17 +423,20 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
 }
 
 @Composable private fun Choice(label: String, choices: List<String>, description: Int, expanded: Boolean,
-                               expand: (Boolean) -> Unit, select: (Int) -> Unit) {
+                               expand: (Boolean) -> Unit, modifier: Modifier = Modifier, showTitle: Boolean = false,
+                               select: (Int) -> Unit) {
     val text = stringResource(description, label)
-    Box {
+    Box(modifier) {
         Surface({ expand(true) }, Modifier.semantics { contentDescription = text },
             color = Color.White.copy(.19f), shape = RoundedCornerShape(20.dp)) {
-            Text(label, Modifier.padding(horizontal = 12.dp, vertical = 8.dp), color = Color.White,
-                style = MaterialTheme.typography.labelLarge)
+            Text(if (showTitle) text else label, Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color.White, style = MaterialTheme.typography.labelLarge)
         }
         DropdownMenu(expanded, { expand(false) }) {
             choices.forEachIndexed { index, value ->
-                DropdownMenuItem(text = { Text(value) }, onClick = { expand(false); select(index) })
+                DropdownMenuItem(text = { Text(value) }, trailingIcon = {
+                    if (value == label) Icon(Glyph.Check.image, null)
+                }, onClick = { expand(false); select(index) })
             }
         }
     }

@@ -475,8 +475,22 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
             exactly("container", "durationMs", "bitrate", "tracks")
             Probe(number("durationMs").also { require(it > 0) }, string("container"), number("bitrate"),
                 getAsJsonArray("tracks").map {
-                    with(it.asJsonObject) { Track(number("index"), string("codec_type"), string("codec_name")) }
+                    with(it.asJsonObject) {
+                        Track(number("index"), string("codec_type"), string("codec_name"),
+                            if (has("language")) string("language") else null,
+                            if (has("subtitleKind")) string("subtitleKind") else null)
+                    }
                 })
+        }
+    }
+
+    fun subtitle(fileId: String, version: FileVersion, trackId: String, call: MediaCall = MediaCall()): String = decode {
+        val body = source(fileId, version).apply { addProperty("trackId", trackId) }
+        with(client.post("media/subtitle", body, call).checked()!!.asJsonObject) {
+            exactly("fileId", "fileVersion", "trackId", "contentType", "dataBase64Url")
+            if (id("fileId") != fileId || version() != version) throw MediaVersionMismatchException()
+            require(id("trackId") == trackId && string("contentType") == "text/vtt")
+            string("dataBase64Url").decodeUrl().decodeToString(throwOnInvalidSequence = true)
         }
     }
 
@@ -486,8 +500,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
                 addProperty("targetPtsMs", targetPtsMs)
                 addProperty("quality", quality.label)
                 addProperty("mode", if (audioOnly) "audio_only" else "transcode")
-                addProperty("audioTrack", "default")
-                addProperty("subtitleTrack", "none")
+                addProperty("audioTrack", audioTrack)
+                addProperty("subtitleTrack", subtitleTrack)
                 add("delivery", JsonObject().apply {
                     if (hls) {
                         addProperty("format", "hls")

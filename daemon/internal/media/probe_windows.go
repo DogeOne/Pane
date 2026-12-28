@@ -59,6 +59,21 @@ type Info struct {
 	MaxGOPMs     int64
 }
 
+// ProbeTrack keeps the original ffprobe fields, including tags, on the wire.
+type ProbeTrack struct {
+	Track
+	Language string `json:"language,omitzero"`
+	Kind     string `json:"subtitleKind,omitzero"`
+}
+
+func (i Info) ProbeTracks() []ProbeTrack {
+	tracks := make([]ProbeTrack, len(i.Streams))
+	for n, t := range i.Streams {
+		tracks[n] = ProbeTrack{Track: t, Language: t.Tags.Language, Kind: t.SubtitleKind()}
+	}
+	return tracks
+}
+
 func (i Info) find(kind, id string) (Track, bool) {
 	for _, t := range i.Streams {
 		if t.Type == kind && (id == t.ID() || id == "default") {
@@ -247,7 +262,7 @@ func (p *Peer) Text(ctx context.Context, ref Source, id string) ([]byte, error) 
 		return nil, err
 	}
 	t, ok := info.find("subtitle", id)
-	if !ok || t.SubtitleKind() != "text" {
+	if !ok || t.ID() != id || t.SubtitleKind() != "text" {
 		return nil, ErrTrack
 	}
 	var data []byte

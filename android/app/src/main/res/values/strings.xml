@@ -125,6 +125,13 @@
     <string name="seek_back">−10s</string>
     <string name="seek_forward">+10s</string>
     <string name="quality_original">Original</string>
+    <string name="quality_auto">Auto</string>
+    <string name="audio_choice">Audio · %1$s</string>
+    <string name="subtitle_choice">Subtitles · %1$s</string>
+    <string name="audio_default">Default</string>
+    <string name="subtitle_off">Off</string>
+    <string name="subtitle_burn">%1$s (transcode)</string>
+    <string name="subtitle_unavailable">Couldn’t load subtitles</string>
     <string name="brightness">Brightness %1$d%%</string>
     <string name="volume">Volume %1$d / %2$d</string>
 
