@@ -16,13 +16,14 @@ import (
 var iconData []byte
 
 var (
-	user32      = windows.NewLazySystemDLL("user32.dll")
-	kernel32    = windows.NewLazySystemDLL("kernel32.dll")
-	notifyIcon  = windows.NewLazySystemDLL("shell32.dll").NewProc("Shell_NotifyIconW")
-	postMessage = user32.NewProc("PostMessageW")
-	showWindow  = user32.NewProc("ShowWindow")
-	foreground  = user32.NewProc("SetForegroundWindow")
-	errTray     = errors.New("Could not create the Pane notification icon.")
+	user32            = windows.NewLazySystemDLL("user32.dll")
+	kernel32          = windows.NewLazySystemDLL("kernel32.dll")
+	notifyIcon        = windows.NewLazySystemDLL("shell32.dll").NewProc("Shell_NotifyIconW")
+	postMessage       = user32.NewProc("PostMessageW")
+	showWindow        = user32.NewProc("ShowWindow")
+	foreground        = user32.NewProc("SetForegroundWindow")
+	errTray           = errors.New("Could not create the Pane notification icon.")
+	errExistingWindow = errors.New("Pane is already running but its window is unavailable.")
 )
 
 func wide(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
@@ -55,7 +56,7 @@ func activate(name string) error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return errors.New("Pane is already running but its window is unavailable.")
+	return errExistingWindow
 }
 
 // NOTIFYICONDATAW, current version. Keep the default callback protocol

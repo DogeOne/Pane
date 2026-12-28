@@ -22,11 +22,11 @@ Pane Desktop runs the daemon in the current Windows session. It shares the same 
 | `--mtls-addr IP:PORT` | Bind the business listener, default `:44771`. |
 | `--pair-addr IP:PORT` | Bind the pairing listener, default `:44772`. |
 | `--disable-mdns` | Skip multicast discovery. |
-| `--ffmpeg-dir DIR` | Select a verified FFmpeg and FFprobe pair. Without this option Pane checks `ffmpeg\bin` beside the executable, then `D:\Agent\Tools\ffmpeg\bin`, then the current PATH. It leaves PATH unchanged. |
+| `--ffmpeg-dir DIR` | Select a verified FFmpeg and FFprobe pair. Without this option Pane checks for both tools beside `pane-desktop.exe`, then in its `ffmpeg\bin` subdirectory, then on the current PATH. It leaves PATH unchanged. |
 | `--start-minimized` | Launch in the notification area. |
 
 1. **Overview** shows the live ports, private addresses, host fingerprint, device and share counts, and diagnostics. NVENC availability comes from a short hardware encode test. The address copy button copies the pairing endpoint.
-2. **Pair Phone** generates a private, single-use QR and link valid for five minutes. Use the same LAN on both devices. Pane suggests a private address automatically. If multiple adapters are present, choose the address reachable by the phone and enter it with the pairing port before generating the code. After the phone signs the challenge, check its ID and compare all six digits on both screens. Click **Confirm Pairing** only on a match. Otherwise click **Reject**. Cancel an unused invitation before generating another.
+2. **Pair Phone** generates a private, single-use QR and link valid for five minutes. Use the same LAN on both devices. Pane suggests a private address from a connected physical Wi-Fi or Ethernet adapter when available. If multiple adapters are present, choose the address reachable by the phone and enter it with the pairing port before generating the code. After the phone signs the challenge, check its ID and compare all six digits on both screens. Click **Confirm Pairing** only on a match. Otherwise click **Reject**. Cancel an unused invitation before generating another.
 3. **Shared Folders** opens the Windows folder picker. Choose a local directory and a unique share ID. Browse, Info and Preview are selected by default. Grant Search, Download, Upload and Organize individually. Overlapping paths use the strictest permissions and recycling remains disabled. Removing a share leaves the files on disk.
 4. **Paired Devices** shows public identity summaries and timestamps. Confirm **Revoke Now** to disconnect that device immediately. A revoked device needs a fresh identity to pair again.
 

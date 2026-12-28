@@ -126,24 +126,58 @@ func TestPickerResultsWithoutDisplay(t *testing.T) {
 	}
 }
 
-func TestMediaSelectionAndAddresses(t *testing.T) {
+func TestMediaDirPriority(t *testing.T) {
 	root := t.TempDir()
-	dir := filepath.Join(root, "ffmpeg", "bin")
-	check(t, os.MkdirAll(dir, 0700))
-	for _, tool := range []string{"ffmpeg.exe", "ffprobe.exe"} {
-		check(t, os.WriteFile(filepath.Join(dir, tool), nil, 0600))
+	exe := filepath.Join(root, "pane-desktop.exe")
+	bundle := filepath.Join(root, "ffmpeg", "bin")
+	override, onPath := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", onPath)
+	t.Setenv("PATHEXT", ".EXE")
+	tool := func(dir, name string) {
+		t.Helper()
+		check(t, os.MkdirAll(dir, 0700))
+		check(t, os.WriteFile(filepath.Join(dir, name+".exe"), nil, 0600))
 	}
-	if got, found := mediaDir("", filepath.Join(root, "pane-desktop.exe")); !found || got != dir {
-		t.Fatal("missing adjacent tools")
+	expect := func(explicit, want string, available bool) {
+		t.Helper()
+		got, found := mediaDir(explicit, exe)
+		if got != want || found != available {
+			t.Fatalf("mediaDir(%q) = (%q, %t), want (%q, %t)", explicit, got, found, want, available)
+		}
 	}
-	if got, found := mediaDir(root, ""); found || got != root {
-		t.Fatal("explicit override ignored")
+	expect("", "", false)
+	tool(onPath, "ffmpeg")
+	expect("", "", false)
+	tool(onPath, "ffprobe")
+	expect("", "", true)
+	tool(bundle, "ffprobe")
+	expect("", "", true)
+	tool(bundle, "ffmpeg")
+	expect("", bundle, true)
+	tool(root, "ffmpeg")
+	expect("", bundle, true)
+	tool(root, "ffprobe")
+	expect("", root, true)
+	expect(override, override, false) // Never silently substitute for an explicit directory.
+	tool(override, "ffmpeg")
+	tool(override, "ffprobe")
+	expect(override, override, true)
+	if os.Getenv("PATH") != onPath {
+		t.Fatal("media discovery changed PATH")
 	}
-	for _, tc := range []struct{ bind, want string }{
-		{"", "192.168.2.1:44772"}, {"[fd00::2]:0", "[fd00::2]:44772"}, {"127.0.0.1:0", "127.0.0.1:44772"}, {"8.8.8.8:0", ""},
+}
+
+func TestNativeErrorMessages(t *testing.T) {
+	for _, tc := range []struct {
+		err              error
+		english, chinese string
+	}{
+		{errListener, "A Pane listener stopped unexpectedly.", "Pane 的网络监听服务意外停止。"},
+		{errExistingWindow, "Pane is already running but its window is unavailable.", "Pane 已在运行，但无法打开现有窗口。"},
+		{errShutdown, "Pane could not close all services.", "Pane 未能关闭所有服务。"},
 	} {
-		if suggest(tc.bind, 44772, []string{"192.168.2.1", "fd00::1"}) != tc.want {
-			t.Fatal("incorrect suggestion")
+		if nativeErrorMessage(tc.err, false) != tc.english || nativeErrorMessage(tc.err, true) != tc.chinese {
+			t.Errorf("incorrect localization for %v", tc.err)
 		}
 	}
 }

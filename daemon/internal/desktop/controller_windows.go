@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,7 @@ func (cfg *Config) normalize() error {
 
 var (
 	errStart       = errors.New("Pane could not start. Check the private directory, share roots and listening ports.")
+	errShutdown    = errors.New("Pane could not close all services.")
 	errAdmin       = errors.New("adminFailed")
 	errInvalidID   = errors.New("invalidID")
 	errDuplicate   = errors.New("duplicateID")
@@ -116,9 +118,12 @@ func mediaDir(explicit, exe string) (string, bool) {
 	if explicit != "" {
 		return explicit, hasTools(explicit)
 	}
-	for _, dir := range []string{filepath.Join(filepath.Dir(exe), "ffmpeg", "bin"), `D:\Agent\Tools\ffmpeg\bin`} {
-		if filepath.IsAbs(dir) && hasTools(dir) {
-			return dir, true
+	if filepath.IsAbs(exe) {
+		root := filepath.Dir(exe)
+		for _, dir := range []string{root, filepath.Join(root, "ffmpeg", "bin")} {
+			if hasTools(dir) {
+				return dir, true
+			}
 		}
 	}
 	_, e1 := exec.LookPath("ffmpeg.exe")
@@ -158,7 +163,7 @@ func Start(cfg Config) (*Controller, error) {
 		c.wg.Wait()
 		client.Close()
 		if host.Close() != nil {
-			return errors.New("Pane could not close all services.")
+			return errShutdown
 		}
 		return nil
 	})
@@ -243,7 +248,9 @@ func suggest(bind string, port uint16, lan []string) string {
 		}
 		return ""
 	}
-	if !ip.IsPrivate() && !ip.IsLoopback() {
+	// A private listener can itself be bound to a virtual adapter. Only
+	// suggest it if it survived the same checks as a wildcard candidate.
+	if !ip.IsLoopback() && (!ip.IsPrivate() || !slices.Contains(lan, ip.String())) {
 		return ""
 	}
 	return netip.AddrPortFrom(ip, port).String()

@@ -25,6 +25,7 @@ const (
 
 var (
 	errWindow     = errors.New("Could not open the Pane window.")
+	errListener   = errors.New("A Pane listener stopped unexpectedly.")
 	errRuntime    = errors.New("Cannot start Microsoft Edge WebView2. Install or repair the WebView2 Runtime and check the private data folder.")
 	defWindowProc = user32.NewProc("DefWindowProcW")
 	getDPI        = user32.NewProc("GetDpiForWindow")
@@ -70,20 +71,32 @@ func chineseLocale() bool {
 }
 
 func ShowError(err error) {
-	msg := err.Error()
-	if chineseLocale() {
-		switch err {
-		case errRuntime:
-			msg = "无法启动 Microsoft Edge WebView2。请安装或修复 WebView2 运行时，并检查专用数据目录。"
-		case errStart:
-			msg = "Pane 启动失败。请检查专用数据目录、共享目录和监听端口是否可用。"
-		case errTray:
-			msg = "无法创建 Pane 托盘图标。"
-		case errWindow:
-			msg = "无法打开 Pane 窗口。"
-		}
-	}
+	msg := nativeErrorMessage(err, chineseLocale())
 	windows.MessageBox(0, wide(msg), wide("Pane"), windows.MB_ICONERROR)
+}
+
+func nativeErrorMessage(err error, chinese bool) string {
+	if !chinese {
+		return err.Error()
+	}
+	switch err {
+	case errRuntime:
+		return "无法启动 Microsoft Edge WebView2。请安装或修复 WebView2 运行时，并检查专用数据目录。"
+	case errStart:
+		return "Pane 启动失败。请检查专用数据目录、共享目录和监听端口是否可用。"
+	case errTray:
+		return "无法创建 Pane 托盘图标。"
+	case errWindow:
+		return "无法打开 Pane 窗口。"
+	case errListener:
+		return "Pane 的网络监听服务意外停止。"
+	case errExistingWindow:
+		return "Pane 已在运行，但无法打开现有窗口。"
+	case errShutdown:
+		return "Pane 未能关闭所有服务。"
+	default:
+		return err.Error()
+	}
 }
 
 // Run owns an STA and pumps both Win32 and WebView2 messages on that thread.
@@ -246,7 +259,7 @@ func dispatch(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 			return 0
 		case wmStop:
 			if wp != 0 {
-				w.err = errors.New("A Pane listener stopped unexpectedly.")
+				w.err = errListener
 			}
 			w.quit()
 			return 0
