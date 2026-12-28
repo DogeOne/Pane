@@ -32,11 +32,11 @@ func (s *Server) remoteAccess() remoteAccess {
 }
 
 func (s *Server) remoteEndpoints(w store.WANSettings) remoteAccess {
-	port := s.businessListener.Addr().(*net.TCPAddr).AddrPort().Port()
-	r := remoteAccess{Port: port, Endpoints: []netguard.RemoteEndpoint{}}
+	bind := s.businessListener.Addr().(*net.TCPAddr).AddrPort()
+	r := remoteAccess{Port: bind.Port(), Endpoints: []netguard.RemoteEndpoint{}}
 	if w.Enabled {
 		r.WANSettings = w
-		r.Endpoints = netguard.DetectRemoteEndpoints(port, w.AllowOverlay, w.CustomEndpoint)
+		r.Endpoints, r.CustomEndpoint = netguard.DetectRemoteEndpointsForListener(bind, w.AllowOverlay, w.CustomEndpoint)
 	}
 	return r
 }

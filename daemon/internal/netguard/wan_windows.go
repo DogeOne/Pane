@@ -39,13 +39,46 @@ func globalIPv6(ip netip.Addr) bool {
 	return ip.Is6() && !ip.Is4In6() && ip.IsGlobalUnicast() && !ip.IsPrivate() && ip.Zone() == ""
 }
 
+func overlayAdapter(row *windows.MibIfRow2) bool {
+	alias, desc := windows.UTF16ToString(row.Alias[:]), windows.UTF16ToString(row.Description[:])
+	return meshLabel(row) != "" || adapterIsVirtual(alias, desc, row.Type, row.TunnelType)
+}
+
+// A custom authority can use a translated port. Classify its literal IP
+// against all local adapters before filtering automatic addresses by bind.
+func customOverlay(adapters []LANAdapter, ip netip.Addr) bool {
+	if meshIP(ip) {
+		return true
+	}
+	for i := range adapters {
+		a := &adapters[i]
+		if a.Row.OperStatus != windows.IfOperStatusUp || a.Row.Type == windows.IF_TYPE_SOFTWARE_LOOPBACK {
+			continue
+		}
+		for _, addr := range a.Addresses {
+			if addr.Unmap() == ip && overlayAdapter(&a.Row) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // DetectRemoteEndpoints uses local interface data only. custom is the
 // validated external authority and may specify a translated port.
 func DetectRemoteEndpoints(port uint16, allowOverlay bool, custom string) []RemoteEndpoint {
-	return remoteEndpoints(activeAdapters(true), port, allowOverlay, custom)
+	endpoints, _ := DetectRemoteEndpointsForListener(netip.AddrPortFrom(netip.IPv6Unspecified(), port), allowOverlay, custom)
+	return endpoints
 }
 
-func remoteEndpoints(adapters []LANAdapter, port uint16, allowOverlay bool, custom string) []RemoteEndpoint {
+// DetectRemoteEndpointsForListener returns both the endpoint list and the
+// custom authority safe to advertise from the same interface snapshot.
+func DetectRemoteEndpointsForListener(bind netip.AddrPort, allowOverlay bool, custom string) ([]RemoteEndpoint, string) {
+	return remoteEndpoints(activeAdapters(true), bind, allowOverlay, custom)
+}
+
+func remoteEndpoints(adapters []LANAdapter, bind netip.AddrPort, allowOverlay bool, custom string) ([]RemoteEndpoint, string) {
+	boundIP, port := bind.Addr().Unmap(), bind.Port()
 	out := []RemoteEndpoint{}
 	seen := make(map[string]bool)
 	if custom != "" {
@@ -53,13 +86,17 @@ func remoteEndpoints(adapters []LANAdapter, port uint16, allowOverlay bool, cust
 		if ap, err := netip.ParseAddrPort(custom); err == nil {
 			ip := ap.Addr().Unmap()
 			key = netip.AddrPortFrom(ip, ap.Port()).String()
-			if meshIP(ip) {
+			if customOverlay(adapters, ip) {
 				mode = Overlay
 			} else if ip.Is6() {
 				mode = IPv6
 			}
 		}
-		out = append(out, RemoteEndpoint{custom, mode, port, "Custom"})
+		if mode == Overlay && !allowOverlay {
+			custom = ""
+		} else {
+			out = append(out, RemoteEndpoint{custom, mode, port, "Custom"})
+		}
 		seen[key] = true
 	}
 
@@ -72,7 +109,7 @@ func remoteEndpoints(adapters []LANAdapter, port uint16, allowOverlay bool, cust
 		label, hardware := meshLabel(&a.Row), physicalLAN(&a.Row)
 		for _, addr := range a.Addresses {
 			ip := addr.Unmap()
-			if !ip.IsGlobalUnicast() || ip.Zone() != "" {
+			if !ip.IsGlobalUnicast() || ip.Zone() != "" || (!boundIP.IsUnspecified() && ip != boundIP) {
 				continue
 			}
 			address := netip.AddrPortFrom(ip, port).String()
@@ -101,7 +138,7 @@ func remoteEndpoints(adapters []LANAdapter, port uint16, allowOverlay bool, cust
 	slices.SortFunc(global, byAddress)
 	slices.SortFunc(mesh, byAddress)
 	out = append(out, global[:min(4, len(global))]...)
-	return append(out, mesh...)
+	return append(out, mesh...), custom
 }
 
 // InspectWAN checks the selected return route against the interface owning
@@ -144,8 +181,7 @@ func wanMode(row *windows.MibIfRow2, local, remote netip.Addr, allowOverlay, loc
 		local.Is4() != remote.Is4() || local.Zone() != "" || remote.Zone() != "" {
 		return ""
 	}
-	alias, desc := windows.UTF16ToString(row.Alias[:]), windows.UTF16ToString(row.Description[:])
-	if meshIP(local) || meshLabel(row) != "" || adapterIsVirtual(alias, desc, row.Type, row.TunnelType) {
+	if meshIP(local) || overlayAdapter(row) {
 		if allowOverlay {
 			return Overlay
 		}

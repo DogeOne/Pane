@@ -33,7 +33,8 @@ func TestDetectRemoteEndpoints(t *testing.T) {
 		wanAdapter("Tailscale", "100.64.1.5", "fd7a:115c:a1e0::42", "fe80::1", "::1"),
 		wanAdapter("Ethernet 2", "100.127.255.254", "fd7a:115c:a1e0::2"),
 		wanAdapter("zeroTier", "10.4.2.3"), wanAdapter("Work VPN", "240e::7")}
-	got := remoteEndpoints(adapters, 44771, false, "[240e:0::1]:44771")
+	bind := netip.MustParseAddrPort("[::]:44771")
+	got, _ := remoteEndpoints(adapters, bind, false, "[240e:0::1]:44771")
 	want := []RemoteEndpoint{{"[240e:0::1]:44771", IPv6, 44771, "Custom"}}
 	for _, n := range []string{"2", "3", "4", "5"} {
 		want = append(want, RemoteEndpoint{"[240e::" + n + "]:44771", IPv6, 44771, "IPv6"})
@@ -42,7 +43,7 @@ func TestDetectRemoteEndpoints(t *testing.T) {
 		t.Fatalf("global or deduplication: %+v", got)
 	}
 	slices.Reverse(adapters)
-	got = remoteEndpoints(adapters, 44771, true, "[240e:0::1]:44771")
+	got, _ = remoteEndpoints(adapters, bind, true, "[240e:0::1]:44771")
 	want = append(want,
 		RemoteEndpoint{"10.1.2.3:44771", Overlay, 44771, "WireGuard"},
 		RemoteEndpoint{"10.4.2.3:44771", Overlay, 44771, "ZeroTier"},
@@ -57,9 +58,67 @@ func TestDetectRemoteEndpoints(t *testing.T) {
 		"my.example.net:3000": IPv4, "100.63.255.255:80": IPv4, "100.64.0.1:80": Overlay, "100.128.0.1:80": IPv4,
 		"[fd7a:115c:a1e0::1]:80": Overlay, "[240e::1]:80": IPv6,
 	} {
-		if got := remoteEndpoints(nil, 44771, true, addr); !slices.Equal(got, []RemoteEndpoint{{addr, mode, 44771, "Custom"}}) {
+		if got, custom := remoteEndpoints(nil, bind, true, addr); custom != addr || !slices.Equal(got, []RemoteEndpoint{{addr, mode, 44771, "Custom"}}) {
 			t.Error("custom", got)
 		}
+	}
+}
+
+func TestCustomOverlayPolicy(t *testing.T) {
+	bind := netip.MustParseAddrPort("0.0.0.0:44771")
+	wg := wanAdapter("WireGuard", "10.8.0.2")
+	tunnel := wanAdapter("Private", "10.9.0.2")
+	tunnel.Row.Type = windows.IF_TYPE_TUNNEL
+	for _, tc := range []struct {
+		adapter LANAdapter
+		custom  string
+	}{
+		{wg, "10.8.0.2:44771"},
+		{tunnel, "10.9.0.2:44771"},
+		{wanAdapter("Ethernet"), "100.64.1.5:44771"},
+		{wanAdapter("Ethernet"), "[fd7a:115c:a1e0::42]:44771"},
+	} {
+		adapters := []LANAdapter{tc.adapter}
+		got, custom := remoteEndpoints(adapters, bind, false, tc.custom)
+		if len(got) != 0 || custom != "" {
+			t.Errorf("disabled overlay advertised %q and %v", custom, got)
+		}
+		got, custom = remoteEndpoints(adapters, bind, true, tc.custom)
+		if custom != tc.custom || !slices.Equal(got, []RemoteEndpoint{{tc.custom, Overlay, 44771, "Custom"}}) {
+			t.Errorf("expected one custom overlay endpoint for %q, got %q and %v", tc.custom, custom, got)
+		}
+	}
+}
+
+func TestRemoteEndpointListenerBind(t *testing.T) {
+	adapters := []LANAdapter{
+		wanAdapter("Ethernet", "192.168.1.10", "240e::1"),
+		wanAdapter("WireGuard", "10.8.0.2"),
+	}
+	const ddns = "home.example.net:443"
+	v6 := RemoteEndpoint{"[240e::1]:44771", IPv6, 44771, "IPv6"}
+	wg := RemoteEndpoint{"10.8.0.2:44771", Overlay, 44771, "WireGuard"}
+	for _, tc := range []struct {
+		ip   string
+		auto []RemoteEndpoint
+	}{
+		{"0.0.0.0", []RemoteEndpoint{v6, wg}},
+		{"::", []RemoteEndpoint{v6, wg}},
+		{"127.0.0.1", nil},
+		{"192.168.1.10", nil},
+		{"240e::1", []RemoteEndpoint{v6}},
+		{"10.8.0.2", []RemoteEndpoint{wg}},
+	} {
+		bind := netip.AddrPortFrom(netip.MustParseAddr(tc.ip), 44771)
+		got, custom := remoteEndpoints(adapters, bind, true, ddns)
+		want := append([]RemoteEndpoint{{ddns, IPv4, 44771, "Custom"}}, tc.auto...)
+		if custom != ddns || !slices.Equal(got, want) {
+			t.Errorf("bind %s got %q and %v, want %v", bind, custom, got, want)
+		}
+	}
+	bind := netip.MustParseAddrPort("192.168.1.10:44771")
+	if got, custom := remoteEndpoints(adapters, bind, false, "10.8.0.2:443"); len(got) != 0 || custom != "" {
+		t.Fatal("bind filtering hid custom overlay ownership", got, custom)
 	}
 }
 
@@ -106,6 +165,11 @@ func TestFirewallRuleDetection(t *testing.T) {
 		"LPort=44771|": true, "LPort=447710|": false, "RPort=44771|": false, "LPort=44772|LPort=44771|": true,
 		"App=" + exe + "|": true, "App=" + exe + "|LPort=44772|": false, "App=other.exe|LPort=44771|": false,
 		"Name=44771|": false, "LPort=44771|Svc=other|": false,
+		"LPort=44771|RA4=LocalSubnet|RA6=LocalSubnet|": false,
+		"LPort=44771|RA4=*|RA6=*|":                     true,
+		"LPort=44771|RA4=192.168.0.0/16|":              false,
+		"LPort=44771|RA4=*|RA6=Intranet|":              false,
+		"App=" + exe + "|RA4=DNS|":                     false,
 	} {
 		if allowsTCP(rule+fields, 44771, exe) != want {
 			t.Error(fields)

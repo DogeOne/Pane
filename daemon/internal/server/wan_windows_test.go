@@ -49,7 +49,7 @@ func TestWANDiagnostics(t *testing.T) {
 			t.Fatalf("diagnostic shape: %s", b)
 		}
 		if enabled {
-			if r.WANSettings != w || len(r.Endpoints) == 0 || r.Endpoints[0] != (netguard.RemoteEndpoint{Address: w.CustomEndpoint, Mode: netguard.IPv4, Port: port, Label: "Custom"}) {
+			if r.WANSettings != w || len(r.Endpoints) != 1 || r.Endpoints[0] != (netguard.RemoteEndpoint{Address: w.CustomEndpoint, Mode: netguard.IPv4, Port: port, Label: "Custom"}) {
 				t.Fatal("custom endpoint missing", r)
 			}
 		} else if r.WANSettings != (store.WANSettings{}) || len(r.Endpoints) != 0 || bytes.Contains(b, []byte(w.CustomEndpoint)) {
@@ -61,6 +61,41 @@ func TestWANDiagnostics(t *testing.T) {
 	}
 	x.p.do("POST", "/wan/update", nil, nil, 404)
 	x.p.do("GET", "/wan/status", nil, nil, 404)
+}
+
+func TestWANOverlayDiagnostics(t *testing.T) {
+	x := setupPhone(t, false)
+	for _, addr := range []string{"100.64.1.5:44771", "[fd7a:115c:a1e0::42]:44771"} {
+		for _, allow := range []bool{true, false} {
+			w := store.WANSettings{Enabled: true, AllowOverlay: allow, CustomEndpoint: addr}
+			status, err := x.a.UpdateWAN(t.Context(), w)
+			must(t, err)
+			saved, err := x.s.db.WANSettings()
+			must(t, err)
+			local, err := x.a.WANStatus(t.Context())
+			must(t, err)
+			if saved != w || status.Settings != w || local.Settings != w {
+				t.Fatal("overlay gate changed saved settings", saved, status.Settings, local.Settings)
+			}
+			b, _ := x.p.do("GET", "/v1/diagnostics", nil, nil, 200)
+			var diag struct {
+				Remote remoteAccess `json:"remoteAccess"`
+			}
+			must(t, json.Unmarshal(b, &diag))
+			r := diag.Remote
+			if !r.Enabled || r.AllowOverlay != allow || r.Endpoints == nil {
+				t.Fatal("wrong phone policy", r)
+			}
+			if allow {
+				if r.CustomEndpoint != addr || len(r.Endpoints) != 1 || r.Endpoints[0].Address != addr || r.Endpoints[0].Mode != netguard.Overlay {
+					t.Fatal("missing overlay endpoint", r)
+				}
+			} else if r.CustomEndpoint != "" || len(r.Endpoints) != 0 || bytes.Contains(b, []byte(addr)) ||
+				len(status.Endpoints) != 0 || len(local.Endpoints) != 0 {
+				t.Fatal("disabled overlay advertised", r, status.Endpoints, local.Endpoints)
+			}
+		}
+	}
 }
 
 func TestWANPairingAndWildcardLoopbackDenied(t *testing.T) {

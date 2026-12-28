@@ -62,7 +62,7 @@ func allowsTCP(rule string, port uint16, exe string) bool {
 			allow = strings.EqualFold(v, "Allow")
 		case "protocol":
 			tcp = v == "6"
-		case "svc":
+		case "svc", "ra4", "ra6":
 			if v != "" && v != "*" {
 				return false
 			}
