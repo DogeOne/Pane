@@ -185,6 +185,8 @@
     <string name="quality_choice">Quality, %1$s</string>
     <string name="speed_choice">Playback speed, %1$s</string>
     <string name="scrub">Seek in video</string>
+    <string name="centered_timeline">Centered timeline</string>
+    <string name="full_bar">Full bar</string>
 
     <string name="favorites">Favorites</string>
     <string name="trash">Trash</string>
@@ -213,6 +215,12 @@
     <string name="create">Create</string>
     <string name="item_actions">File and folder actions</string>
     <string name="item_name">Name</string>
+    <string name="open_folder">Open</string>
+    <string name="search_in_folder">Search in folder</string>
+    <string name="copy_name">Copy name</string>
+    <string name="item_details">Details</string>
+    <string name="share_permissions">Share permissions</string>
+    <string name="invalid_folder_move">You can’t move a folder into itself or one of its subfolders.</string>
     <string name="favorite">Add to favorites</string>
     <string name="unfavorite">Remove from favorites</string>
     <string name="download_file">Download to phone</string>

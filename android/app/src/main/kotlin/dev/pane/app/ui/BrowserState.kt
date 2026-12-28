@@ -24,7 +24,7 @@ internal data class FolderSnapshot(
     fun restore(state: LanState, share: Share?, path: String) = state.copy(
         screen = if (share == null) Screen.SHARES else Screen.FOLDER,
         share = share, path = path, entries = entries, nextCursor = nextCursor, shares = shares,
-        query = null, pages = pages, selection = null, cursorStale = cursorStale,
+        query = null, searchOpen = false, pages = pages, selection = null, cursorStale = cursorStale,
         sortBy = sortBy, sortOrder = sortOrder, scroll = scroll, viewMode = viewMode, message = null, image = null
     )
 }
@@ -49,6 +49,13 @@ internal class FolderHistory(private val maxInactive: Int = 16) {
         val key = FolderKey(directory.shareId, directory.relativePath)
         val previous = snapshots[key] ?: return
         snapshots[key] = previous.copy(entries = emptyList(), nextCursor = null, invalidated = true)
+    }
+
+    fun forgetTree(directory: SharePath) {
+        snapshots.keys.removeAll { key ->
+            key.shareId == directory.shareId && (key.path == directory.relativePath ||
+                key.path.startsWith(directory.relativePath + "/"))
+        }
     }
 
     private fun trim(active: FolderKey) {

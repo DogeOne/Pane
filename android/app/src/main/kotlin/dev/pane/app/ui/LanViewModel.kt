@@ -495,7 +495,7 @@ internal class LanViewModel @JvmOverloads constructor(
         clearPreviews()
         state = state.copy(screen = Screen.SHARES, connection = Connection.VERIFIED, diagnostics = summary,
             pathMode = mode, activeEndpoint = client.activeEndpoint?.authority() ?: target?.authority(),
-            tab = HostTab.SHARES, favorites = favorites, trash = emptyList(), query = null,
+            tab = HostTab.SHARES, favorites = favorites, trash = emptyList(), query = null, searchOpen = false,
             shares = shares.sortedWith { a, b -> WindowsNaturalComparator.compareNames(a.id, b.id) },
             lastSyncUtc = sync, share = null, path = "", entries = emptyList(), nextCursor = null,
             scroll = if (state.screen == Screen.SHARES) state.scroll else ScrollMemory(),
@@ -854,17 +854,19 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
-    fun open(folder: Share, path: String = "", cursor: String? = null) {
+    fun open(folder: Share, path: String = "", cursor: String? = null, startSearch: Boolean = false) {
         if (state.busy || !state.available || folder !in state.shares) return
         if (!folder.browse) return note(UiMessage(R.string.share_denied))
         if (cursor == null) {
-            folders.visit(FolderKey(folder.id, path))?.let { snapshot ->
-                if (snapshot.invalidated) run {
-                    fetchFolder(it, folder, path, null, snapshot.sortBy, snapshot.sortOrder, restore = snapshot)
-                } else state = snapshot.restore(state, folder, path)
-                return
+            val snapshot = folders.visit(FolderKey(folder.id, path))
+            val search = startSearch && folder.search
+            if (snapshot != null && !snapshot.invalidated) {
+                state = snapshot.restore(state, folder, path).copy(searchOpen = search)
+            } else run {
+                fetchFolder(it, folder, path, null, snapshot?.sortBy ?: preferredSort,
+                    snapshot?.sortOrder ?: preferredOrder, restore = snapshot)
+                if (search) state = state.copy(searchOpen = true)
             }
-            loadFolder(folder, path, preferredSort, preferredOrder)
         } else if (folder == state.share && path == state.path && cursor == state.nextCursor) {
             more()
         }
@@ -900,6 +902,11 @@ internal class LanViewModel @JvmOverloads constructor(
             pages = if (cursor == null) loaded else before.pages + loaded,
             scroll = restore?.scroll ?: if (cursor != null) before.scroll else ScrollMemory())
         folders.save(state)
+    }
+
+    fun toggleSearch() {
+        if (state.busy || state.share?.search != true) return
+        if (state.query != null) back() else state = state.copy(searchOpen = !state.searchOpen)
     }
 
     fun search(text: String) {
@@ -971,9 +978,20 @@ internal class LanViewModel @JvmOverloads constructor(
         if (!state.busy) state = state.copy(selection = null, destination = null)
     }
 
+    fun openSelectedFolder(search: Boolean = false) {
+        val item = state.selection ?: return
+        val share = state.share ?: return
+        if (state.busy || !foreground || !state.available || !item.entry.directory ||
+            share.id != item.path.shareId || (search && !share.search)) return
+        dismissSelection()
+        // A recursive search result has already been resolved to its full path by actions().
+        open(share, item.path.relativePath, startSearch = search)
+    }
+
     fun pickDestination(operation: Organize) {
-        if (state.share?.organize == true && state.selection?.entry?.directory == false &&
-            operation in setOf(Organize.COPY, Organize.MOVE))
+        val item = state.selection ?: return
+        if (!state.busy && state.share?.organize == true &&
+            (operation == Organize.MOVE || (operation == Organize.COPY && !item.entry.directory)))
             state = state.copy(destination = Destination(operation), message = null)
     }
 
@@ -985,6 +1003,8 @@ internal class LanViewModel @JvmOverloads constructor(
             return
         }
         if (state.shares.none { it.id == path.shareId && it.organize && it.browse }) return
+        if (state.selection?.containsDestination(path) == true)
+            return note(UiMessage(R.string.invalid_folder_move))
         val cursor = if (more) picker.cursor ?: return else null
         run {
             val client = checkNotNull(api)
@@ -998,13 +1018,15 @@ internal class LanViewModel @JvmOverloads constructor(
     fun organize(operation: Organize, name: String) {
         if (state.busy || !state.available || state.share?.organize != true) return
         if (!validName(name)) return note(UiMessage(R.string.invalid_name))
-        val source = if (operation == Organize.MKDIR) null else state.selection?.takeUnless { it.entry.directory } ?: return
+        val source = if (operation == Organize.MKDIR) null else state.selection ?: return
+        if (operation == Organize.COPY && source?.entry?.directory == true) return
         val parent = when (operation) {
             Organize.MKDIR -> state.directory
             Organize.RENAME -> checkNotNull(source).path.parent
             else -> state.destination?.takeIf { it.operation == operation }?.folder ?: return
         }
         if (state.shares.none { it.id == parent.shareId && it.organize && it.browse }) return
+        if (source?.containsDestination(parent) == true) return note(UiMessage(R.string.invalid_folder_move))
         val destination = parent.child(name)
         if (source?.path == destination) return note(UiMessage(R.string.same_destination))
         dismissSelection()
@@ -1021,8 +1043,12 @@ internal class LanViewModel @JvmOverloads constructor(
             folders.invalidate(parent)
             if (source != null && operation != Organize.COPY) {
                 folders.invalidate(source.path.parent)
+                if (source.entry.directory) {
+                    folders.forgetTree(source.path)
+                    folders.forgetTree(destination)
+                }
                 withContext(Dispatchers.IO) {
-                    repo.relocateFavorite(id, source.path, destination)
+                    repo.relocateFavorite(id, source.path, destination, source.entry.directory)
                 }
                 reloadFavorites(repo)
             }
@@ -1077,7 +1103,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private suspend fun PaneLanApi.freshFile(item: Selection, canStat: Boolean): Entry {
         val live = if (canStat) request { stat(item.path.shareId, item.path.relativePath, it) }
             else findChild(item.path)
-        if (live.directory || live.version != item.entry.version || live.name != item.entry.name)
+        if (live.directory != item.entry.directory || live.version != item.entry.version || live.name != item.entry.name)
             throw MediaVersionMismatchException()
         if (live.fileId == item.entry.fileId) throw InvalidResponse("Expected a fresh file grant")
         return live
@@ -1452,6 +1478,8 @@ internal class LanViewModel @JvmOverloads constructor(
             }
             Screen.FOLDER -> if (state.query != null) {
                 open(checkNotNull(state.share), state.path)
+            } else if (state.searchOpen) {
+                state = state.copy(searchOpen = false)
             } else if (state.path.isEmpty()) {
                 showShares()
             } else open(checkNotNull(state.share), state.path.substringBeforeLast('/', ""))

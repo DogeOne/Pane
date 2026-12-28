@@ -48,6 +48,8 @@ import dev.pane.app.MainActivity
 import dev.pane.app.R
 import dev.pane.app.api.Quality
 import dev.pane.app.api.Track
+import dev.pane.app.data.PlayerPreferences
+import dev.pane.app.data.ScrubberMode
 import dev.pane.app.player.Movie
 import dev.pane.app.player.PlaybackController
 import dev.pane.app.player.SubtitleCue
@@ -71,6 +73,8 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
     val movie = controller.movie ?: return
     if (movie.audioOnly) return AudioPlayer(movie, player, vm::back)
     val duration = movie.duration
+    val preferences = remember(activity) { PlayerPreferences(activity) }
+    var scrubberMode by remember(preferences) { mutableStateOf(preferences.scrubberMode) }
     val window = activity.window
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val audio = remember { activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
@@ -251,7 +255,14 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                     .background(Brush.verticalGradient(listOf(scrim, Color.Transparent)))
                     .safeDrawingPadding().padding(8.dp, 6.dp, 8.dp, 24.dp), verticalAlignment = Alignment.CenterVertically) {
                     GlyphButton(Glyph.Back, R.string.back, click = vm::back)
-                    Text(movie.path.substringAfterLast('/'), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(movie.path.substringAfterLast('/'), Modifier.weight(1f).basicMarquee(), maxLines = 1)
+                    val fullBar = scrubberMode == ScrubberMode.FULL_BAR
+                    val switchLabel = if (fullBar) R.string.centered_timeline else R.string.full_bar
+                    GlyphButton(if (fullBar) Glyph.CenteredTimeline else Glyph.FullBar, switchLabel) {
+                        scrubberMode = if (fullBar) ScrubberMode.CENTERED_SCROLL else ScrubberMode.FULL_BAR
+                        preferences.scrubberMode = scrubberMode
+                        hint(activity.getString(switchLabel))
+                    }
                     GlyphButton(Glyph.Lock, R.string.lock_controls) { locked = true; visible = false }
                     GlyphButton(Glyph.Rotate, R.string.rotate_screen) {
                         activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -313,7 +324,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                         Choice(speedLabel(speed), speeds.map(::speedLabel), R.string.speed_choice, menu == Menu.SPEED,
                             { menu = if (it) Menu.SPEED else null; show() }) { player.setPlaybackSpeed(speeds[it]) }
                     }
-                    FilmstripScrubber(vm.sprite, position, duration, preview, { preview = it }, ::seek)
+                    FilmstripScrubber(vm.sprite, position, duration, preview, { preview = it }, ::seek, scrubberMode)
                 }
             }
             if (boostFrom != null) {
@@ -370,8 +381,10 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                         { menu = it }) { player.setPlaybackSpeed(speeds[it]) }
                 }
                 FileTypeIcon(FileKind.AUDIO, Modifier.widthIn(max = 280.dp).fillMaxWidth(.75f).aspectRatio(1f))
-                Text(movie.path.substringAfterLast('/'), textAlign = TextAlign.Center,
-                    style = MaterialTheme.typography.headlineSmall)
+                Row(Modifier.fillMaxWidth()) {
+                    Text(movie.path.substringAfterLast('/'), Modifier.weight(1f).basicMarquee(), maxLines = 1,
+                        textAlign = TextAlign.Center, style = MaterialTheme.typography.headlineSmall)
+                }
                 Column {
                     if (duration > 0) Slider((seek ?: position).toFloat(), { seek = it.toLong() },
                         valueRange = 0f..duration.toFloat(), onValueChangeFinished = {

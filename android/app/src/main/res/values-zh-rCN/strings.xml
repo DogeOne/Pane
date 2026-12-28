@@ -176,6 +176,8 @@
     <string name="quality_choice">画质，%1$s</string>
     <string name="speed_choice">播放速度，%1$s</string>
     <string name="scrub">拖动播放进度</string>
+    <string name="centered_timeline">居中进度</string>
+    <string name="full_bar">整条进度</string>
 
     <string name="favorites">收藏</string>
     <string name="trash">回收站</string>
@@ -204,6 +206,12 @@
     <string name="create">新建</string>
     <string name="item_actions">文件和文件夹操作</string>
     <string name="item_name">名称</string>
+    <string name="open_folder">打开文件夹</string>
+    <string name="search_in_folder">在此文件夹内搜索</string>
+    <string name="copy_name">复制名称</string>
+    <string name="item_details">属性详情</string>
+    <string name="share_permissions">共享权限</string>
+    <string name="invalid_folder_move">不能将文件夹移入其自身或子文件夹。</string>
     <string name="favorite">收藏</string>
     <string name="unfavorite">取消收藏</string>
     <string name="download_file">下载到手机</string>

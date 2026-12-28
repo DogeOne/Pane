@@ -67,17 +67,14 @@ private val SortBy.labelRes get() = when (this) {
             return
         }
     }
-    var search by remember(state.share, state.path, state.query) { mutableStateOf(state.query != null) }
+    val search = state.share?.search == true && (state.searchOpen || state.query != null)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (state.share != null && state.query == null) SortMenu(state, vm)
         Text(pluralStringResource(if (state.nextCursor != null) R.plurals.loaded_items else R.plurals.item_count, count, count),
             modifier = Modifier.padding(start = 8.dp).weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (state.share?.search == true) GlyphButton(if (search) Glyph.Close else Glyph.Search,
-            if (search) R.string.close_search else R.string.file_search, enabled = !state.busy) {
-            search = !search
-            if (!search && state.query != null) vm.back()
-        }
+            if (search) R.string.close_search else R.string.file_search, enabled = !state.busy, click = vm::toggleSearch)
         if (state.query == null && state.share?.let { it.upload || it.organize } == true)
             AddMenu(vm, pickDocument)
         GlyphButton(if (grid) Glyph.List else Glyph.Grid, if (grid) R.string.list_view else R.string.grid_view,

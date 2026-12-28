@@ -196,9 +196,17 @@ class PaneRepository internal constructor(
             }
         }
     fun unfavorite(host: String, share: String, path: String) = dao.removeFavorites(host, share, path)
-    @Synchronized internal fun relocateFavorite(host: String, from: SharePath, to: SharePath) =
+    @Synchronized internal fun relocateFavorite(host: String, from: SharePath, to: SharePath, directory: Boolean = false) =
         active(host) { _, _ ->
             transaction {
+                if (directory) {
+                    val prefix = from.relativePath + "/"
+                    favorites(host).filter { it.shareId == from.shareId && it.relativePath.startsWith(prefix) }.forEach {
+                        unfavorite(host, from.shareId, it.relativePath)
+                        val suffix = it.relativePath.removePrefix(from.relativePath)
+                        dao.save(it.copy(shareId = to.shareId, relativePath = to.relativePath + suffix))
+                    }
+                }
                 if (isFavorite(host, from.shareId, from.relativePath)) {
                     unfavorite(host, from.shareId, from.relativePath)
                     dao.save(FavoriteEntity(host, to.shareId, to.relativePath, to.relativePath.substringAfterLast('/'), now()))

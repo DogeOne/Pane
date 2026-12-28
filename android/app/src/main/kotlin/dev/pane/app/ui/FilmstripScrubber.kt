@@ -1,6 +1,9 @@
 package dev.pane.app.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -11,12 +14,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -25,7 +33,9 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.*
 import dev.pane.app.R
+import dev.pane.app.data.ScrubberMode
 import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -42,6 +52,25 @@ internal fun frameIndex(times: List<Long>, ms: Long): Int {
 internal fun frameRect(index: Int, columns: Int, width: Int, height: Int) =
     FrameRect(index % columns * width, index / columns * height, width, height)
 
+private val tileWidth = 44.dp
+
+internal fun centeredTrackWidthDp(durationMs: Long, viewportWidthDp: Float): Float {
+    val minutes = durationMs / 60_000f
+    val width = when {
+        minutes <= 5 -> 240f * minutes
+        minutes <= 30 -> 1200f + 120f * (minutes - 5)
+        minutes <= 180 -> 4200f + 60f * (minutes - 30)
+        else -> 13200f + 30f * (minutes - 180)
+    }
+    return maxOf(width, viewportWidthDp * .5f, 160f).coerceAtMost(24000f)
+}
+
+internal fun centeredDragTargetMs(startMs: Long, dx: Float, totalTrackPx: Float, durationMs: Long): Long {
+    if (durationMs <= 0) return 0
+    if (totalTrackPx <= 0) return startMs.coerceIn(0, durationMs)
+    return (startMs - dx.toDouble() / totalTrackPx * durationMs).roundToLong().coerceIn(0, durationMs)
+}
+
 private fun DrawScope.frame(sprite: Sprite, index: Int, x: Int, width: Int, fit: Boolean) {
     val rect = frameRect(index, sprite.columns, sprite.width, sprite.height)
     val ratioX = width.toFloat() / rect.width
@@ -56,21 +85,67 @@ private fun DrawScope.frame(sprite: Sprite, index: Int, x: Int, width: Int, fit:
     }
 }
 
+private fun DrawScope.centeredTrack(sprite: Sprite?, duration: Long, fraction: Float, total: Float, outline: Path) {
+    val centerX = size.width / 2f
+    val left = centerX - fraction * total
+    val right = left + total
+    val tile = tileWidth.toPx()
+    val first = ((-left).coerceAtLeast(0f) / tile).toInt()
+    val end = ceil(minOf(size.width - left, total) / tile).toInt()
+    outline.reset()
+    outline.addRoundRect(RoundRect(left, 0f, right, size.height, CornerRadius(9.dp.toPx())))
+    clipPath(outline) {
+        drawRect(Color(0xff48484c))
+        // Translate once to retain subpixel motion even when the movie advances only a few pixels per second.
+        translate(left = left) {
+            for (i in first until end) {
+                val x = i * tile
+                if (sprite != null) {
+                    val time = (duration * ((i + .5) * tile / total).coerceAtMost(1.0)).roundToLong()
+                    val start = x.roundToInt()
+                    frame(sprite, frameIndex(sprite.times, time), start, (x + tile).roundToInt() - start, false)
+                } else {
+                    for (tick in 0..3) {
+                        val at = x + tick * tile / 4
+                        val inset = size.height * if (tick == 0) .2f else .37f
+                        drawLine(Color.White.copy(.75f), Offset(at, inset), Offset(at, size.height - inset), 1.dp.toPx())
+                    }
+                }
+            }
+        }
+        drawRect(Color.Black.copy(.32f), Offset(centerX, 0f), Size(centerX, size.height))
+    }
+    val bar = 4.dp.toPx()
+    drawRoundRect(Color.White, Offset(centerX - bar / 2, 0f), Size(bar, size.height), CornerRadius(bar / 2))
+}
+
+@Composable private fun CenteredFilmstrip(sprite: Sprite?, duration: Long, fraction: Float, dragging: Boolean,
+                                          trackWidth: Dp, height: Dp) {
+    // Smooth the player's 200 ms position samples. Dragging and seeks take effect immediately.
+    val progress = remember(duration, dragging) { Animatable(fraction) }
+    if (!dragging) LaunchedEffect(fraction, duration, progress) {
+        if ((fraction - progress.value) * duration in 0f..1000f)
+            progress.animateTo(fraction, tween(200, easing = LinearEasing))
+        else progress.snapTo(fraction)
+    }
+    val outline = remember { Path() }
+    Canvas(Modifier.fillMaxWidth().height(height).clipToBounds()) {
+        centeredTrack(sprite, duration, if (dragging) fraction else progress.value, trackWidth.toPx(), outline)
+    }
+}
+
 @Composable internal fun FilmstripScrubber(
     sprite: Sprite?, position: Long, duration: Long, preview: Long?,
-    update: (Long?) -> Unit, seek: (Long) -> Unit
+    update: (Long?) -> Unit, seek: (Long) -> Unit, mode: ScrubberMode = ScrubberMode.FULL_BAR
 ) {
+    if (duration <= 0) return
+    val centered = mode == ScrubberMode.CENTERED_SCROLL
     val current = preview ?: position
     val fraction = (current.toDouble() / duration).toFloat().coerceIn(0f, 1f)
     val height by animateDpAsState(if (preview == null) 34.dp else 50.dp, label = "strip")
     val haptics = LocalHapticFeedback.current
     val index = if (preview != null && sprite != null) frameIndex(sprite.times, preview) else null
-    var previous by remember(sprite) { mutableStateOf<Int?>(null) }
-    LaunchedEffect(index) {
-        if (index != null && previous != null && previous != index)
-            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        previous = index
-    }
+    val latestPosition by rememberUpdatedState(position)
     val label = stringResource(R.string.scrub)
     val latestUpdate by rememberUpdatedState(update)
     val latestSeek by rememberUpdatedState(seek)
@@ -79,11 +154,14 @@ private fun DrawScope.frame(sprite: Sprite, index: Int, x: Int, width: Int, fit:
         stateDescription = stamp(current)
         progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
         setProgress { seek((duration.toDouble() * it.coerceIn(0f, 1f)).roundToLong()); true }
-    }.pointerInput(duration) {
+    }.pointerInput(duration, mode) {
         awaitEachGesture {
             val down = awaitFirstDown()
             down.consume()
-            fun target(x: Float) = (duration * (x.toDouble() / size.width).coerceIn(0.0, 1.0)).roundToLong()
+            val start = latestPosition
+            val trackPx = centeredTrackWidthDp(duration, size.width / density) * density
+            fun target(x: Float) = if (centered) centeredDragTargetMs(start, x - down.position.x, trackPx, duration)
+                else (duration * (x.toDouble() / size.width).coerceIn(0.0, 1.0)).roundToLong()
             latestUpdate(target(down.position.x))
             try {
                 while (true) {
@@ -100,29 +178,20 @@ private fun DrawScope.frame(sprite: Sprite, index: Int, x: Int, width: Int, fit:
             } finally { latestUpdate(null) }
         }
     }, contentAlignment = Alignment.CenterStart) {
-        val track = if (sprite != null) height else 7.dp
-        Canvas(Modifier.fillMaxWidth().height(track).clip(RoundedCornerShape(9.dp)).background(Color(0xff48484c))) {
-            val width = size.width
-            if (sprite == null) {
-                drawRect(Color.White, size = Size(width * fraction, size.height))
-            } else {
-                val count = (width / 42.dp.toPx()).roundToInt().coerceIn(1, sprite.times.size)
-                for (i in 0 until count) {
-                    val left = (i * width / count).roundToInt()
-                    val right = ((i + 1) * width / count).roundToInt()
-                    val sample = (i * sprite.times.lastIndex.toFloat() / (count - 1).coerceAtLeast(1)).roundToInt()
-                    frame(sprite, sample, left, right - left, false)
-                }
-                drawRect(Color.Black.copy(.32f), topLeft = Offset(width * fraction, 0f),
-                    size = Size(width * (1f - fraction), size.height))
-            }
+        val trackWidth = centeredTrackWidthDp(duration, maxWidth.value).dp
+        val crossing = if (centered && preview != null) (fraction * (trackWidth / tileWidth)).toInt() else index
+        var previous by remember(mode) { mutableStateOf<Int?>(null) }
+        LaunchedEffect(crossing) {
+            if (crossing != null && previous != null && previous != crossing)
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            previous = crossing
         }
-        Box(Modifier.offset(x = (maxWidth - 4.dp) * fraction)
-            .size(4.dp, if (sprite == null) 24.dp else height + 8.dp)
-            .shadow(4.dp, RoundedCornerShape(3.dp)).background(Color.White, RoundedCornerShape(3.dp)))
+        if (centered) CenteredFilmstrip(sprite, duration, fraction, preview != null, trackWidth, height)
+        else FullFilmstrip(sprite, height, fraction, maxWidth)
         if (preview != null) {
             val card = minOf(maxWidth, 176.dp)
-            val left = (maxWidth * fraction - card / 2).coerceIn(0.dp, maxWidth - card)
+            val left = if (centered) (maxWidth - card) / 2 else
+                (maxWidth * fraction - card / 2).coerceIn(0.dp, maxWidth - card)
             val shape = RoundedCornerShape(14.dp)
             Column(Modifier.align(Alignment.BottomStart).offset(x = left, y = (-66).dp)
                 .width(card).wrapContentHeight(Alignment.Bottom, unbounded = true).height(if (sprite == null) 32.dp else 126.dp)
@@ -137,4 +206,27 @@ private fun DrawScope.frame(sprite: Sprite, index: Int, x: Int, width: Int, fit:
             }
         }
     }
+}
+
+@Composable private fun FullFilmstrip(sprite: Sprite?, height: Dp, fraction: Float, maxWidth: Dp) {
+    val track = if (sprite != null) height else 7.dp
+    Canvas(Modifier.fillMaxWidth().height(track).clip(RoundedCornerShape(9.dp)).background(Color(0xff48484c))) {
+        val width = size.width
+        if (sprite == null) {
+            drawRect(Color.White, size = Size(width * fraction, size.height))
+        } else {
+            val count = (width / 42.dp.toPx()).roundToInt().coerceIn(1, sprite.times.size)
+            for (i in 0 until count) {
+                val left = (i * width / count).roundToInt()
+                val right = ((i + 1) * width / count).roundToInt()
+                val sample = (i * sprite.times.lastIndex.toFloat() / (count - 1).coerceAtLeast(1)).roundToInt()
+                frame(sprite, sample, left, right - left, false)
+            }
+            drawRect(Color.Black.copy(.32f), topLeft = Offset(width * fraction, 0f),
+                size = Size(width * (1f - fraction), size.height))
+        }
+    }
+    Box(Modifier.offset(x = (maxWidth - 4.dp) * fraction)
+        .size(4.dp, if (sprite == null) 24.dp else height + 8.dp)
+        .shadow(4.dp, RoundedCornerShape(3.dp)).background(Color.White, RoundedCornerShape(3.dp)))
 }

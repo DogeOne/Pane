@@ -186,6 +186,19 @@ class LocalizationTest {
         }
     }
 
+    @Test fun folderActionsAndTimelineModesAreLocalized() {
+        val en = localized(Locale.US)
+        val zh = localized(Locale.CHINESE)
+        val cn = localized(Locale.SIMPLIFIED_CHINESE)
+        listOf(R.string.open_folder, R.string.search_in_folder, R.string.copy_name, R.string.copy_path,
+            R.string.item_details, R.string.full_path, R.string.share_permissions, R.string.invalid_folder_move,
+            R.string.centered_timeline, R.string.full_bar).forEach { id ->
+            checkText(en, id, false)
+            checkText(zh, id, true)
+            assertEquals(zh.getString(id), cn.getString(id))
+        }
+    }
+
     @Test fun agentCenterUsesTheActiveLocaleForActionsStatusAndCountdown() {
         val en = localized(Locale.US)
         assertEquals("Queued", en.getString(R.string.agent_queued))

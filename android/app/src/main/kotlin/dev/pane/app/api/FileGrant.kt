@@ -20,7 +20,7 @@ internal class FileGrant(private var current: Entry, private val renew: (suspend
         currentCoroutineContext().ensureActive()
         val start = nowMs()
         val next = resolve()
-        if (next.directory || next.version != current.version || next.name != current.name)
+        if (next.directory != current.directory || next.version != current.version || next.name != current.name)
             throw MediaVersionMismatchException()
         if (next.fileId == current.fileId) throw InvalidResponse("Grant was not renewed")
         current = next
