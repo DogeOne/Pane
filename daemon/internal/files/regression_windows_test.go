@@ -111,27 +111,28 @@ func TestDirectoryMoveRefusesLateChild(t *testing.T) {
 	r, dir := fixture(t)
 	src, dst := Path("main", "folder"), Path("main", "moved")
 	must(t, r.Mkdir(device, src))
-	want(t, r.Move(device, src, dst), AccessDenied)
-	// Reproduce the old gap after an empty traversal on an open directory.
+	must(t, r.Mkdir(device, Path("main", "folder/inner")))
+	// A change below the top directory need not alter its own timestamps.
 	v := r.begin(device)
 	defer v.close()
 	o, err := v.target(src, organize, read|del, shareRead)
 	must(t, err)
 	d, err := v.destination(dst, organize)
 	must(t, err)
+	unchanged, closeWatch, err := o.watchTree()
+	must(t, err)
+	defer closeWatch()
 	snapshot, err := v.tree(o)
 	must(t, err)
-	if len(snapshot.entries) != 1 {
-		t.Fatal("expected empty directory")
+	if len(snapshot.entries) != 2 || !unchanged() {
+		t.Fatal("expected an unchanged tree")
 	}
-	late := filepath.Join(dir, "folder", "late")
+	late := filepath.Join(dir, "folder", "inner", "late")
 	data := []byte("must stay")
 	must(t, os.WriteFile(late, data, 0600))
 	must(t, v.stable()) // path and identity are still stable, membership is not
 	want(t, v.commit(func() error { return o.rename(d.parent, d.name) }), AccessDenied)
-	v.close()
-	want(t, r.Move(device, src, dst), AccessDenied)
-	want(t, r.Rename(device, src, dst), AccessDenied)
+	want(t, v.commit(func() error { return o.renameChecked(d.parent, d.name, unchanged) }), AccessDenied)
 	assertFile(t, late, data)
 	if _, err := os.Lstat(filepath.Join(dir, "moved")); !os.IsNotExist(err) {
 		t.Fatal("late child was moved")

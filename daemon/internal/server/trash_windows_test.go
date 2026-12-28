@@ -322,6 +322,73 @@ func TestTrashPagesAndOrganize(t *testing.T) {
 	}
 }
 
+func TestTrashDirectoryOrganize(t *testing.T) {
+	x := trashFixture(t)
+	root := x.share.Path
+	for _, folder := range []string{"clip", "clips", "archive"} {
+		must(t, os.MkdirAll(filepath.Join(root, folder, "sub"), 0700))
+		must(t, os.WriteFile(filepath.Join(root, folder, "sub", "file"), []byte(folder), 0600))
+	}
+	tag := x.tag(t, "clips/sub/file")
+	organize := func(op string, src any, to string, allowed bool) {
+		t.Helper()
+		dst := transfer.SharePath{ShareID: "movies", RelativePath: to}
+		b := binding(t, op, idempotency.Body{Target: dst, Arguments: map[string]any{"source": src}})
+		req := map[string]any{"kind": "organize", "source": src, "destination": dst, "binding": b}
+		if allowed {
+			x.checkReceipt(t, "files/organize", req, b)
+			return
+		}
+		var rejection files.Rejection
+		x.p.post("/v1/files/organize", "control", req, &rejection, 403, nil)
+		if rejection != files.Reject(files.AccessDenied) {
+			t.Fatal(rejection)
+		}
+		if _, err := os.Lstat(filepath.Join(root, to)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected destination %q: %v", to, err)
+		}
+	}
+	byID := func(rel string) any {
+		return map[string]string{"fileId": x.p.statFile(rel).FileID}
+	}
+	// A sibling with the same prefix is safe to relocate.
+	organize("rename", byID("clip"), "clean", true)
+	organize("move", byID("clean"), "archive/moved", true)
+	for _, old := range []string{"clip", "clean"} {
+		if _, err := os.Lstat(filepath.Join(root, old)); !os.IsNotExist(err) {
+			t.Fatalf("old directory %q: %v", old, err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(root, "archive", "moved", "sub", "file"))
+	must(t, err)
+	if string(data) != "clip" {
+		t.Fatal("nested file changed")
+	}
+
+	organize("rename", byID("clips"), "blocked", false)
+	organize("move", transfer.SharePath{ShareID: "movies", RelativePath: "CLIPS"}, "archive/blocked", false)
+	alias := x.share
+	alias.ID = "alias"
+	must(t, x.a.Call(t.Context(), "share/add", alias, nil))
+	organize("move", transfer.SharePath{ShareID: alias.ID, RelativePath: "clips"}, "archive/blocked", false)
+	if x.p.statFile(tag.RelativePath).Version != tag.Version {
+		t.Fatal("tagged file changed")
+	}
+	hidden := transfer.SharePath{ShareID: "movies", RelativePath: "clips/sub"}
+	if p := x.listFiles("browse", hidden, ""); len(p.Entries) != 0 {
+		t.Fatal("tagged file became visible", p)
+	}
+	// A tag remains active until restored or pruned, even if the PC has
+	// moved its parent away. Do not publish a tree beneath that old tag.
+	must(t, os.Rename(filepath.Join(root, "clips"), filepath.Join(root, "elsewhere")))
+	organize("move", byID("archive/moved"), "CLIPS", false)
+	tags, err := x.s.db.ListTrash()
+	must(t, err)
+	if len(tags) != 1 || tags[0] != tag {
+		t.Fatal("trash tag changed", tags)
+	}
+}
+
 func TestTrashAdminReview(t *testing.T) {
 	x := trashFixture(t)
 	path := filepath.Join(x.share.Path, "clip")
