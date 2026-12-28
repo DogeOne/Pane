@@ -241,7 +241,14 @@ func TestNativeWebView(t *testing.T) {
    clearInterval(testTimer);
    document.querySelector('.langs button[lang="zh-CN"]').click();
    if (document.querySelector('#title').textContent !== '概览') return;
+   if (document.querySelector('#trashCount').textContent !== '0' || !document.querySelector('#trashBadge').hidden) return;
+   const recycle = document.querySelector('#permissions input[name="recycle"]');
+   if (recycle.disabled || recycle.checked || recycle.nextSibling.textContent !== '标记回收（桌面端复核）') return;
+   document.querySelector('[data-go="trash"]').click();
+   if (document.querySelector('#title').textContent !== '回收站') return;
    document.querySelector('.langs button[lang="en"]').click();
+   if (document.querySelector('#title').textContent !== 'Trash' || recycle.nextSibling.textContent !== 'Tag for trash (PC review)') return;
+   document.querySelector('[data-tab="home"]').click();
    if (document.querySelector('#title').textContent !== 'Overview') return;
    document.querySelector('[data-tab="pair"]').click();
    document.querySelector('#qr').onload = () => {

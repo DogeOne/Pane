@@ -34,6 +34,7 @@ type request struct {
 	Hint        string            `json:"hint"`
 	Digest      string            `json:"digest"`
 	Target      string            `json:"target"`
+	IDs         []string          `json:"ids"`
 	Path        string            `json:"path"`
 	Permissions files.Permissions `json:"permissions"`
 }
@@ -70,6 +71,14 @@ func (c *Controller) handle(r request) (any, error) {
 		return nil, c.AddShare(r.Target, r.Path, r.Permissions)
 	case "remove":
 		return nil, c.RemoveShare(r.Target)
+	case "trash":
+		return c.ListTrash()
+	case "restoreTrash":
+		return nil, c.RestoreTrash(r.Target)
+	case "recycleTrash":
+		return c.RecycleTrash(r.IDs)
+	case "pruneTrash":
+		return c.PruneTrash()
 	case "devices":
 		return c.ListDevices()
 	case "revoke":

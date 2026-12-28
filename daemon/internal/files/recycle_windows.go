@@ -93,8 +93,8 @@ func (a treeInfo) matches(b treeInfo) bool {
 }
 
 // RecycleTarget is a sealed capability for the low-level Shell adapter.
-// Only isolated tests currently issue one. A live share cannot bind a path
-// across Shell execution.
+// Only a local review or an isolated test can issue one. A remote operation
+// cannot bind a live path across Shell execution.
 type RecycleTarget struct {
 	view      *view
 	item      object

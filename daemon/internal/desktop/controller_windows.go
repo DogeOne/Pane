@@ -198,6 +198,7 @@ type Status struct {
 	BusinessAddress   string               `json:"businessAddress"`
 	PairedDevices     int                  `json:"pairedDevices"`
 	ActiveShares      int                  `json:"activeShares"`
+	TrashCount        int                  `json:"trashCount"`
 	ActiveConnections int                  `json:"activeConnections"`
 	MDNS              bool                 `json:"mdns"`
 	PowerLeases       int                  `json:"powerLeases"`
@@ -266,7 +267,8 @@ func (c *Controller) AddShare(id, path string, perms files.Permissions) error {
 	if !crypto.ValidID(id) {
 		return errInvalidID
 	}
-	if perms.Recycle || perms == (files.Permissions{}) {
+	// Tagging needs a version obtained through another share operation.
+	if perms == (files.Permissions{}) || perms == (files.Permissions{Recycle: true}) {
 		return errPermissions
 	}
 	if !filepath.IsAbs(path) || strings.HasPrefix(path, `\\`) {
@@ -296,3 +298,29 @@ func (c *Controller) ListDevices() ([]store.Device, error) {
 	return list, err
 }
 func (c *Controller) RevokeDevice(id string) error { return c.call("revoke", admin.ID{ID: id}, nil) }
+
+func (c *Controller) ListTrash() ([]admin.AdminTrashItem, error) {
+	var items []admin.AdminTrashItem
+	err := c.call("trash/list", nil, &items)
+	return items, err
+}
+
+func (c *Controller) RestoreTrash(id string) error {
+	return c.call("trash/restore", admin.ID{ID: id}, nil)
+}
+
+func (c *Controller) PruneTrash() (admin.PruneResult, error) {
+	var result admin.PruneResult
+	err := c.call("trash/prune", nil, &result)
+	return result, err
+}
+
+func (c *Controller) RecycleTrash(ids []string) (admin.RecycleResult, error) {
+	var result admin.RecycleResult
+	// Shell review can take longer than an ordinary admin request, especially
+	// when protecting a large file. Use the admin client's longer deadline.
+	if len(ids) == 0 || c.client.Call(c.ctx, "trash/recycle-os", admin.RecycleRequest{IDs: ids}, &result) != nil {
+		return admin.RecycleResult{}, errAdmin
+	}
+	return result, nil
+}

@@ -68,6 +68,23 @@ func (s *Store) AddShare(c Share) error {
 	return err
 }
 
+func (s *Store) readShare(row interface{ Scan(...any) error }) (Share, error) {
+	var id, signature string
+	var raw []byte
+	if err := row.Scan(&id, &raw, &signature); err != nil {
+		return Share{}, err
+	}
+	c, err := crypto.DecodeWire[Share](raw)
+	if err != nil || id != c.ID || !crypto.Verify(s.identity.SPKI(), shareApproval(raw), signature) {
+		return Share{}, crypto.ErrProtection
+	}
+	return c, nil
+}
+
+func (s *Store) GetShare(id string) (Share, error) {
+	return s.readShare(s.db.QueryRow("SELECT share_id,config,approval FROM shares WHERE share_id=?", id))
+}
+
 func (s *Store) Shares() ([]Share, error) {
 	rows, err := s.db.Query("SELECT share_id,config,approval FROM shares ORDER BY share_id")
 	if err != nil {
@@ -76,14 +93,9 @@ func (s *Store) Shares() ([]Share, error) {
 	defer rows.Close()
 	var result []Share
 	for rows.Next() {
-		var id, signature string
-		var raw []byte
-		if err = rows.Scan(&id, &raw, &signature); err != nil {
+		c, err := s.readShare(rows)
+		if err != nil {
 			return nil, err
-		}
-		c, err := crypto.DecodeWire[Share](raw)
-		if err != nil || id != c.ID || !crypto.Verify(s.identity.SPKI(), shareApproval(raw), signature) {
-			return nil, crypto.ErrProtection
 		}
 		result = append(result, c)
 	}
@@ -105,6 +117,7 @@ func changedOne(r sql.Result, err error) error {
 }
 
 func (s *Store) RemoveShare(id string) error {
+	defer s.trash.invalidate()
 	return changedOne(s.db.Exec("DELETE FROM shares WHERE share_id=?", id))
 }
 

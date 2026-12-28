@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite"
 	"pane/daemon/internal/crypto"
 )
 
@@ -42,6 +41,14 @@ CREATE INDEX IF NOT EXISTS signal_expiry ON signal_replay(expires_at);
 CREATE TABLE IF NOT EXISTS shares (
     share_id TEXT PRIMARY KEY, config BLOB NOT NULL, approval TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS trash_tags (
+    id TEXT PRIMARY KEY, share_id TEXT NOT NULL, relative_path TEXT NOT NULL,
+    name TEXT NOT NULL, is_directory INTEGER NOT NULL, file_version_json TEXT NOT NULL,
+    tagged_by_device TEXT NOT NULL, tagged_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS trash_recent ON trash_tags(tagged_at DESC, id);
+CREATE TRIGGER IF NOT EXISTS clear_share_trash AFTER DELETE ON shares
+BEGIN DELETE FROM trash_tags WHERE share_id=OLD.share_id; END;
 CREATE TABLE IF NOT EXISTS playback_progress (
     device_id TEXT NOT NULL, share_id TEXT NOT NULL, relative_path TEXT NOT NULL,
     file_version_json BLOB NOT NULL, position_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
@@ -58,6 +65,7 @@ type Store struct {
 	localID      string
 	identity     *crypto.Identity
 	peerRevision atomic.Uint64
+	trash        trashIndex
 
 	mu   sync.Mutex
 	live map[string]map[*subscription]struct{}
@@ -117,6 +125,9 @@ func (s *Store) initialize(anchor trustAnchor) error {
 	}
 	defer tx.Rollback()
 	if _, err = tx.Exec(schema); err != nil {
+		return err
+	}
+	if err = migrateTrashPaths(tx); err != nil {
 		return err
 	}
 	var id string

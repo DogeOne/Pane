@@ -12,7 +12,7 @@ import (
 )
 
 func (r *Registry) Browse(ctx context.Context, device string, t Target) ([]Entry, error) {
-	entries, _, err := r.enumerate(ctx, device, t, "", nil, 0, 0, BrowseOrder{})
+	entries, _, err := r.enumerate(ctx, device, t, "", nil, 0, 0, BrowseOrder{}, nil)
 	return entries, err
 }
 
@@ -22,7 +22,7 @@ func (r *Registry) Search(ctx context.Context, device string, t Target, query st
 	if query == "" {
 		return nil, InvalidPath
 	}
-	entries, _, err := r.enumerate(ctx, device, t, strings.ToLower(query), nil, 0, 0, BrowseOrder{})
+	entries, _, err := r.enumerate(ctx, device, t, strings.ToLower(query), nil, 0, 0, BrowseOrder{}, nil)
 	return entries, err
 }
 
@@ -42,7 +42,7 @@ func (r *Registry) WalkSearch(ctx context.Context, device string, t Target, acce
 	if accept == nil {
 		return InvalidPath
 	}
-	_, _, err := r.enumerate(ctx, device, t, "", accept, 0, 0, BrowseOrder{})
+	_, _, err := r.enumerate(ctx, device, t, "", accept, 0, 0, BrowseOrder{}, nil)
 	return err
 }
 
@@ -56,13 +56,17 @@ func (r *Registry) ListPage(ctx context.Context, device string, t Target, query 
 // ListPageOrdered reports whether another page exists without granting an
 // extra ID. Only single-directory browsing orders the full set of children.
 func (r *Registry) ListPageOrdered(ctx context.Context, device string, t Target, query string, skip, limit int, order BrowseOrder) ([]Entry, bool, error) {
+	return r.ListVisiblePage(ctx, device, t, query, skip, limit, order, nil)
+}
+
+func (r *Registry) ListVisiblePage(ctx context.Context, device string, t Target, query string, skip, limit int, order BrowseOrder, trash *TrashPaths) ([]Entry, bool, error) {
 	if skip < 0 || limit <= 0 {
 		return nil, false, InvalidPath
 	}
-	return r.enumerate(ctx, device, t, strings.ToLower(query), nil, skip, limit, order)
+	return r.enumerate(ctx, device, t, strings.ToLower(query), nil, skip, limit, order, trash)
 }
 
-func (r *Registry) enumerate(ctx context.Context, device string, t Target, query string, accept func(string) error, skip, limit int, order BrowseOrder) ([]Entry, bool, error) {
+func (r *Registry) enumerate(ctx context.Context, device string, t Target, query string, accept func(string) error, skip, limit int, order BrowseOrder, trash *TrashPaths) ([]Entry, bool, error) {
 	v := r.begin(device)
 	defer v.close()
 	op := browse
@@ -91,6 +95,13 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 	}
 	if !o.dir() {
 		return nil, false, AccessDenied
+	}
+	var hidden map[string]bool
+	if trash != nil {
+		hidden = trash.byShare[o.owner.ShareID]
+		if hidden != nil && trash.Hidden(o.owner.ShareID, o.owner.relative(o.path)) {
+			return nil, false, nil
+		}
 	}
 	var children []browseChild
 	var out []Entry
@@ -124,6 +135,13 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 				if err != nil || !op.allowed(p) || actual != name {
 					child.Close()
 					continue
+				}
+				// Skip before sorting, cursor accounting, ID issuance and recursion.
+				if hidden != nil {
+					if _, tagged := hidden[strings.ToUpper(o.owner.relative(child.path))]; tagged {
+						child.Close()
+						continue
+					}
 				}
 				if op == browse {
 					children = append(children, order.child(child.state, actual))

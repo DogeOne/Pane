@@ -48,7 +48,17 @@
     expired:['二维码已过期，请重新生成。','This code expired. Generate a new one.'], error:['配对已中断，请重试。','Pairing interrupted. Try again.'],
     shareID:['共享 ID','Share ID'], path:['本地文件夹','Local folder'], pick:['选择文件夹','Pick Folder'], add:['添加共享','Add Share'],
     permissions:['允许手机执行的操作','Phone permissions'], browse:['浏览','Browse'], stat:['信息','Info'], preview:['预览','Preview'],
-    search:['搜索','Search'], download:['下载','Download'], upload:['上传','Upload'], organize:['整理','Organize'], recycle:['回收站（保护性禁用）','Recycle Bin (disabled for safety)'],
+    search:['搜索','Search'], download:['下载','Download'], upload:['上传','Upload'], organize:['整理','Organize'], recycle:['标记回收（桌面端复核）','Tag for trash (PC review)'],
+    trash:['回收站','Trash'], emptyTrash:['没有待复核的项目','No items to review'],
+    trashHelp:['手机标记的项目仍在原位置。还原后，手机可重新看到它们。只有在这台电脑上确认后，才会移入 Windows 回收站。','Tagged items stay in place. Restore makes them visible on phones again. Moving them to the Windows Recycle Bin requires confirmation on this PC.'],
+    file:['文件','File'], directory:['文件夹','Folder'], taggedAt:['标记时间','Tagged'], bytes:['字节','bytes'],
+    present:['原文件存在','Original present'], changed:['原文件已修改','Original modified'], missing:['原文件已不存在','Original missing'],
+    restoreTrash:['还原','Restore'], restored:['已还原，手机可重新浏览此项目。','Restored. Phones can browse this item again.'],
+    pruneTrash:['清理失效标签','Prune missing'], pruned:['已清理失效标签','Missing tags pruned'],
+    recycleOne:['移入系统回收站','Move to Recycle Bin'], recycleAll:['全部移入系统回收站','Move all to Recycle Bin'],
+    reviewDetail:['将移入原文件的当前版本及文件夹内的所有内容。原文件已不存在时只清理标签，无法安全移动时保留标签。','Windows will move the current version and all folder contents to the Recycle Bin. Missing items lose their tags. Items that cannot be moved safely keep theirs.'],
+    reviewCount:['待复核项目','Items to review'], modifiedCount:['已修改','Modified'], recycled:['已移入系统回收站','Moved to Recycle Bin'],
+    failed:['未能移动，已保留标签','Could not move, tags kept'], working:['正在处理…','Working…'],
     overlap:['目录重叠时，重叠部分按最严格的权限执行。','Overlapping folders use the strictest permissions.'],
     emptyShares:['尚未共享任何目录','No shared folders yet'], emptyDevices:['尚未配对手机','No phones paired yet'],
     remove:['移除','Remove'], removeDetail:['手机将立即失去此共享的访问权限。电脑上的文件会保留。','Phones will lose access to this share. Files on this PC will stay in place.'],
@@ -57,7 +67,7 @@
     pairedAt:['配对时间','Paired'], added:['已添加共享目录','Share added'], removed:['已移除共享','Share removed'],
     invalidID:['共享 ID 只能包含 1 到 128 个英文字母、数字、下划线或短横线。','Use 1–128 letters (A–Z), digits, underscores or hyphens for the share ID.'],
     invalidRoot:['请选择可访问的本地目录。专用数据目录、链接和网络路径不可共享。','Choose an accessible local folder outside private data. Links and network paths are blocked.'],
-    invalidPermissions:['请至少选择一项可用权限。','Select at least one available permission.'], duplicateID:['共享 ID 已存在，请换一个。','This share ID already exists. Choose another.'],
+    invalidPermissions:['请至少选择一项标记回收以外的权限。','Select at least one permission besides tagging for trash.'], duplicateID:['共享 ID 已存在，请换一个。','This share ID already exists. Choose another.'],
     pairFailed:['无法创建或确认配对，请重新生成二维码。','Pairing failed. Generate a new QR code.'],
     stalePair:['核对码已失效，请重试。','That comparison is no longer valid. Try again.'],
     invalidHint:['请输入私有 IP 地址和端口，或留空自动检测。','Enter a private IP address and port or leave blank for automatic detection.'],
@@ -77,13 +87,13 @@
   permissions.forEach((name, i) => {
     const label = node('label'), box = node('input'), caption = node('span');
     caption.dataset.t = name;
-    Object.assign(box, {type:'checkbox', name, checked:i < 3, disabled:name === 'recycle'});
+    Object.assign(box, {type:'checkbox', name, checked:i < 3});
     label.append(box, caption);
     $('permissions').append(label);
   });
   let toastTimer;
-  function notice(name) {
-    set('toast', t(name));
+  function notice(name, detail = '') {
+    set('toast', t(name) + detail);
     $('toast').hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4000);
@@ -108,7 +118,8 @@
     finally { area.remove(); }
   }
 
-  let tab = 'home', status, connected, shares, devices;
+  let tab = 'home', status, connected, shares, devices, trash;
+  let trashBusy = false;
   let state = {state:'idle'}, invite, polling = false, refreshing = false, refreshAgain = false;
   function navigate(next) {
     tab = next;
@@ -142,6 +153,9 @@
     $('copyAddress').disabled = !s.lanHint;
     set('shareCount', s.activeShares);
     set('deviceCount', s.pairedDevices);
+    set('trashCount', s.trashCount);
+    set('trashBadge', s.trashCount);
+    $('trashBadge').hidden = !s.trashCount;
     set('ips', s.lan.join('\n') || t('noLAN'));
     set('ports', s.mtlsPort + ' / ' + s.pairPort);
     set('connections', s.activeConnections);
@@ -218,10 +232,10 @@
       finally { deciding = false; await poll(); }
     });
   }
-  function confirmAction(method, target) {
+  function confirmAction(method, target, detail = method + 'Detail') {
     set('confirmTitle', t(method));
     set('confirmTarget', target);
-    set('confirmDetail', t(method + 'Detail'));
+    set('confirmDetail', t(detail));
     set('yes', t(method));
     const dialog = $('confirm');
     dialog.returnValue = 'cancel';
@@ -270,6 +284,78 @@
   function renderLists() {
     renderList($('shareList'), shares, true);
     renderList($('deviceList'), devices, false);
+    renderTrash();
+  }
+
+  function trashControls() {
+    $('recycleAll').disabled = trashBusy || !trash?.length;
+    $('pruneTrash').disabled = trashBusy || !trash?.some(item => item.fullPath && !item.exists);
+    all('#trashList button').forEach(b => { b.disabled = trashBusy; });
+    $('trashList').setAttribute('aria-busy', String(trashBusy));
+  }
+  async function trashAction(fn) {
+    if (trashBusy) return;
+    trashBusy = true;
+    trashControls();
+    try { await fn(); }
+    catch (err) { notice(err); }
+    finally {
+      trashBusy = false;
+      trashControls();
+      refresh();
+    }
+  }
+  async function recycleItems(items, bulk) {
+    const changed = items.filter(x => x.exists && !x.versionMatches).length;
+    const target = bulk ? t('reviewCount') + ' ' + items.length : items[0].fullPath || items[0].relativePath;
+    const summary = target + (changed ? ' · ' + t('modifiedCount') + ' ' + changed : '');
+    if (!await confirmAction(bulk ? 'recycleAll' : 'recycleOne', summary, 'reviewDetail')) return;
+    notice('working');
+    // Freeze the confirmed IDs and keep each bridge message under 64 KiB.
+    let moved = 0, missing = 0, failed = 0;
+    for (let i = 0; i < items.length; i += 256) {
+      const ids = items.slice(i, i + 256).map(item => item.id);
+      const result = await call('recycleTrash', {ids});
+      moved += result.recycled.length;
+      missing += result.missing.length;
+      failed += result.failed.length;
+    }
+    notice('recycled', ' ' + moved + ' · ' + t('pruned') + ' ' + missing +
+      (failed ? ' · ' + t('failed') + ' ' + failed : ''));
+  }
+  $('recycleAll').onclick = event => {
+    if (event.isTrusted && trash?.length) trashAction(() => recycleItems(trash, true));
+  };
+  $('pruneTrash').onclick = () => trashAction(async () => {
+    const result = await call('pruneTrash');
+    notice('pruned', ' ' + result.pruned);
+  });
+  function renderTrash() {
+    if (!trash) return;
+    const content = document.createDocumentFragment();
+    if (!trash.length) content.append(node('article', t('emptyTrash'), 'empty'));
+    for (const item of trash) {
+      const card = node('article'), info = node('div'), title = node('h2');
+      const state = !item.fullPath ? 'unavailable' : !item.exists ? 'missing' : item.versionMatches ? 'present' : 'changed';
+      const badge = item.exists ? state : 'off';
+      title.append(node('bdi', item.name), node('span', t(state), 'badge ' + badge));
+      const path = node('code', item.shareId + ' / ' + item.relativePath);
+      path.title = item.fullPath;
+      const type = item.isDirectory ? t('directory') : t('file') + ' · ' + BigInt(item.fileVersion.size).toLocaleString(lang) + ' ' + t('bytes');
+      info.append(title, path, node('p', type + ' · ' + t('taggedAt') + ' ' + new Date(item.taggedAt).toLocaleString(lang)));
+      const actions = node('div', null, 'row'), restore = node('button', t('restoreTrash'));
+      restore.onclick = () => trashAction(async () => {
+        await call('restoreTrash', {target:item.id});
+        notice('restored');
+      });
+      const move = node('button', t('recycleOne'), 'danger');
+      move.onclick = event => { if (event.isTrusted) trashAction(() => recycleItems([item], false)); };
+      actions.append(restore, move);
+      card.append(info, actions);
+      content.append(card);
+    }
+    $('trashList').replaceChildren(content);
+    trashControls();
   }
   action($('pick'), async () => {
     const selected = await call('pick');
@@ -298,7 +384,13 @@
     try {
       status = await call('status');
       connected = true;
-      if (tab === 'shares' || tab === 'devices') {
+      if (tab === 'trash') {
+        const items = await call('trash');
+        if (JSON.stringify(trash) !== JSON.stringify(items)) {
+          trash = items;
+          renderTrash();
+        }
+      } else if (tab === 'shares' || tab === 'devices') {
         const current = tab;
         const items = await call(current);
         if (JSON.stringify(current === 'shares' ? shares : devices) !== JSON.stringify(items)) {
@@ -318,6 +410,6 @@
   navigate('home');
   send('ready');
   setInterval(() => { countdown(); poll(); }, 500);
-  setInterval(() => { if (!document.hidden && !$('confirm').open) refresh(); }, 4000);
+  setInterval(() => { if (!document.hidden && !$('confirm').open && !trashBusy) refresh(); }, 4000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 })();

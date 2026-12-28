@@ -6,7 +6,6 @@ import (
 	"errors"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -518,7 +517,7 @@ func (v *view) entry(s *share, n state) (Entry, error) {
 	r := v.registry
 	id := rand.Text()
 	_, name := split(n.path)
-	rel := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(n.path, s.root.path), `\`))
+	rel := s.relative(n.path)
 	if rel == "" {
 		// Never disclose the host name or return a reserved DOS name.
 		name = "share-" + s.ShareID

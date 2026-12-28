@@ -34,6 +34,20 @@ func (s *Server) status(path any) (map[string]any, error) {
 	}, nil
 }
 
+// Keep the global review count out of the phone diagnostics response.
+func (s *Server) adminStatus() (map[string]any, error) {
+	status, err := s.status(nil)
+	if err != nil {
+		return nil, err
+	}
+	paths, err := s.db.TrashPaths()
+	if err != nil {
+		return nil, err
+	}
+	status["trashCount"] = paths.Count()
+	return status, nil
+}
+
 func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	var err error
 	var result any = struct{}{}
@@ -46,7 +60,7 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			switch r.URL.Path {
 			case "/status":
-				result, err = s.status(nil)
+				result, err = s.adminStatus()
 			case "/devices":
 				result, err = s.db.Devices()
 			case "/share/list":
@@ -58,6 +72,24 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 				}
 				result = shares
 			}
+		}
+	case "/trash/list", "/trash/prune":
+		if _, err = admin.Read[struct{}](r); err == nil {
+			var pruned int
+			result, pruned, err = s.reviewTrash(r.Context(), "", r.URL.Path == "/trash/prune")
+			if r.URL.Path == "/trash/prune" {
+				result = admin.PruneResult{Pruned: pruned}
+			}
+		}
+	case "/trash/restore":
+		var req admin.ID
+		if req, err = admin.Read[admin.ID](r); err == nil {
+			err = s.restoreTrash("", req.ID)
+		}
+	case "/trash/recycle-os":
+		var req admin.RecycleRequest
+		if req, err = admin.Read[admin.RecycleRequest](r); err == nil {
+			result, err = s.recycleTrash(r.Context(), req.IDs)
 		}
 	case "/share/add":
 		var req admin.Share
