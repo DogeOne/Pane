@@ -123,6 +123,28 @@ func (r *Registry) add(id, host string, p Permissions, grant string, check func(
 	return nil
 }
 
+// UpdatePermissions publishes a new policy only after persistence succeeds.
+// Existing views hold pointers to the old policy and read it without r.mu.
+func (r *Registry) UpdatePermissions(id string, p Permissions, persist func() error) error {
+	r.mu.Lock()
+	current := r.shares[id]
+	if id == "" || current == nil {
+		r.mu.Unlock()
+		return AccessDenied
+	}
+	if persist != nil {
+		if err := persist(); err != nil {
+			r.mu.Unlock()
+			return err
+		}
+	}
+	s := *current // retain the root pin and grant across policy snapshots
+	s.Permissions = p
+	r.shares[id] = &s
+	r.changed(s.root.path, "")
+	return nil
+}
+
 func (r *Registry) Remove(id string) error {
 	if id == "" {
 		return AccessDenied

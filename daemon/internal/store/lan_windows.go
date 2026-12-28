@@ -85,6 +85,35 @@ func (s *Store) GetShare(id string) (Share, error) {
 	return s.readShare(s.db.QueryRow("SELECT share_id,config,approval FROM shares WHERE share_id=?", id))
 }
 
+// UpdateSharePermissions verifies and re-signs the same grant in one transaction.
+// Replacing the row would fire the share removal triggers and discard history.
+func (s *Store) UpdateSharePermissions(id string, perms files.Permissions) (Share, error) {
+	if perms == (files.Permissions{}) {
+		return Share{}, files.AccessDenied
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Share{}, err
+	}
+	defer tx.Rollback()
+	c, err := s.readShare(tx.QueryRow("SELECT share_id,config,approval FROM shares WHERE share_id=?", id))
+	if err != nil {
+		return Share{}, err
+	}
+	c.Permissions = perms
+	raw, err := crypto.Canonical(c)
+	if err != nil {
+		return Share{}, err
+	}
+	if err = changedOne(tx.Exec("UPDATE shares SET config=?,approval=? WHERE share_id=?", raw, s.identity.Sign(shareApproval(raw)), id)); err != nil {
+		return Share{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Share{}, err
+	}
+	return c, nil
+}
+
 func (s *Store) Shares() ([]Share, error) {
 	rows, err := s.db.Query("SELECT share_id,config,approval FROM shares ORDER BY share_id")
 	if err != nil {

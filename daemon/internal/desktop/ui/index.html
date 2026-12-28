@@ -139,6 +139,19 @@
   <div id="trashList" class="list"></div>
 </section>
 </main>
+<dialog id="shareEditor" aria-labelledby="editTitle" aria-describedby="editPath">
+  <form id="editForm">
+    <h2 id="editTitle" data-t="editPermissions"></h2>
+    <strong id="editShareID"></strong><code id="editPath"></code>
+    <fieldset id="editPermissions"><legend data-t="permissions"></legend></fieldset>
+    <p data-t="overlap"></p>
+    <p id="editError" role="alert"></p>
+    <div class="row">
+      <button type="button" id="cancelEdit" data-t="cancel"></button>
+      <button class="primary" id="saveEdit" data-t="save" disabled></button>
+    </div>
+  </form>
+</dialog>
 <dialog id="confirm">
   <form method="dialog">
     <h2 id="confirmTitle"></h2><code id="confirmTarget"></code><p id="confirmDetail"></p>

@@ -112,6 +112,14 @@ input[type=checkbox] { width:15px; height:15px; margin:0; accent-color:#006b59 }
 .foot { justify-content:space-between }
 .foot p { max-width:68% }
 #shareList { margin-top:18px }
+#shareList article { flex-wrap:wrap }
+#shareList article>div { flex-basis:220px }
+#shareEditor { width:min(510px,92vw); overflow-wrap:anywhere }
+#editShareID { display:block; margin-top:16px }
+#editPath { margin-top:3px; color:var(--muted); unicode-bidi:plaintext }
+#editPermissions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+#editPermissions input { flex:none }
+#editError:not(:empty) { color:var(--red); margin-top:10px }
 #trashBadge { margin-left:auto; padding:1px 8px; border-radius:12px; background:var(--soft); font-size:12px; color:var(--teal) }
 nav button[aria-current=page] #trashBadge { background:var(--surface) }
 .trash-tools { margin:16px 0; justify-content:end; flex-wrap:wrap }

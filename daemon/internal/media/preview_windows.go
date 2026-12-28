@@ -85,7 +85,10 @@ func (p *Peer) preview(parent context.Context, ref Source, width, count int, cac
 
 	key := previewKey{reader.Version(), reader.ChangeTime(), width, count}
 	result, hit := cache.get(key)
-	if !hit {
+	if !hit && count == 0 && zipHeader(reader) {
+		// Keep archives on the verified pin, including unsupported ZIPs.
+		result, err = apkThumbnail(reader, key.version.Size, width)
+	} else if !hit {
 		// Expiry and policy changes also terminate tools blocked in a decoder,
 		// even when it is not currently requesting bytes over HTTP.
 		work, cancel := context.WithCancel(ctx)

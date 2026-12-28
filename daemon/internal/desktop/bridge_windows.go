@@ -69,6 +69,8 @@ func (c *Controller) handle(r request) (any, error) {
 		return c.ListShares()
 	case "add":
 		return nil, c.AddShare(r.Target, r.Path, r.Permissions)
+	case "share.update":
+		return nil, c.UpdateShare(r.Target, r.Permissions)
 	case "remove":
 		return nil, c.RemoveShare(r.Target)
 	case "trash":

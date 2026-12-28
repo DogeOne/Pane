@@ -18,6 +18,7 @@ import (
 	qr "github.com/skip2/go-qrcode"
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/files"
 	"pane/daemon/internal/pairing"
 )
 
@@ -25,6 +26,7 @@ const usage = `panectl [--data-dir DIR] status | devices | revoke DEVICE
 panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT]
 panectl [--data-dir DIR] share list | remove SHARE
 panectl [--data-dir DIR] share add SHARE PATH [--browse --search --stat --preview --download --upload --organize --recycle]
+panectl [--data-dir DIR] share update SHARE [--browse --search --stat --preview --download --upload --organize --recycle]
 panectl [--data-dir DIR] trash list | restore ID | recycle ID | prune
 --recycle allows phone tags. Only trash recycle ID moves an item to the Windows Recycle Bin.
 Only named permissions are enabled. Pairing requires confirmation after comparing the six digits.`
@@ -74,25 +76,37 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		case cmd == "share/list" && len(args) == 2:
 		case cmd == "share/remove" && len(args) == 3:
 			body = admin.ID{ID: args[2]}
-		case cmd == "share/add" && len(args) >= 4:
-			path, err := filepath.Abs(args[3])
-			if args[3] == "" || err != nil {
-				return errors.New("invalid share path")
+		case cmd == "share/add" && len(args) >= 4, cmd == "share/update" && len(args) >= 3:
+			flags := args[3:]
+			var path string
+			if cmd == "share/add" {
+				var err error
+				path, err = filepath.Abs(args[3])
+				if args[3] == "" || err != nil {
+					return errors.New("invalid share path")
+				}
+				flags = args[4:]
 			}
-			req := admin.Share{ID: args[2], Path: path}
-			p := &req.Permissions
+			var p files.Permissions
 			f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 			f.SetOutput(out)
 			for name, field := range map[string]*bool{"browse": &p.Browse, "stat": &p.Stat, "search": &p.Search, "preview": &p.Preview, "upload": &p.Upload, "download": &p.Download, "organize": &p.Organize, "recycle": &p.Recycle} {
 				f.BoolVar(field, name, false, "enable "+name)
 			}
-			if err := f.Parse(args[4:]); err != nil {
+			if err := f.Parse(flags); err != nil {
 				return err
 			}
 			if f.NArg() != 0 {
 				return errors.New(usage)
 			}
-			body = req
+			if cmd == "share/update" {
+				if p == (files.Permissions{}) {
+					return errors.New("select at least one share permission")
+				}
+				body = admin.ShareUpdate{ID: args[2], Permissions: p}
+			} else {
+				body = admin.Share{ID: args[2], Path: path, Permissions: p}
+			}
 		default:
 			return errors.New(usage)
 		}
@@ -106,6 +120,14 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	defer c.Close()
 	if cmd == "pair" {
 		return pair(ctx, c, args[1:], in, out)
+	}
+	if req, ok := body.(admin.ShareUpdateRequest); ok {
+		// Keep the local grant and root identity out of command output.
+		if _, err = c.UpdateShare(ctx, req); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, "{}")
+		return err
 	}
 	var result jsontext.Value
 	if err = c.Call(ctx, cmd, body, &result); err != nil {
