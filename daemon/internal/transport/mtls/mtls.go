@@ -92,6 +92,15 @@ type connection struct {
 	net.Conn
 	binding Binding
 	release func()
+	life    context.Context
+	cancel  context.CancelFunc
+}
+
+// Link is the lifetime of the authenticated socket, shared by all its
+// streams. A request's own context ends too soon for playback sessions.
+func Link(ctx context.Context) (net.Conn, context.Context) {
+	c := ctx.Value(connKey{}).(*connection)
+	return c.Conn, c.life
 }
 
 func (l listener) Accept() (net.Conn, error) {
@@ -100,6 +109,7 @@ func (l listener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 	conn := &connection{Conn: raw}
+	conn.life, conn.cancel = context.WithCancel(context.Background())
 	cfg := l.server.http.TLSConfig.Clone()
 	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
 		spki, err := leafSPKI(cs)
@@ -139,14 +149,17 @@ func NewServer(db *store.Store, handler http.Handler) (*Server, error) {
 			NextProtos: []string{"h2"}, SessionTicketsDisabled: true,
 			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert() },
 		},
-		Protocols: protocols, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		Protocols: protocols, HTTP2: &http.HTTP2Config{MaxConcurrentStreams: 32},
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10,
 		ErrorLog: log.New(io.Discard, "", 0), // net/http's handshake log includes private addresses.
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			return context.WithValue(ctx, connKey{}, c.(*tls.Conn).NetConn().(*connection))
 		},
 		ConnState: func(c net.Conn, state http.ConnState) {
 			if state == http.StateClosed || state == http.StateHijacked {
-				if release := c.(*tls.Conn).NetConn().(*connection).release; release != nil {
+				conn := c.(*tls.Conn).NetConn().(*connection)
+				conn.cancel()
+				if release := conn.release; release != nil {
 					release()
 				}
 			}

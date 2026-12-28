@@ -13,14 +13,14 @@ import (
 
 const seekDelay = 65 * time.Millisecond
 
-// Supersession invalidates a request without retiring its source grant.
+// A superseded probe can hand its grant to a start using the same file ID.
 var errSuperseded = fmt.Errorf("newer playback accepted: %w", ErrClosed)
 
 type pendingStart struct {
-	playbackID, requestID string
-	order                 uint64
-	stop                  context.CancelCauseFunc
-	done                  chan struct{}
+	playbackID, requestID, fileID string
+	order                         uint64
+	stop                          context.CancelCauseFunc
+	done                          chan struct{}
 }
 
 type session struct {
@@ -36,7 +36,6 @@ type session struct {
 	// published session. Accept additional seeks from it until publication.
 	seekingFrom string
 	info        Info
-	terminal    bool // guarded by Peer.mu
 
 	// Producer fields. A published init/playlist commits the encoder choice.
 	src        *source
@@ -64,6 +63,14 @@ func (p *Peer) lookup(playbackID, id string) *session {
 	return nil
 }
 
+// SourceID lets the transport invalidate queued segment responses by grant.
+func (p *Peer) SourceID(playbackID, id string) string {
+	if s := p.lookup(playbackID, id); s != nil {
+		return s.req.FileID
+	}
+	return ""
+}
+
 func (p *Peer) Stop(playbackID string) {
 	p.mu.Lock()
 	var pending []*pendingStart
@@ -75,7 +82,6 @@ func (p *Peer) Stop(playbackID string) {
 	}
 	s := p.sessions[playbackID]
 	if s != nil {
-		s.terminal = true
 		s.cancel(ErrClosed)
 	}
 	p.mu.Unlock()
@@ -85,6 +91,20 @@ func (p *Peer) Stop(playbackID string) {
 	for _, prep := range pending {
 		<-prep.done
 	}
+}
+
+// StopSession cannot stop a newer playback even when requests race.
+func (p *Peer) StopSession(playbackID, id string) error {
+	p.mu.Lock()
+	s := p.sessions[playbackID]
+	if s == nil || s.id != id {
+		p.mu.Unlock()
+		return ErrClosed
+	}
+	s.cancel(ErrClosed)
+	p.mu.Unlock()
+	<-s.done
+	return nil
 }
 
 // Mode is local state for the controller. The v1 segment schema has no
@@ -100,20 +120,20 @@ func (p *Peer) Mode(playbackID, sessionID string) (string, error) {
 	return "transcode", nil
 }
 
-func (p *Peer) start(ctx context.Context, playbackID, requestID string, req StartPlayback) (any, error) {
+func (p *Peer) start(ctx context.Context, playbackID, requestID string, req StartPlayback) (any, func(), error) {
 	if !crypto.ValidID(playbackID) || !validQuality(req.Quality) {
-		return nil, crypto.ErrWire
+		return nil, nil, crypto.ErrWire
 	}
 	p.mu.Lock()
 	old := p.sessions[playbackID]
 	if old == nil && len(p.engine.slots) == cap(p.engine.slots) {
 		p.mu.Unlock()
-		return nil, ErrBusy
+		return nil, nil, ErrBusy
 	}
 	p.startOrder++
 	order := p.startOrder
 	ctx, stop := context.WithCancelCause(ctx)
-	prep := &pendingStart{playbackID: playbackID, requestID: requestID, order: order, stop: stop, done: make(chan struct{})}
+	prep := &pendingStart{playbackID: playbackID, requestID: requestID, fileID: req.FileID, order: order, stop: stop, done: make(chan struct{})}
 	p.preparing[prep] = struct{}{}
 	p.mu.Unlock()
 	defer func() {
@@ -128,7 +148,7 @@ func (p *Peer) start(ctx context.Context, playbackID, requestID string, req Star
 	// debounce. Metadata is immutable and only reused on the very same pin.
 	src, err := p.pin(ctx, req.Source)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var info Info
 	if old != nil && old.src == src && old.req.Source == req.Source {
@@ -137,12 +157,12 @@ func (p *Peer) start(ctx context.Context, playbackID, requestID string, req Star
 		probeCtx, cancel := context.WithTimeout(ctx, min(15*time.Second, p.engine.config.IdleTimeout))
 		info, err = p.engine.inspect(probeCtx, src)
 		// The probe may have timed out while the parent request is live.
-		// A superseded preparation hands its grant to the replacement.
+		// Only a same-grant replacement inherits a superseded probe.
 		cause := context.Cause(probeCtx)
 		cancel()
 		if cause != nil {
 			p.unpin(src, cause != errSuperseded)
-			return nil, cause
+			return nil, nil, cause
 		}
 	}
 	if err == nil && (req.Target < 0 || req.Target >= info.DurationMs) {
@@ -153,7 +173,7 @@ func (p *Peer) start(ctx context.Context, playbackID, requestID string, req Star
 	}
 	if err != nil {
 		p.unpin(src, context.Cause(ctx) == ErrClosed)
-		return nil, err
+		return nil, nil, err
 	}
 	p.mu.Lock()
 	return p.replace(ctx, playbackID, requestID, req, "", src, info, order)
@@ -161,22 +181,26 @@ func (p *Peer) start(ctx context.Context, playbackID, requestID string, req Star
 
 // replace takes ownership of one source reference. It requires p.mu and
 // drops it after installing the successor.
-func (p *Peer) replace(ctx context.Context, playbackID, requestID string, req StartPlayback, from string, src *source, info Info, order uint64) (any, error) {
+func (p *Peer) replace(ctx context.Context, playbackID, requestID string, req StartPlayback, from string, src *source, info Info, order uint64) (any, func(), error) {
 	old := p.sessions[playbackID]
 	if p.ctx.Err() != nil || ctx.Err() != nil || order < p.latestOrder[playbackID] {
 		p.mu.Unlock()
 		p.unpin(src, context.Cause(ctx) == ErrClosed)
 		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
+			return nil, nil, context.Cause(ctx)
 		}
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	}
 	// Record only validated replacements. This watermark must outlive the
 	// session, even if the new player is cancelled before a stale probe exits.
 	p.latestOrder[playbackID] = order
 	for prep := range p.preparing {
 		if prep.playbackID == playbackID && prep.order < order {
-			prep.stop(errSuperseded)
+			if prep.fileID == req.FileID {
+				prep.stop(errSuperseded)
+			} else {
+				prep.stop(ErrClosed)
+			}
 		}
 	}
 	if old != nil {
@@ -191,27 +215,32 @@ func (p *Peer) replace(ctx context.Context, playbackID, requestID string, req St
 	p.wg.Go(func() { s.run(old) })
 	p.mu.Unlock()
 
+	// Keep only the cancellation and completion signals through delivery.
+	// A stalled response must not retain the session's whole HLS window.
+	done := s.done
+	abortStart := func() {
+		cancel(ErrClosed)
+		<-done
+	}
 	select {
 	case <-ctx.Done():
-		cancel(context.Cause(ctx))
-		<-s.done
-		return nil, context.Cause(ctx)
+		abortStart()
+		return nil, nil, context.Cause(ctx)
 	case <-s.done:
-		return nil, context.Cause(lifetime)
+		return nil, nil, context.Cause(lifetime)
 	case result := <-s.initial:
 		if err := s.check(ctx); err != nil {
-			cancel(err)
-			<-s.done
-			return nil, err
+			abortStart()
+			return nil, nil, err
 		}
 		// A newer start can win while the first response is being checked.
 		p.mu.Lock()
 		current := p.sessions[playbackID] == s && p.latestOrder[playbackID] == order && s.ctx.Err() == nil
 		p.mu.Unlock()
 		if !current {
-			return nil, ErrClosed
+			return nil, nil, ErrClosed
 		}
-		return result, nil
+		return result, abortStart, nil
 	}
 }
 
@@ -222,9 +251,16 @@ func (s *session) run(old *session) {
 	defer func() {
 		p := s.peer
 		p.mu.Lock()
-		terminal := s.terminal || context.Cause(s.ctx) == context.DeadlineExceeded
+		next := p.sessions[s.playbackID]
+		handoff := next != nil && next != s && next.src == s.src
 		p.mu.Unlock()
-		p.unpin(s.src, terminal)
+		// Only a successor on the same pin inherits this player's grant.
+		// A published session owns it through teardown, even if the encoder
+		// exits before the transport can report a failed start response.
+		cause := context.Cause(s.ctx)
+		terminal := s.published.Load() || cause == ErrClosed ||
+			cause == context.Canceled || cause == context.DeadlineExceeded
+		p.unpin(s.src, terminal && !handoff)
 		// A concurrent Stop must join the grant release as well as the job.
 		p.mu.Lock()
 		if p.sessions[s.playbackID] == s {
@@ -242,6 +278,14 @@ func (s *session) run(old *session) {
 	case <-time.After(seekDelay):
 	}
 	e := s.peer.engine
+	if begin := e.config.BeginPlayback; begin != nil {
+		release, err := begin()
+		if err != nil {
+			s.cancel(err)
+			return
+		}
+		defer release()
+	}
 	select {
 	case e.slots <- struct{}{}:
 	default:
@@ -421,5 +465,6 @@ func (p *Peer) Seek(ctx context.Context, playbackID, sessionID, requestID string
 	s.src.owners[p].users++
 	p.engine.pinsMu.Unlock()
 	p.startOrder++
-	return p.replace(ctx, playbackID, requestID, req, sessionID, s.src, s.info, p.startOrder)
+	result, _, err := p.replace(ctx, playbackID, requestID, req, sessionID, s.src, s.info, p.startOrder)
+	return result, err
 }

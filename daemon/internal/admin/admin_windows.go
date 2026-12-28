@@ -1,0 +1,199 @@
+// Package admin provides authenticated local bootstrap and administration.
+// No LAN listener mounts this handler or returns its bearer credentials.
+package admin
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/json/v2"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/files"
+	"pane/daemon/internal/store"
+)
+
+type endpoint struct {
+	Address string `json:"address"`
+	Pin     string `json:"pin"`
+	Token   string `json:"token"`
+}
+
+type Share struct {
+	ID          string            `json:"shareId"`
+	Path        string            `json:"path"`
+	Permissions files.Permissions `json:"permissions"`
+}
+
+type ID struct {
+	ID string `json:"id"`
+}
+
+var ErrAdmin = errors.New("local administration failed")
+
+func DefaultDir() string {
+	root, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(root, "Pane")
+}
+
+func loopback(addr string) bool {
+	a, err := netip.ParseAddrPort(addr)
+	return err == nil && a.Addr().IsLoopback() && a.Addr().Zone() == ""
+}
+
+type Server struct {
+	http     *http.Server
+	listener net.Listener
+	path     string
+	close    func() error
+}
+
+func Listen(dir, addr string, handler http.Handler) (*Server, error) {
+	if !loopback(addr) || dir == "" || handler == nil {
+		return nil, ErrAdmin
+	}
+	identity, err := crypto.NewIdentity()
+	if err != nil {
+		return nil, err
+	}
+	cert, err := identity.CertificateSource()
+	if err != nil {
+		return nil, err
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	record := endpoint{listener.Addr().String(), identity.Fingerprint(), crypto.Nonce()}
+	data, err := crypto.Canonical(record)
+	if err == nil {
+		err = store.WriteAdmin(dir, data)
+	}
+	if err != nil {
+		listener.Close()
+		return nil, err
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192,
+		ErrorLog:  log.New(io.Discard, "", 0),
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert() }},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			if r.TLS == nil || r.Method != "POST" || !loopback(r.RemoteAddr) || r.Host != record.Address ||
+				subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+record.Token)) != 1 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+			handler.ServeHTTP(w, r)
+		}),
+	}
+	s := &Server{http: srv, listener: listener, path: filepath.Join(dir, "admin.json")}
+	s.close = sync.OnceValue(func() error {
+		err := srv.Close()
+		_ = listener.Close()
+		return errors.Join(err, os.Remove(s.path))
+	})
+	return s, nil
+}
+
+func (s *Server) Serve() error { return s.http.ServeTLS(s.listener, "", "") }
+func (s *Server) Close() error { return s.close() }
+
+type Client struct {
+	ep   endpoint
+	http *http.Client
+}
+
+func Dial(dir string) (*Client, error) {
+	if dir == "" {
+		return nil, ErrAdmin
+	}
+	raw, err := store.ReadAdmin(dir)
+	if err != nil {
+		return nil, ErrAdmin
+	}
+	e, err := crypto.DecodeWire[endpoint](raw)
+	if err != nil || !loopback(e.Address) || !crypto.ValidDigest(e.Pin) || !crypto.ValidNonce(e.Token) {
+		return nil, ErrAdmin
+	}
+	// The per-start SPKI from the protected record authenticates the service
+	// before sending the token, even if another user grabs a stale TCP port.
+	tr := &http.Transport{Proxy: nil, TLSHandshakeTimeout: 5 * time.Second, TLSClientConfig: &tls.Config{
+		MinVersion: tls.VersionTLS13, InsecureSkipVerify: true,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) != 1 || crypto.SHA256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != e.Pin {
+				return ErrAdmin
+			}
+			return nil
+		},
+	}}
+	return &Client{ep: e, http: &http.Client{Transport: tr, Timeout: 6 * time.Minute,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return ErrAdmin }}}, nil
+}
+
+func (c *Client) Close() { c.http.CloseIdleConnections() }
+func (c *Client) Call(ctx context.Context, cmd string, in, out any) error {
+	if in == nil {
+		in = struct{}{}
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://"+c.ep.Address+"/"+cmd, bytes.NewReader(b))
+	if err != nil {
+		return ErrAdmin
+	}
+	req.Header.Set("Authorization", "Bearer "+c.ep.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return ErrAdmin
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if err != nil || len(raw) > 4<<20 || resp.StatusCode != http.StatusOK {
+		return ErrAdmin
+	}
+	if out != nil {
+		return json.Unmarshal(raw, out, json.RejectUnknownMembers(true))
+	}
+	return nil
+}
+
+func Read[T any](r *http.Request) (T, error) {
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		var empty T
+		return empty, err
+	}
+	return crypto.DecodeWire[T](data)
+}
+func Reply(w http.ResponseWriter, value any, err error) {
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(raw)
+}

@@ -24,6 +24,21 @@ type readSession struct {
 	cancel         context.CancelFunc
 	mu             sync.Mutex // serializes inspection, reads and final handle closure
 	closed         bool
+	owners         int // shared readers, protected by registry.mu
+}
+
+// Only the final shared reader retires the grant. Explicit revocation,
+// eviction, expiry and failed version checks still invalidate every owner.
+func (s *readSession) releaseOwner() error {
+	s.registry.mu.Lock()
+	s.owners--
+	if s.owners != 0 {
+		s.registry.mu.Unlock()
+		return nil
+	}
+	s.retireLocked()
+	s.registry.mu.Unlock()
+	return s.closeHandle()
 }
 
 // Release invalidates an opaque ID, including all its streams and ranges.
@@ -151,7 +166,7 @@ func (v *view) pin(ctx context.Context, id string, n *node) (*readSession, error
 	r := v.registry
 	for {
 		r.mu.Lock()
-		if r.generation != v.generation || ctx.Err() != nil {
+		if v.policy.Err() != nil || ctx.Err() != nil {
 			r.mu.Unlock()
 			if id != "" && ctx.Err() != nil {
 				r.Release(v.device, id)

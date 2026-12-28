@@ -126,6 +126,14 @@ func (a trustAnchor) prepareDirectory() error {
 }
 
 func prepareAnchor(db string) (trustAnchor, error) {
+	a, err := userAnchor(db)
+	if err != nil {
+		return trustAnchor{}, err
+	}
+	return a, a.prepareDirectory()
+}
+
+func userAnchor(db string) (trustAnchor, error) {
 	if strings.Contains(filepath.Base(db), ":") {
 		return trustAnchor{}, errPrivateStore
 	}
@@ -134,7 +142,7 @@ func prepareAnchor(db string) (trustAnchor, error) {
 		return trustAnchor{}, err
 	}
 	a := trustAnchor{path: db + ".identity", user: token.User.Sid}
-	return a, a.prepareDirectory()
+	return a, nil
 }
 
 // CREATE_NEW and the protected security descriptor apply from the first

@@ -30,7 +30,11 @@ type Config struct {
 	IdleTimeout     time.Duration
 	DisableHardware bool
 	// Private, daemon-controlled parent required for session HLS.
-	TempRoot string
+	TempRoot  string
+	FFmpegDir string
+	// BeginPlayback holds a power request through the entire session,
+	// including pauses between pulls. It must return a matching release.
+	BeginPlayback func() (release func(), err error)
 }
 
 // Use one engine per daemon. All authenticated connections share its limit.
@@ -155,7 +159,6 @@ func (p *Peer) Cancel(id string) {
 	}
 	for _, s := range p.sessions {
 		if s.requestID == id {
-			s.terminal = true
 			s.cancel(context.Canceled)
 		}
 	}
@@ -175,7 +178,7 @@ type source struct {
 	ctx         context.Context
 	cancel      context.CancelCauseFunc
 	ready, done chan struct{}
-	// Published together on ready. Only the engine closes the grant.
+	// Published together on ready. The engine owns one shared reader.
 	reader *files.VerifiedReader
 	err    error
 	// Protected by Engine.pinsMu.
@@ -228,7 +231,7 @@ func (p *Peer) pin(ctx context.Context, ref Source) (*source, error) {
 		case src.err != nil:
 			err = src.err
 		case src.reader.Version() != ref.Version:
-			_ = src.reader.Close() // invalidate every peer on this grant
+			_ = e.registry.Release(p.device, ref.FileID)
 			err = files.VersionMismatch
 		default:
 			err = src.check(ctx)
@@ -291,7 +294,7 @@ func (p *Peer) releaseGrants() {
 func (e *Engine) openSource(src *source, version files.FileVersion) {
 	defer close(src.done)
 	key := src.key
-	reader, err := e.registry.OpenVerifiedReader(src.ctx, key.device, files.ID(key.id), files.Preview, &version)
+	reader, err := e.registry.OpenSharedReader(key.device, key.id, files.Preview, version)
 	if err != nil {
 		if err == files.VersionMismatch {
 			_ = e.registry.Release(key.device, key.id)
@@ -352,12 +355,8 @@ func (src *source) check(ctx context.Context) error {
 	return nil
 }
 
-func (p *Peer) read(ctx context.Context, req OriginalRange) (OriginalBytes, error) {
-	src, err := p.pin(ctx, req.Source)
-	if err != nil {
-		return OriginalBytes{}, err
-	}
-	defer p.unpin(src, false)
+// The caller owns the pin until the response has been delivered.
+func (p *Peer) read(ctx context.Context, src *source, req OriginalRange) (OriginalBytes, error) {
 	size := req.Version.Size
 	offset := req.Offset
 	if req.Kind == "tail_read" {
@@ -380,13 +379,14 @@ func (p *Peer) read(ctx context.Context, req OriginalRange) (OriginalBytes, erro
 		// Reauthorize the ancestors on each new range. ReadRange uses
 		// the same pin. Its context must have the lifetime of the grant.
 		var got int
+		var err error
 		if n == 0 {
 			got, err = p.engine.registry.ReadRange(src.ctx, p.device, req.FileID, req.Version, offset, part)
 		} else {
 			got, err = src.reader.ReadAt(part, offset+int64(n))
 		}
 		if err != nil || got != len(part) {
-			_ = src.reader.Close()
+			_ = p.engine.registry.Release(p.device, req.FileID)
 			return OriginalBytes{}, files.VersionMismatch
 		}
 		n += got

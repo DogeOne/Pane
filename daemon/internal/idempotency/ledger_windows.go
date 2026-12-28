@@ -1,6 +1,7 @@
 package idempotency
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -16,6 +17,11 @@ CREATE TABLE IF NOT EXISTS operations (
  device_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, binding BLOB NOT NULL,
  state TEXT NOT NULL CHECK (state IN ('pending','succeeded','failed','uncertain','expired')),
  PRIMARY KEY(device_id,idempotency_key)
+) STRICT;
+CREATE TABLE IF NOT EXISTS receipt_scopes (
+ device_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, scope BLOB NOT NULL,
+ PRIMARY KEY(device_id,idempotency_key),
+ FOREIGN KEY(device_id,idempotency_key) REFERENCES operations(device_id,idempotency_key)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS approval_claims (
  agent_instance TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
@@ -94,6 +100,19 @@ type Authority func(context.Context, ApprovalTarget) (live ApprovalTarget, pendi
 type Effect func(context.Context) (State, error)
 
 func (l *Ledger) Execute(ctx context.Context, device string, b Binding, body Body, authority Authority, effect Effect) (Record, error) {
+	return l.execute(ctx, device, b, body, nil, authority, effect)
+}
+
+// ExecuteScoped commits server-derived authorization metadata in the same
+// transaction as the reservation, before the effect can be dispatched.
+func (l *Ledger) ExecuteScoped(ctx context.Context, device string, b Binding, body Body, scope []byte, effect Effect) (Record, error) {
+	if len(scope) == 0 || b.ApprovalRef != nil {
+		return Record{}, crypto.ErrWire
+	}
+	return l.execute(ctx, device, b, body, scope, nil, effect)
+}
+
+func (l *Ledger) execute(ctx context.Context, device string, b Binding, body Body, scope []byte, authority Authority, effect Effect) (Record, error) {
 	if err := b.Lookup().check(device); err != nil {
 		return Record{}, err
 	}
@@ -113,7 +132,7 @@ func (l *Ledger) Execute(ctx context.Context, device string, b Binding, body Bod
 	}
 	l.lifecycle.RLock()
 	defer l.lifecycle.RUnlock()
-	r, fresh, err := l.reserve(ctx, b, authority)
+	r, fresh, err := l.reserve(ctx, b, scope, authority)
 	if !fresh || err != nil {
 		return r, err
 	}
@@ -170,7 +189,63 @@ func (l *Ledger) unsent(q Lookup, state State, reason error) error {
 	return reason
 }
 
-func (l *Ledger) reserve(ctx context.Context, b Binding, authority Authority) (Record, bool, error) {
+func checkRetry(old, b Binding, now time.Time) error {
+	if old.expired(now) || b.expired(now) {
+		return b.Lookup().reject("expired")
+	}
+	if old.OpType != b.OpType || old.PayloadDigest != b.PayloadDigest ||
+		(b.ApprovalRef != nil && *old.ApprovalRef != *b.ApprovalRef) {
+		return b.Lookup().reject("idempotency_conflict")
+	}
+	return nil
+}
+
+func readScope(ctx context.Context, db queryer, q Lookup) ([]byte, error) {
+	var raw []byte
+	err := db.QueryRowContext(ctx, "SELECT scope FROM receipt_scopes WHERE device_id=? AND idempotency_key=?", q.DeviceID, q.IdempotencyKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		// A legacy reservation without an authorization scope never permits
+		// a new effect or disclosure of its outcome.
+		err = q.reject("idempotency_conflict")
+	}
+	return raw, err
+}
+
+// ReplayScoped never dispatches an effect. Only a missing reservation permits
+// the caller to proceed to fresh authorization and ExecuteScoped. Rebuild the
+// effective body using both the actual retry and the saved authorization scope.
+func (l *Ledger) ReplayScoped(ctx context.Context, device string, b Binding, authorize func([]byte) (Body, error)) (Record, bool, error) {
+	if b.Validate() != nil || b.ApprovalRef != nil {
+		return Record{}, false, crypto.ErrWire
+	}
+	r, err := l.Lookup(ctx, device, b.Lookup())
+	if errors.Is(err, sql.ErrNoRows) {
+		return Record{}, false, nil
+	}
+	if err != nil {
+		return Record{}, false, err
+	}
+	if err = checkRetry(r.Binding, b, l.now()); err != nil {
+		return Record{}, false, err
+	}
+	scope, err := readScope(ctx, l.db, b.Lookup())
+	if err != nil {
+		return Record{}, false, err
+	}
+	body, err := authorize(scope)
+	if err != nil {
+		return Record{}, false, err
+	}
+	if digest, err := body.Digest(b.OpType); err != nil || digest != b.PayloadDigest {
+		return Record{}, false, b.Lookup().reject("idempotency_conflict")
+	}
+	if err = checkRetry(r.Binding, b, l.now()); err != nil {
+		return Record{}, false, err
+	}
+	return r, true, nil
+}
+
+func (l *Ledger) reserve(ctx context.Context, b Binding, scope []byte, authority Authority) (Record, bool, error) {
 	q := b.Lookup()
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -180,13 +255,17 @@ func (l *Ledger) reserve(ctx context.Context, b Binding, authority Authority) (R
 	r, err := read(ctx, tx, q)
 	now := l.now()
 	if err == nil {
-		old := r.Binding
-		if old.expired(now) || b.expired(now) {
-			return Record{}, false, q.reject("expired")
+		if err := checkRetry(r.Binding, b, now); err != nil {
+			return Record{}, false, err
 		}
-		if old.OpType != b.OpType || old.PayloadDigest != b.PayloadDigest ||
-			(b.ApprovalRef != nil && *old.ApprovalRef != *b.ApprovalRef) {
-			return Record{}, false, q.reject("idempotency_conflict")
+		if scope != nil {
+			prior, err := readScope(ctx, tx, q)
+			if err != nil {
+				return Record{}, false, err
+			}
+			if !bytes.Equal(scope, prior) {
+				return Record{}, false, q.reject("idempotency_conflict")
+			}
 		}
 		return r, false, nil
 	}
@@ -209,6 +288,11 @@ func (l *Ledger) reserve(ctx context.Context, b Binding, authority Authority) (R
 			return Record{}, false, err
 		}
 		return Record{}, false, q.reject("expired")
+	}
+	if scope != nil {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO receipt_scopes VALUES(?,?,?)", q.DeviceID, q.IdempotencyKey, scope); err != nil {
+			return Record{}, false, err
+		}
 	}
 	if a := b.ApprovalRef; a != nil {
 		if err = l.claim(ctx, tx, q, *a, authority); err != nil {

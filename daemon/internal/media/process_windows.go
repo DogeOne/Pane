@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -72,7 +73,11 @@ func (e *Engine) run(ctx context.Context, program string, args []string, consume
 		return ErrTool
 	}
 
-	cmd := exec.Command(program, args...)
+	executable := program
+	if e.config.FFmpegDir != "" {
+		executable = filepath.Join(e.config.FFmpegDir, program+".exe")
+	}
+	cmd := exec.Command(executable, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW}
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
