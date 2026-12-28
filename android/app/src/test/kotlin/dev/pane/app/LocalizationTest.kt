@@ -36,7 +36,6 @@ class LocalizationTest {
             R.string.subtitle_choice, R.string.subtitle_burn -> context.getString(id, "2×")
             R.string.request_failed -> UiMessage(id, 503).resolve(context)
             R.string.last_sync -> context.getString(id, context.getString(R.string.never_synced))
-            R.string.diagnostics -> context.getString(id, 2, context.getString(R.string.mdns_on))
             R.string.nearby_pc -> context.getString(id, 1, "abcd12")
             R.string.brightness -> context.getString(id, 75)
             R.string.volume -> context.getString(id, 3, 10)
@@ -48,7 +47,7 @@ class LocalizationTest {
             R.string.batch_progress -> context.getString(id, 2, 3, "test.txt")
             R.string.transfer_results, R.string.transfer_notification -> context.getString(id, 1, 2, 3)
             R.string.endpoint_failed -> context.getString(id, "192.168.1.4:51113")
-            R.string.lan_address, R.string.remote_ready, R.string.paths_attempted -> context.getString(id, "IPv6")
+            R.string.remote_ready, R.string.paths_attempted -> context.getString(id, "IPv6")
             R.string.endpoint_rtt -> context.getString(id, 25L)
             else -> UiMessage(id).resolve(context)
         }
@@ -168,17 +167,35 @@ class LocalizationTest {
 
     @Test fun directOpenTransfersAndReconnectUseLocalizedActionsAndEndpoint() {
         val en = localized(Locale.US)
+        assertEquals("Auto-connect to last computer", en.getString(R.string.auto_connect))
+        assertEquals("App lock", en.getString(R.string.app_lock))
+        assertEquals("Block screenshots", en.getString(R.string.block_screenshots))
         assertEquals("Copy path", en.getString(R.string.copy_path))
         assertEquals("Retry failed", en.getString(R.string.transfer_retry))
         assertTrue(en.getString(R.string.transfer_notification, 1, 3, 70).contains("70%"))
         for (tag in listOf("zh", "zh-CN", "zh-Hans-CN")) {
             val zh = localized(Locale.forLanguageTag(tag))
-            assertEquals("解锁后自动连接上次电脑", zh.getString(R.string.auto_connect))
+            assertEquals("自动连接上次电脑", zh.getString(R.string.auto_connect))
+            assertEquals("应用锁", zh.getString(R.string.app_lock))
+            assertEquals("防截屏保护", zh.getString(R.string.block_screenshots))
             assertEquals("复制路径", zh.getString(R.string.copy_path))
             assertEquals("重试失败项", zh.getString(R.string.transfer_retry))
             assertEquals("用其他应用临时打开", zh.getString(R.string.open_temporary))
             assertTrue(zh.getString(R.string.stream_install).contains("不占用下载目录"))
             assertTrue(zh.getString(R.string.endpoint_failed, "192.168.1.4:51113").contains("192.168.1.4:51113"))
+        }
+    }
+
+    @Test fun folderActionsAndTimelineModesAreLocalized() {
+        val en = localized(Locale.US)
+        val zh = localized(Locale.CHINESE)
+        val cn = localized(Locale.SIMPLIFIED_CHINESE)
+        listOf(R.string.open_folder, R.string.search_in_folder, R.string.copy_name, R.string.copy_path,
+            R.string.item_details, R.string.full_path, R.string.share_permissions, R.string.invalid_folder_move,
+            R.string.centered_timeline, R.string.full_bar).forEach { id ->
+            checkText(en, id, false)
+            checkText(zh, id, true)
+            assertEquals(zh.getString(id), cn.getString(id))
         }
     }
 

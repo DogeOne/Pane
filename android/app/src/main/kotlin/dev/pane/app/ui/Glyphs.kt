@@ -18,6 +18,12 @@ import androidx.compose.ui.unit.dp
 internal enum class Glyph(path: String, solid: Boolean = false) {
     Search("M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 M16 16 L22 22"),
     Add("M12 4 V20 M4 12 H20"),
+    Computer("M4 4 H20 Q22 4 22 6 V15 Q22 17 20 17 H4 Q2 17 2 15 V6 Q2 4 4 4 Z M12 17 V21 M8 21 H16"),
+    Settings("M10 2 H14 L14.6 4.6 L17 6 L19.6 5.2 L21.6 8.8 L19.6 10.6 V13.4 L21.6 15.2 " +
+        "L19.6 18.8 L17 18 L14.6 19.4 L14 22 H10 L9.4 19.4 L7 18 L4.4 18.8 L2.4 15.2 L4.4 13.4 V10.6 " +
+        "L2.4 8.8 L4.4 5.2 L7 6 L9.4 4.6 Z M15.4 12 A3.4 3.4 0 1 1 8.6 12 A3.4 3.4 0 1 1 15.4 12"),
+    MoreVertical("M12 5 V5.6 M12 11.7 V12.3 M12 18.4 V19"),
+    Expand("M6 9 L12 15 L18 9"),
     Stop("M5 5 H19 V19 H5 Z", true),
     Terminal("M3 5 L10 12 L3 19 M12 19 H21"),
     More("M5 12 H5.5 M11.75 12 H12.25 M18.5 12 H19"),
@@ -26,6 +32,9 @@ internal enum class Glyph(path: String, solid: Boolean = false) {
     Download("M12 3 V16 M6 10 L12 16 L18 10 M3 17 V21 H21 V17"),
     Rename("M4 16 L16 4 L20 8 L8 20 L3 21 Z M13 7 L17 11"),
     Copy("M5 16 H3 V3 H16 V5 M8 8 H21 V21 H8 Z"),
+    Info("M22 12 A10 10 0 1 1 2 12 A10 10 0 1 1 22 12 M12 11 V17 M12 7 V7.3"),
+    CenteredTimeline("M12 3 V21 M3 8 V16 M7 10 V14 M17 10 V14 M21 8 V16"),
+    FullBar("M2 12 H6 M12 12 H22 M12 12 A3 3 0 1 1 6 12 A3 3 0 1 1 12 12"),
     Move("M4 6 V4 H20 V20 H4 V18 M2 12 H15 M10 7 L15 12 L10 17"),
     Trash("M3 6 H21 M9 3 H15 M5 6 L6 21 H18 L19 6 M10 10 V17 M14 10 V17"),
     Folder("M2 6 Q2 4 4 4 H9 L12 7 H20 Q22 7 22 9 V18 Q22 20 20 20 H4 Q2 20 2 18 Z M2 10 H22"),

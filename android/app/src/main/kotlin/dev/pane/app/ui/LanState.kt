@@ -60,7 +60,11 @@ internal enum class HostTab(@param:StringRes @get:StringRes val label: Int) {
     SHARES(R.string.shares), FAVORITES(R.string.favorites), TRASH(R.string.trash), AGENTS(R.string.agents)
 }
 
-internal data class Selection(val entry: Entry, val path: SharePath)
+internal data class Selection(val entry: Entry, val path: SharePath) {
+    fun containsDestination(folder: SharePath?) = entry.directory && folder != null && folder.shareId == path.shareId &&
+        (folder.relativePath.equals(path.relativePath, ignoreCase = true) ||
+            folder.relativePath.startsWith(path.relativePath + "/", ignoreCase = true))
+}
 internal data class Destination(val operation: Organize, val folder: SharePath? = null,
                                 val children: List<Entry> = emptyList(), val cursor: String? = null)
 internal data class Transfer(val name: String, val upload: Boolean, val done: Long = 0, val size: Long = -1,
@@ -100,6 +104,7 @@ internal data class LanState(
     val opened: Selection? = null,
     val destination: Destination? = null,
     val query: String? = null,
+    val searchOpen: Boolean = false,
     val pages: Int = 1,
     val cursorStale: Boolean = false,
     val share: Share? = null,
@@ -146,7 +151,8 @@ internal data class LanState(
             entries
         }
         return copy(screen = Screen.FOLDER, share = folder, path = relative, entries = previous + result.entries,
-            pages = if (cursor == null) 1 else pages + 1, query = null, selection = null, cursorStale = false,
+            pages = if (cursor == null) 1 else pages + 1, query = null, searchOpen = false,
+            selection = null, cursorStale = false,
             nextCursor = result.nextCursor, scroll = if (cursor == null) ScrollMemory() else scroll,
             busy = false, message = null)
     }

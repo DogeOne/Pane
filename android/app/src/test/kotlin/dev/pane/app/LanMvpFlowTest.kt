@@ -1172,8 +1172,10 @@ class LanMvpFlowTest {
         }
     }
 
-    @Test fun decodedFilmstripIsBoundToTheActiveMovieAndEvictedByTheLock() = playing {
+    @Test fun decodedFilmstripIsEvictedInBackgroundAndReloadedForTheSameMovieOnReturn() = playing {
+        val playback = checkNotNull(vm.playback)
         val movie = checkNotNull(vm.playback?.movie)
+        val requests = java.util.concurrent.atomic.AtomicInteger()
         val normal = server.dispatcher
         val bytes = ByteArrayOutputStream()
         val jpeg = Bitmap.createBitmap(960, 360, Bitmap.Config.ARGB_8888)
@@ -1183,6 +1185,7 @@ class LanMvpFlowTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 if (request.target != "/v1/media/filmstrip") return normal.dispatch(request)
+                requests.incrementAndGet()
                 val body = """{"fileId":"grant","fileVersion":${movie.version.canonical},"durationMs":${movie.duration},"contentType":"image/jpeg","frameWidth":160,"frameHeight":90,"cols":6,"rows":4,"timestampsMs":[$times],"dataBase64Url":"$data"}"""
                 return MockResponse.Builder().body(body).build()
             }
@@ -1195,8 +1198,17 @@ class LanMvpFlowTest {
         assertEquals(24, sprite.times.size)
         vm.background()
         assertNull(vm.sprite)
+        assertEquals(1, requests.get())
+        vm.foreground()
+        await { vm.sprite != null }
+        assertSame(playback, vm.playback)
+        assertSame(movie, vm.playback?.movie)
+        assertNotSame(sprite, vm.sprite)
+        assertEquals(sprite.times, vm.sprite?.times)
+        assertEquals(2, requests.get())
         vm.back()
         assertEquals(Screen.FOLDER, vm.state.screen)
+        assertNull(vm.sprite)
     }
 
     @Test fun backAfterDeniedRootRefreshReloadsSharesWithoutRetryingTheDeniedFolder() = playing {

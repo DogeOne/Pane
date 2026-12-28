@@ -19,28 +19,44 @@ fun interface Prompt {
 class AuthGate(
     private val prompt: Prompt,
     private val nowMs: () -> Long,
-    private val autoLockMs: Long = 30_000,
-    private val openPolicy: Policy = Policy.STRONG
+    autoLockMs: Long = 30_000,
+    private val openPolicy: Policy = Policy.STRONG,
+    requireUnlock: Boolean = true
 ) {
     init { require(autoLockMs >= 0) }
-    @Volatile var locked = true
+    private var timeoutMs = autoLockMs.takeIf { requireUnlock }
+    @Volatile var locked = requireUnlock
         private set
     private var backgroundAt: Long? = null
     private var current: OperationAuthToken? = null
     private var pending: Any? = null
 
+    /** Changes apply to the next background interval. Settings cannot open a locked session. */
+    @Synchronized internal fun updateLockTimeout(value: Long?) {
+        check(!locked && backgroundAt == null)
+        require(value == null || value >= 0)
+        timeoutMs = value
+    }
+
     @Synchronized fun background() {
         backgroundAt = backgroundAt ?: nowMs()
+        if (timeoutMs == 0L) locked = true
         current = null
         pending = null
     }
 
     @Synchronized fun foreground() {
-        backgroundAt?.let { if (nowMs() - it !in 0 until autoLockMs) locked = true }
+        val timeout = timeoutMs
+        backgroundAt?.let { if (timeout != null && nowMs() - it !in 0 until timeout) locked = true }
         backgroundAt = null
     }
 
-    fun unlock(result: (Boolean) -> Unit) = request(null, openPolicy) { result(it) }
+    fun unlock(result: (Boolean) -> Unit) = unlock(openPolicy, result)
+
+    @Synchronized internal fun unlock(policy: Policy, result: (Boolean) -> Unit) {
+        if (timeoutMs == null) result(backgroundAt == null)
+        else request(null, policy, result)
+    }
 
     fun authorize(target: Target, result: (OperationAuthToken?) -> Unit) {
         request(target, Policy.STRONG) { ok -> result(if (ok) current else null) }

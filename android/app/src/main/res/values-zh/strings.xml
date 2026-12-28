@@ -4,6 +4,7 @@
     <string name="lock_prompt">请先验证身份，再访问你的电脑。</string>
     <string name="storage_locked">无法访问安全存储。请解锁设备后重试。</string>
     <string name="verification_stopped">验证已中止。请检查设备的生物识别设置后重试。</string>
+    <string name="strong_biometric_required">此设备目前无法使用强生物识别验证。请先在系统设置中设置受支持的指纹或面容验证，再开启此保护。</string>
     <string name="delete_file">确认移入回收站</string>
     <string name="agent_approval">批准智能体操作</string>
     <string name="remote_control">允许远程控制</string>
@@ -11,7 +12,30 @@
     <string name="cancel">取消</string>
     <string name="back">返回</string>
 
-    <string name="pair_computer">配对电脑</string>
+    <string name="unlock_action">解锁</string>
+    <string name="settings">设置</string>
+    <string name="settings_connection">连接设置</string>
+    <string name="settings_security">安全与隐私</string>
+    <string name="settings_identity">设备身份</string>
+    <string name="app_lock">应用锁</string>
+    <string name="app_lock_off">关闭</string>
+    <string name="app_lock_5_min">5 分钟</string>
+    <string name="app_lock_30_min">30 分钟</string>
+    <string name="app_lock_always">每次离开</string>
+    <string name="app_lock_hint">默认无需解锁，敏感操作仍需验证。</string>
+    <string name="block_screenshots">防截屏保护</string>
+    <string name="computer_options">电脑选项</string>
+    <string name="home_disconnected">未连接</string>
+    <string name="home_ipv6">IPv6 外网</string>
+    <string name="home_ipv4">IPv4 外网</string>
+    <string name="open_computer">浏览文件</string>
+    <string name="welcome">欢迎使用 Pane</string>
+    <string name="discovery_title">局域网发现与手动地址</string>
+    <string name="scan_lan">扫描局域网</string>
+    <string name="discovery_expanded">已展开</string>
+    <string name="discovery_collapsed">已折叠</string>
+
+    <string name="pair_computer">扫码配对电脑</string>
     <string name="shares">共享目录</string>
     <string name="files">文件</string>
     <string name="player">播放器</string>
@@ -23,7 +47,7 @@
     <string name="connection_proxy">已暂停·代理风险</string>
     <string name="connection_permission">已暂停·缺少局域网权限</string>
     <string name="connection_offline">离线</string>
-    <string name="connection_revoked">已撤权</string>
+    <string name="connection_revoked">已撤销</string>
 
     <string name="local_network">局域网</string>
     <string name="lan_not_required">当前 Android 版本无需单独授予局域网访问权限。</string>
@@ -41,21 +65,18 @@
     <string name="path_paused_lan_permission_missing">请允许访问局域网，或选择一台设备。</string>
     <string name="path_offline">当前没有可用网络。</string>
 
-    <string name="diagnostics">TLS 1.3 · HTTP/2 · 共享目录：%1$d 个 · mDNS %2$s</string>
-    <string name="mdns_on">已开启</string>
-    <string name="mdns_off">已关闭</string>
-    <string name="browse_shares">浏览共享目录</string>
+    <string name="browse_shares">浏览文件与影音</string>
     <string name="find_computers">查找电脑</string>
-    <string name="business_address">业务连接 IP 和端口（选填）</string>
+    <string name="business_address">局域网 IP 和端口（选填）</string>
     <string name="allow_network">允许访问局域网</string>
     <string name="choose_computer">选择一台电脑</string>
     <string name="open_settings">打开应用设置</string>
     <string name="nearby_pc">附近的电脑 %1$d · %2$s</string>
     <string name="your_computers">我的电脑</string>
-    <string name="no_computers">在电脑上打开 Pane 桌面端（或运行 panectl pair）创建配对邀请。</string>
+    <string name="no_computers">直连你的 Windows 电脑，畅看影音、管理文件与直装应用。</string>
     <string name="connect">连接</string>
     <string name="revoke">撤销配对</string>
-    <string name="rotate_identity">更换手机身份</string>
+    <string name="rotate_identity">轮换本机密钥</string>
     <string name="rotate_title">要更换这部手机的身份吗？</string>
     <string name="rotate_details">所有电脑都将断开连接，本机保存的配对记录、收藏和播放进度也将全部清除。之后需要逐台重新配对。</string>
     <string name="rotate_confirm">更换身份</string>
@@ -156,6 +177,8 @@
     <string name="quality_choice">画质，%1$s</string>
     <string name="speed_choice">播放速度，%1$s</string>
     <string name="scrub">拖动播放进度</string>
+    <string name="centered_timeline">居中进度</string>
+    <string name="full_bar">整条进度</string>
 
     <string name="favorites">收藏</string>
     <string name="trash">回收站</string>
@@ -184,6 +207,12 @@
     <string name="create">新建</string>
     <string name="item_actions">文件和文件夹操作</string>
     <string name="item_name">名称</string>
+    <string name="open_folder">打开文件夹</string>
+    <string name="search_in_folder">在此文件夹内搜索</string>
+    <string name="copy_name">复制名称</string>
+    <string name="item_details">属性详情</string>
+    <string name="share_permissions">共享权限</string>
+    <string name="invalid_folder_move">不能将文件夹移入其自身或子文件夹。</string>
     <string name="favorite">收藏</string>
     <string name="unfavorite">取消收藏</string>
     <string name="download_file">下载到手机</string>
@@ -296,7 +325,7 @@
     <string name="invalid_endpoint">请输入有效的局域网 IP 地址和端口。</string>
     <string name="endpoint_failed">无法连接到 %1$s</string>
     <string name="edit_address">修改地址</string>
-    <string name="auto_connect">解锁后自动连接上次电脑</string>
+    <string name="auto_connect">自动连接上次电脑</string>
     <string name="transfer_channel">文件传输</string>
     <string name="transfer_notification">正在传输第 %1$d 项，共 %2$d 项 · %3$d%%</string>
     <string name="transfer_retry">重试失败项</string>
@@ -354,10 +383,8 @@
     <string name="direct_ipv4">IPv4 外网直连</string>
     <string name="direct_overlay">组网直连</string>
     <string name="endpoint_rtt">往返延迟 %1$d 毫秒</string>
-    <string name="lan_address">局域网 · %1$s</string>
-    <string name="remote_ready">外网已就绪 · %1$s</string>
+    <string name="remote_ready">%1$s 就绪</string>
     <string name="remote_address">外网地址</string>
-    <string name="remote_edit">设置外网地址</string>
     <string name="remote_synced">从这台电脑同步的地址</string>
     <string name="remote_sync_hint">在电脑上启用外网访问后，连接一次即可同步地址。</string>
     <string name="remote_manual">自定义 IP 或 DDNS 与端口</string>
