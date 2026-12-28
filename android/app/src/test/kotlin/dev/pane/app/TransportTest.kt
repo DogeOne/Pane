@@ -1,9 +1,6 @@
 package dev.pane.app
 
-import com.google.gson.JsonObject
 import dev.pane.app.api.*
-import dev.pane.app.lan.Endpoint
-import dev.pane.app.lan.LocalNetworkPermissionController
 import dev.pane.app.netguard.DirectPathGuard
 import dev.pane.app.netguard.Evidence
 import dev.pane.app.protocol.*
@@ -13,20 +10,12 @@ import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.Dispatcher
 import mockwebserver3.RecordedRequest
-import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import okhttp3.Protocol
 import okhttp3.TlsVersion
 import org.junit.*
 import org.junit.Assert.*
 import java.io.IOException
 import java.net.InetAddress
-import java.security.KeyFactory
-import java.security.KeyStore
-import java.security.SecureRandom
-import java.security.cert.CertificateFactory
-import java.security.cert.X509Certificate
-import java.security.spec.PKCS8EncodedKeySpec
 import java.util.concurrent.*
 import javax.net.ssl.*
 
@@ -39,31 +28,12 @@ class TransportTest {
     private val epochs = mutableListOf<Long>()
 
     private fun start(h2: Boolean = true) {
-        val key = KeyFactory.getInstance("Ed25519").generatePrivate(PKCS8EncodedKeySpec(host.keys.private.encoded))
-        val cert = CertificateFactory.getInstance("X.509").generateCertificate(host.certificate().encoded.inputStream())
-        val store = KeyStore.getInstance("PKCS12").apply {
-            load(null)
-            setKeyEntry("host", key, charArrayOf(), arrayOf(cert))
-        }
-        val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(store, charArrayOf()) }
-        val trust = object : X509TrustManager {
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            override fun checkClientTrusted(chain: Array<out X509Certificate>, type: String) {
-                check(chain.single().publicKey.encoded.sha256().hex() == phone.pin)
-            }
-            override fun checkServerTrusted(chain: Array<out X509Certificate>, type: String) = error("Server only")
-        }
-        val tls = SSLContext.getInstance("TLSv1.3").apply { init(keys.keyManagers, arrayOf(trust), null) }
-        server.useHttps(tls.socketFactory)
+        server.useHttps(serverTls(host, phone))
         server.requireClientAuth()
         if (!h2) server.protocols = listOf(Protocol.HTTP_1_1)
         server.start(loop, 0)
         guard = loopbackGuard(server.port)
     }
-
-    private fun loopbackGuard(port: Int) = DirectPathGuard(
-        Endpoint(loop, port), LocalNetworkPermissionController(36) { false }, testLoopback = true
-    ).apply { changed { verifiedEvidence("127.0.0.1", 8) } }
 
     private fun client(pin: String = host.pin) = DirectClient(guard, phone, pin) { epochs.add(it) }
     private fun api() = PaneLanApi(BusinessClient("pc", client()) {})
@@ -71,31 +41,7 @@ class TransportTest {
     @Test fun browseStatAndProbeUseCorrectPlainAndEnvelopedContracts() {
         start()
         val version = fileVersion()
-        val file = """{"kind":"entry","fileId":"grant","expiresAt":"2030-01-01T00:00:00Z","fileVersion":${version.canonical},"name":"film.mp4","isDirectory":false}"""
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                val result = MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", "1")
-                return when (request.target) {
-                    "/v1/shares" -> result.body("""[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":true,"preview":true,"download":false,"upload":false,"organize":false,"recycle":false}]""").build()
-                    "/v1/media/probe" -> result.body("""{"durationMs":1234,"bitrate":321,"container":"mov","tracks":[{"index":0,"codec_type":"video","codec_name":"h264"}]}""").build()
-                    else -> {
-                        val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
-                        val fields = envelope.getAsJsonObject("payload")
-                        val response = when {
-                            fields.getAsJsonObject("target").string("shareId") == "blocked" -> {
-                                result.code(403)
-                                """{"kind":"file_error","code":"access_denied"}"""
-                            }
-                            fields.has("cursor") -> """{"kind":"page","entries":[]}"""
-                            fields.string("kind") == "browse" -> """{"kind":"page","entries":[$file],"nextCursor":"256"}"""
-                            else -> file
-                        }
-                        envelope.add("payload", Wire.parse(response.toByteArray()))
-                        result.body(envelope.toString()).build()
-                    }
-                }
-            }
-        }
+        server.serveMovie(version)
         api().use { lan ->
             assertEquals(Share("videos", true, true, true), lan.shares().single())
             val page = lan.browse("videos", "")
@@ -276,58 +222,7 @@ class TransportTest {
     @Test fun pairingOnlyPersistsAfterPinnedPcConfirmation() {
         start()
         val qr = invite(host)
-        val ephemeral = X25519PrivateKeyParameters(SecureRandom())
-        val expected = CompletableFuture<Pair<String, ByteArray>>()
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                return try {
-                    val message = Wire.parse(request.body!!.toByteArray()).asJsonObject
-                    val value = message.getAsJsonObject("payload")
-                    val response = MockResponse.Builder()
-                    val reply = when (request.target) {
-                        "/pair/challenge" -> {
-                            check(qr == value && request.headers["Pane-Phone-Id"] == phone.id)
-                            val challenge = JsonObject().apply {
-                                addProperty("kind", "challenge")
-                                addProperty("hostDeviceId", "pc")
-                                addProperty("phoneDeviceId", phone.id)
-                                addProperty("hostIdentityKey", host.spki.base64Url())
-                                addProperty("phoneIdentityKey", phone.spki.base64Url())
-                                addProperty("inviteDigest", Wire.canonical(value).sha256().hex())
-                                addProperty("phoneNonce", request.headers["Pane-Phone-Nonce"])
-                                addProperty("hostNonce", ephemeral.generatePublicKey().encoded.base64Url())
-                                add("expiresAt", qr["expiresAt"])
-                            }
-                            response.addHeader("Pane-Host-Signature", host.sign(Pairing.proof("host", challenge)).base64Url())
-                            challenge
-                        }
-                        "/pair/response" -> {
-                            val challenge = value.getAsJsonObject("challenge")
-                            DeviceIdentity.verify(phone.spki, Pairing.proof("phone", challenge),
-                                value.string("phoneSignature").decodeUrl())
-                            val digest = Wire.canonical(value).sha256()
-                            val bytes = ByteArray(32)
-                            ephemeral.generateSecret(X25519PublicKeyParameters(challenge.string("phoneNonce").decodeUrl(), 0), bytes, 0)
-                            expected.complete(Pairing.sas(digest) to Pairing.derive(bytes, digest))
-                            JsonObject().apply {
-                                addProperty("kind", "sas_confirmation")
-                                addProperty("transcriptDigest", digest.hex())
-                                addProperty("sas", Pairing.sas(digest))
-                                addProperty("sasMatched", true)
-                                addProperty("hostConfirmed", true)
-                            }
-                        }
-                        else -> error("Unexpected pairing path")
-                    }
-                    message.addProperty("messageId", "reply")
-                    message.add("payload", reply)
-                    response.body(Wire.canonical(message).decodeToString()).build()
-                } catch (error: Exception) {
-                    expected.completeExceptionally(error)
-                    MockResponse.Builder().code(400).body("{}").build()
-                }
-            }
-        }
+        val expected = server.confirmPairing(host, phone, qr)
         var displayed: String? = null
         var saved = false
         PairingClient(phone, guard, qr) { id, _, pin, _, key ->

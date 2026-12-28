@@ -33,6 +33,21 @@ class UnifiedTimelineTest {
         assertTrue(clock.install(clock.restart(window.start, Quality.HD), init))
     }
 
+    @Test fun statGrantRenewsBeforePcExpiryEvenWithPairingClockSkew() {
+        val pc = Instant.parse("2026-12-01T00:00:25Z")
+        val statMs = 123_456L
+        val grant = GrantRenewal(statMs, pc.plusSeconds(120))
+        for (skew in listOf(-30L, -25L, 0L, 25L, 30L)) {
+            val first = (0L..120L step 5).first { seconds ->
+                grant.due(statMs + seconds * 1000, pc.plusSeconds(seconds + skew))
+            }
+            assertEquals(minOf(90L, 105L - skew), first)
+            assertTrue(pc.plusSeconds(first) < pc.plusSeconds(120))
+        }
+        assertFalse(grant.due(statMs + 89_999, pc.minusSeconds(25)))
+        assertTrue(grant.due(statMs + 90_000, pc.minusSeconds(25)))
+    }
+
     @Test fun mediaServiceAndLocalControlsShareTheSamePlayer() {
         val service = Robolectric.buildService(PanePlaybackService::class.java).create()
         try {

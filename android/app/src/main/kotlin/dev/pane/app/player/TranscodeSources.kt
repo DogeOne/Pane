@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToLong
 
 /** One lifetime for all Exo loaders created for one server session, including HLS reloads. */
-internal class MediaLoads(val api: PaneLanApi, val invalidated: () -> Unit) : Closeable {
+internal class MediaLoads(val api: PaneLanApi, val renewal: GrantRenewal, val invalidated: () -> Unit) : Closeable {
     private val revision = api.mediaRevision
     private val closed = AtomicBoolean()
     private val calls = ConcurrentHashMap<MediaCall, Boolean>()

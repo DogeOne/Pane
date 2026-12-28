@@ -3,6 +3,7 @@
 package dev.pane.app.player
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
@@ -14,14 +15,26 @@ import dev.pane.app.transport.HostKeyChangedException
 import dev.pane.app.transport.MediaCall
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
+
+internal enum class PlaybackCloseReason {
+    VOLUNTARY_CLOSE, MEDIA_INVALIDATED, CONNECTION_LOST, HOST_KEY_CHANGED, ACCESS_DENIED, UNAVAILABLE
+}
 
 internal data class PlaybackRequest(
     val movie: Movie, val resume: Long, val progress: ResumeProgress,
     val connect: ((Long) -> Unit) -> PaneLanApi,
-    val finished: (String?) -> Unit
+    val finished: (PlaybackCloseReason) -> Unit
 )
+
+/** The PC grants 120 seconds. Count from before stat, including time spent waiting for
+ * the response, and reserve 30 seconds even if the phone's clock runs behind the PC. */
+internal class GrantRenewal(private val statStartedMs: Long, private val expiresAt: Instant) {
+    fun due(elapsedMs: Long, wall: Instant) =
+        elapsedMs - statStartedMs >= 90_000L || wall.plusSeconds(15) >= expiresAt
+}
 
 /** Service-owned. Only the loader, grant acquisition and persistence use worker threads. */
 internal class PlaybackController(context: Context) : Player.Listener {
@@ -41,7 +54,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
     private var opening: Job? = null
     private var starting: Pair<PaneLanApi, MediaCall>? = null
     private var loads: MediaLoads? = null
-    private var expiresAt = Instant.MAX
+    private var heartbeat: Job? = null
     private var cleanup: Job? = null
 
     init {
@@ -49,9 +62,11 @@ internal class PlaybackController(context: Context) : Player.Listener {
         io.launch {
             for ((request, at) in saves) {
                 try { request.progress.save(at) }
-                catch (_: MediaVersionMismatchException) {
-                    main.launch { if (request === current) changed() }
-                } catch (_: Exception) { /* Room is written first. Retry the PC at the next checkpoint. */ }
+                catch (e: Exception) {
+                    // Transient progress failures can retry from Room. Never ignore a changed pin.
+                    if (e is MediaVersionMismatchException || e is HostKeyChangedException)
+                        main.launch { if (request === current) failed(e) }
+                }
             }
         }
         main.launch {
@@ -60,22 +75,26 @@ internal class PlaybackController(context: Context) : Player.Listener {
                 checkpoint()
                 val time = player.clock ?: continue
                 val media = loads ?: continue
-                if (Instant.now().plusSeconds(15) >= expiresAt) {
+                if (media.renewal.due(SystemClock.elapsedRealtime(), Instant.now())) {
                     // A new connection releases the previous pin, so its expiry cannot taint the new epoch.
                     start(time.restart(player.currentPosition, time.quality, time.mode == Mode.TRANSCODE_HLS))
                     continue
                 }
+                // A slow diagnostics call must not block the next grant renewal check.
+                if (heartbeat?.isActive == true) continue
                 val session = time.sessionId
                 val playhead = player.currentPosition
                 val report = time.window.copy(position = playhead)
-                try {
-                    withContext(Dispatchers.IO) {
-                        media.api.diagnostics()
-                        if (session != null && playhead in report.start until report.end)
-                            media.api.reportPosition(session, report)
+                heartbeat = launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            media.api.diagnostics()
+                            if (session != null && playhead in report.start until report.end)
+                                media.api.reportPosition(session, report)
+                        }
+                    } catch (e: Exception) {
+                        if (loads === media && isActive) failed(e)
                     }
-                } catch (e: Exception) {
-                    if (loads === media && isActive) failed(e)
                 }
             }
         }
@@ -114,6 +133,8 @@ internal class PlaybackController(context: Context) : Player.Listener {
     }
 
     private fun retire(session: String?) {
+        heartbeat?.cancel()
+        heartbeat = null
         val pending = opening
         pending?.cancel()
         opening = null
@@ -158,7 +179,8 @@ internal class PlaybackController(context: Context) : Player.Listener {
                 val call = MediaCall()
                 starting = client to call
                 val movie = request.movie
-                val entry = withContext(Dispatchers.IO) {
+                val (entry, renewal) = withContext(Dispatchers.IO) {
+                    val statStartedMs = SystemClock.elapsedRealtime()
                     val entry = client.stat(movie.share, movie.path)
                     if (entry.directory || entry.version != movie.version) throw MediaVersionMismatchException()
                     if (plan.quality != Quality.ORIGINAL) {
@@ -166,16 +188,15 @@ internal class PlaybackController(context: Context) : Player.Listener {
                         val at = minOf(plan.target, movie.duration - 1)
                         delivery = client.startPlayback(StartRequest(entry.fileId, entry.version, at, plan.quality, plan.hls), call)
                     }
-                    entry
+                    entry to GrantRenewal(statStartedMs, entry.expiresAt)
                 }
                 if (current !== request || !time.install(plan, delivery)) return@launch
                 starting = null
-                val media = MediaLoads(client) {
+                val media = MediaLoads(client, renewal) {
                     main.launch { if (loads?.api === client) changed() }
                 }
                 loads = media
                 installed = true
-                expiresAt = entry.expiresAt
                 val session = time.sessionId
                 val update: (Timeline) -> Unit = { window ->
                     main.launch {
@@ -218,15 +239,19 @@ internal class PlaybackController(context: Context) : Player.Listener {
         val time = player.clock ?: return
         if (time.pending != null) return
         val causes = generateSequence<Throwable>(error) { it.cause }.toList()
+        if (causes.any { it is HostKeyChangedException }) return finish(PlaybackCloseReason.HOST_KEY_CHANGED)
         if (causes.any { it is MediaVersionMismatchException }) return changed()
-        if (causes.any { it is LanFailure && it.denied || it is HostKeyChangedException })
-            return finish("Playback authorization lost. Reconnect to the computer.", save = false)
+        val failure = causes.filterIsInstance<LanFailure>().firstOrNull()
+        if (failure != null && failure.unauthorized()) return failed(failure)
+        // Media3 also wraps parser failures in IOException. Preserve format fallback for those.
+        if (failure == null && error.errorCode in 2000..2999 && causes.any { it is IOException })
+            return finish(PlaybackCloseReason.CONNECTION_LOST)
         val position = player.currentPosition
         when {
             time.mode == Mode.ORIGINAL && error.errorCode in 3000..4999 ->
                 start(time.restart(position, Quality.HD))
             time.mode == Mode.TRANSCODE_FMP4 -> start(time.restart(position, time.quality, hls = true))
-            else -> finish("Playback interrupted. Check the LAN connection or file format.")
+            else -> finish(PlaybackCloseReason.UNAVAILABLE)
         }
     }
 
@@ -238,16 +263,22 @@ internal class PlaybackController(context: Context) : Player.Listener {
         if (playbackState == Player.STATE_ENDED) checkpoint()
     }
 
+    private fun LanFailure.unauthorized() = denied || status == 401 || status == 403
+
     private fun failed(error: Exception) = when (error) {
         is MediaVersionMismatchException -> changed()
-        is HostKeyChangedException -> finish("Host key changed. Pair again.", save = false)
-        is LanFailure -> finish(if (error.denied) "Playback permission denied." else "Playback unavailable on this computer.")
-        else -> finish("Connection interrupted. Check the LAN and reconnect.")
+        is HostKeyChangedException -> finish(PlaybackCloseReason.HOST_KEY_CHANGED)
+        is LanFailure -> finish(if (error.unauthorized()) PlaybackCloseReason.ACCESS_DENIED else PlaybackCloseReason.UNAVAILABLE)
+        else -> finish(PlaybackCloseReason.CONNECTION_LOST)
     }
 
-    private fun changed() = finish("Source changed. Refresh the folder and reopen the file.", save = false)
+    private fun changed() = finish(PlaybackCloseReason.MEDIA_INVALIDATED)
 
-    fun finish(message: String? = null, save: Boolean = true) {
+    fun finish(
+        reason: PlaybackCloseReason = PlaybackCloseReason.VOLUNTARY_CLOSE,
+        save: Boolean = reason == PlaybackCloseReason.VOLUNTARY_CLOSE ||
+            reason == PlaybackCloseReason.CONNECTION_LOST || reason == PlaybackCloseReason.UNAVAILABLE
+    ) {
         val request = current ?: return
         if (save) checkpoint()
         current = null
@@ -256,7 +287,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
         exo.stop()
         exo.clearMediaItems()
         player.clock = null
-        request.finished(message)
+        request.finished(reason)
     }
 
     fun release() {

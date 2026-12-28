@@ -16,6 +16,8 @@ android {
         versionName = "0.1"
     }
     buildFeatures { compose = true }
+    // The service integration tests use Media3's actual notification provider and resources.
+    testOptions.unitTests.isIncludeAndroidResources = true
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

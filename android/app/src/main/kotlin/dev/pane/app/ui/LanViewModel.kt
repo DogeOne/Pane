@@ -11,15 +11,21 @@ import dev.pane.app.data.*
 import dev.pane.app.lan.*
 import dev.pane.app.netguard.AndroidPathMonitor
 import dev.pane.app.netguard.DirectPathState
+import dev.pane.app.netguard.MonitoredPath
 import dev.pane.app.player.*
 import dev.pane.app.transport.*
 import kotlinx.coroutines.*
 import java.time.Instant
 
-internal class LanViewModel(private val app: Application) : AndroidViewModel(app), ServiceConnection {
+internal class LanViewModel @JvmOverloads constructor(
+    private val app: Application,
+    val permission: LocalNetworkPermissionController = androidPermission(app),
+    openRepository: () -> PaneRepository = { PaneRepository.open(app) },
+    private val observePath: (Endpoint, (DirectPathState) -> Unit) -> MonitoredPath =
+        { peer, report -> AndroidPathMonitor(app, peer, permission, report) }
+) : AndroidViewModel(app), ServiceConnection {
     var state by mutableStateOf(LanState())
         private set
-    val permission = androidPermission(app)
     var grant by mutableStateOf(permission.state)
         private set
     var discovered by mutableStateOf(listOf<DiscoveryHint>())
@@ -29,10 +35,23 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
     var playback by mutableStateOf<PlaybackController?>(null)
         private set
 
-    private lateinit var repository: PaneRepository
     private var saved = emptyMap<String, Endpoint>()
+    // Local startup belongs to the ViewModel. A permission prompt or a route change may
+    // cancel an action waiting for it, but must never cancel opening Room or loading PCs.
+    private val local = viewModelScope.async {
+        try {
+            val repository = withContext(Dispatchers.IO) { openRepository() }
+            reload(repository)
+            repository
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            note("Secure storage unavailable. Reopen Pane to try again.")
+            null
+        }
+    }
     private var host: String? = null
-    private var monitor: AndroidPathMonitor? = null
+    private var monitor: MonitoredPath? = null
     private var api: PaneLanApi? = null
     private var pairing: PairingClient? = null
     private var action: Job? = null
@@ -46,6 +65,8 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
                 selected = null
                 discovered = emptyList()
                 disconnect(Connection.PERMISSION, grant.guidance)
+            } else if (state.connection == Connection.PERMISSION) {
+                state = state.copy(connection = Connection.OFFLINE, message = null)
             }
         }
     }
@@ -57,13 +78,9 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
     init {
         permission.refresh()
         grant = permission.state
-        run {
-            repository = withContext(Dispatchers.IO) { PaneRepository.open(app) }
-            reload()
-        }
     }
 
-    private suspend fun reload() {
+    private suspend fun reload(repository: PaneRepository) {
         val (rows, timestamp) = withContext(Dispatchers.IO) { repository.hosts() to repository.settings().lastSyncUtc }
         saved = rows.mapNotNull { row ->
             val address = row.lanHint?.let { runCatching { Endpoint.parse(it) }.getOrNull() }
@@ -75,12 +92,14 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
 
     fun note(message: String?) { state = state.copy(message = message) }
 
-    private fun run(block: suspend () -> Unit) {
+    private fun run(block: suspend (PaneRepository) -> Unit) {
         if (state.busy) return
         state = state.copy(busy = true, message = null)
         action = viewModelScope.launch {
             try {
-                block()
+                val repository = local.await()
+                if (repository == null) note("Secure storage unavailable. Reopen Pane to try again.")
+                else block(repository)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -112,9 +131,10 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
         pairing?.close()
         pairing = null
         ready = null
-        playback?.finish(save = reason != Connection.REVOKED)
-        api?.close()
+        val client = api
         api = null
+        playback?.finish(save = reason != Connection.REVOKED)
+        client?.close()
         host = null
         monitor?.close()
         monitor = null
@@ -126,10 +146,10 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
         note("Selected a nearby computer. Its identity will be checked when connecting.")
     }
 
-    private suspend fun verify(peer: Endpoint): AndroidPathMonitor {
+    private suspend fun verify(peer: Endpoint): MonitoredPath {
         val ticket = ++routeGeneration
         monitor?.close()
-        val path = AndroidPathMonitor(app, peer, permission) { route ->
+        val path = observePath(peer) { route ->
             app.mainExecutor.execute {
                 if (routeGeneration != ticket) return@execute
                 if (route != DirectPathState.VERIFIED_LAN && (api != null || pairing != null)) {
@@ -149,7 +169,7 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
         state = state.copy(screen = Screen.PAIR)
     }
 
-    fun pair(text: String, address: String, name: String) = run {
+    fun pair(text: String, address: String, name: String) = run { repository ->
         val invite = try { parseInvite(text) }
             catch (expired: ExpiredInvite) { throw expired }
             catch (_: Exception) { throw IllegalArgumentException() }
@@ -175,7 +195,7 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
                     }
                 }
             }
-            reload()
+            reload(repository)
             state = state.paired()
         } catch (e: Exception) {
             if (Instant.parse(invite["expiresAt"].asString) <= Instant.now()) throw ExpiredInvite()
@@ -189,7 +209,7 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
 
     fun connect(computer: Computer, manual: String) {
         disconnect(Connection.CHECKING, null)
-        run {
+        run { repository ->
             val peer = when {
                 manual.isNotBlank() -> permission.manual(manual.trim())
                 selected?.id == computer.id -> checkNotNull(selected).business
@@ -203,14 +223,14 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
                     PaneLanApi(BusinessClient.connect(repository, computer.id, route.guard) {}).also { opened = it }
                 }
                 api = client
-                loadShares(client)
+                loadShares(client, repository)
             } finally {
                 if (api !== opened) opened?.close()
             }
         }
     }
 
-    private suspend fun loadShares(client: PaneLanApi) {
+    private suspend fun loadShares(client: PaneLanApi, repository: PaneRepository) {
         val id = checkNotNull(host)
         val (summary, shares, sync) = withContext(Dispatchers.IO) {
             Triple(client.diagnostics(), client.shares(), repository.synced(id))
@@ -219,7 +239,7 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
             shares = shares, lastSyncUtc = sync, share = null, path = "", entries = emptyList(), nextCursor = null)
     }
 
-    fun open(folder: Share, path: String = "", cursor: String? = null) = run {
+    fun open(folder: Share, path: String = "", cursor: String? = null) = run { repository ->
         if (!folder.browse) {
             state = state.denied()
             return@run
@@ -232,7 +252,7 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
 
     fun refresh() {
         if (state.screen == Screen.FOLDER) open(checkNotNull(state.share), state.path)
-        else run { loadShares(checkNotNull(api)) }
+        else run { loadShares(checkNotNull(api), it) }
     }
 
     fun choose(entry: Entry) {
@@ -240,19 +260,24 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
         val path = listOf(state.path, entry.name).filter { it.isNotEmpty() }.joinToString("/")
         if (entry.directory) return open(share, path)
         if (!share.preview || !share.stat) return note("The PC must grant stat and preview to play this file.")
-        run {
+        run { repository ->
             val computer = checkNotNull(host)
             val client = checkNotNull(api)
             val guard = checkNotNull(monitor).guard
             val request = withContext(Dispatchers.IO) {
-                val live = client.stat(share.id, path)
-                if (live.version != entry.version) throw MediaVersionMismatchException()
-                val probe = client.probeMedia(live.fileId, live.version)
-                val movie = Movie(computer, share.id, path, live.version, probe.durationMs)
+                fun connect(onEpoch: (Long) -> Unit) =
+                    PaneLanApi(BusinessClient.connect(repository, computer, guard, onEpoch))
+                // The daemon pins an open reader to the probing connection. Release it
+                // before loading progress, even if the service never starts playback.
+                val movie = connect {}.use { probe ->
+                    val live = probe.stat(share.id, path)
+                    if (live.directory || live.version != entry.version) throw MediaVersionMismatchException()
+                    val info = probe.probeMedia(live.fileId, live.version)
+                    Movie(computer, share.id, path, live.version, info.durationMs)
+                }
                 val progress = ResumeProgress(movie, repository, client)
-                PlaybackRequest(movie, progress.load(), progress,
-                    { onEpoch -> PaneLanApi(BusinessClient.connect(repository, computer, guard, onEpoch)) }) { message ->
-                    if (api === client) state = state.copy(screen = Screen.FOLDER, message = message)
+                PlaybackRequest(movie, progress.load(), progress, ::connect) { reason ->
+                    if (api === client) playbackClosed(reason)
                 }
             }
             ready = request
@@ -262,6 +287,22 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
                 check(bound)
             }
             launchPlayer()
+        }
+    }
+
+    private fun playbackClosed(reason: PlaybackCloseReason) {
+        when (reason) {
+            PlaybackCloseReason.CONNECTION_LOST ->
+                disconnect(Connection.OFFLINE, "Connection interrupted. Check the LAN and reconnect.")
+            PlaybackCloseReason.HOST_KEY_CHANGED ->
+                disconnect(Connection.UNVERIFIED, "Host key changed. Verify the PC and pair again.")
+            PlaybackCloseReason.ACCESS_DENIED ->
+                disconnect(Connection.UNVERIFIED, "Playback authorization lost. Check access and reconnect.")
+            PlaybackCloseReason.MEDIA_INVALIDATED ->
+                state = state.copy(screen = Screen.FOLDER, message = "Source changed. Refresh the folder and reopen the file.")
+            PlaybackCloseReason.UNAVAILABLE ->
+                state = state.copy(screen = Screen.FOLDER, message = "Playback unavailable. Check the file format.")
+            PlaybackCloseReason.VOLUNTARY_CLOSE -> state = state.copy(screen = Screen.FOLDER, message = null)
         }
     }
 
@@ -286,11 +327,11 @@ internal class LanViewModel(private val app: Application) : AndroidViewModel(app
     fun retire(id: String?) {
         disconnect(Connection.REVOKED, null)
         state = state.copy(screen = Screen.COMPUTERS)
-        run {
+        run { repository ->
             withContext(Dispatchers.IO) {
                 if (id == null) repository.rotateIdentity() else repository.revoke(id)
             }
-            reload()
+            reload(repository)
             note(if (id == null) "Phone identity rotated. Pair all computers again." else "Local pairing revoked.")
         }
     }
