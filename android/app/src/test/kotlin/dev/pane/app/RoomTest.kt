@@ -75,6 +75,23 @@ class RoomTest {
         assertTrue(repo.favorites("other").isEmpty())
     }
 
+    @Test fun verifiedCustomPortSurvivesFolderSyncAndRestartInRecencyOrder() {
+        repo.paired("a", "Alpha", pin, null, secret)
+        repo.paired("z", "Zulu", pin, null, secret)
+        repo.connected("z", Endpoint.parse("192.168.1.1:44888"))
+        repo.connected("a", Endpoint.parse("192.168.1.2:44999"))
+        now++
+        repo.synced("pc", Endpoint.parse("10.1.1.2:51123"))
+        now++
+        repo.synced("pc")
+        db.close()
+        open()
+        assertEquals(listOf("pc", "a", "z"), repo.hosts().map { it.hostId })
+        assertEquals("10.1.1.2:51123", repo.hosts().first().lanHint)
+        repo.revoke("pc")
+        assertNull(repo.hosts().first().lanHint)
+    }
+
     @Test fun offlineRestartKeepsSyncAndProgress() {
         val movie = Movie("pc", "movies", "nested/test.mp4", fileVersion(), 60000)
         fun resume(target: Movie) = ResumeProgress(target, { throw IOException() },

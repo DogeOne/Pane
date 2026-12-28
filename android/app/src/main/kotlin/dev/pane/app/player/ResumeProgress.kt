@@ -8,7 +8,7 @@ import java.io.IOException
 import java.time.Instant
 
 data class Movie(val host: String, val share: String, val path: String, val version: FileVersion, val duration: Long,
-                 val tracks: List<Track> = emptyList()) {
+                 val tracks: List<Track> = emptyList(), val audioOnly: Boolean = false) {
     val audioTracks = tracks.filter { it.type == "audio" }
     val subtitleTracks = tracks.filter { it.type == "subtitle" && (it.subtitleKind == "text" || it.subtitleKind == "bitmap") }
 }

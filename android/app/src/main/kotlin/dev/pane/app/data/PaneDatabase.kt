@@ -52,12 +52,14 @@ internal interface StateDao {
     @Query("SELECT * FROM IdentityEntity WHERE slot=1") fun identity(): IdentityEntity?
     @Upsert fun save(value: IdentityEntity)
     @Query("SELECT * FROM PairedHostEntity WHERE hostId=:host") fun host(host: String): PairedHostEntity?
-    @Query("SELECT * FROM PairedHostEntity ORDER BY displayName") fun hosts(): List<PairedHostEntity>
+    @Query("SELECT * FROM PairedHostEntity ORDER BY lastConnectedAtUtc DESC, displayName ASC")
+    fun hosts(): List<PairedHostEntity>
     @Upsert fun save(value: PairedHostEntity)
     @Query("UPDATE PairedHostEntity SET status='REVOKED', sealedPairingSecret=NULL, lanHint=NULL WHERE hostId=:host")
     fun revoke(host: String)
-    @Query("UPDATE PairedHostEntity SET lastConnectedAtUtc=:time WHERE hostId=:host AND status='PAIRED'")
-    fun connected(host: String, time: Long)
+    @Query("UPDATE PairedHostEntity SET lastConnectedAtUtc=:time, lanHint=COALESCE(:lanHint, lanHint) " +
+        "WHERE hostId=:host AND status='PAIRED'")
+    fun connected(host: String, time: Long, lanHint: String? = null)
     @Query("SELECT * FROM AppSettingsEntity WHERE slot=1") fun settings(): AppSettingsEntity?
     @Query("UPDATE AppSettingsEntity SET lastSyncUtc=:time WHERE slot=1") fun synced(time: Long)
     @Upsert fun save(value: AppSettingsEntity)

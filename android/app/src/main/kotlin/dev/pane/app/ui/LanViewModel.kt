@@ -24,6 +24,8 @@ import dev.pane.app.player.*
 import dev.pane.app.protocol.hex
 import dev.pane.app.protocol.sha256
 import dev.pane.app.transport.*
+import dev.pane.app.transfer.PaneTransferService
+import dev.pane.app.transfer.TransferQueue
 import kotlinx.coroutines.*
 import java.io.IOException
 import java.time.Instant
@@ -48,13 +50,39 @@ internal class LanViewModel @JvmOverloads constructor(
         private set
 
     private val prefs = app.getSharedPreferences("browser", Context.MODE_PRIVATE)
+    var autoConnect by mutableStateOf(prefs.getBoolean("autoConnect", false))
+        private set
+    private var recentId: String? = null
+
+    fun rememberAutoConnect(enabled: Boolean) {
+        autoConnect = enabled
+        prefs.edit { putBoolean("autoConnect", enabled) }
+    }
+
+    // Called only from the successful AuthGate callback, never from a plain resume.
+    fun afterUnlock() {
+        foreground()
+        if (!autoConnect) return
+        val generation = routeGeneration
+        viewModelScope.launch {
+            local.await() ?: return@launch
+            if (generation != routeGeneration || !foreground || !autoConnect || api != null ||
+                state.screen !in setOf(Screen.COMPUTERS, Screen.SHARES) || state.busy) return@launch
+            val pc = state.computers.firstOrNull { it.id == recentId && !it.revoked } ?: return@launch
+            val endpoint = saved[pc.id] ?: return@launch
+            if (permission.grant(endpoint) != null) connect(pc, "", useSaved = true)
+        }
+    }
     private var preferredSort = SortBy.entries.firstOrNull { it.name == prefs.getString("sort", null) } ?: SortBy.NAME
     private var preferredOrder = SortOrder.entries.firstOrNull { it.name == prefs.getString("order", null) } ?: SortOrder.ASC
     private var preferredView = ViewMode.entries.firstOrNull { it.name == prefs.getString("view", null) } ?: ViewMode.LIST
     private val folders = FolderHistory()
     val thumbnails = ThumbnailStore()
+    val temporary = TemporaryOpens(app)
+    private var expireHandoff: Job? = null
     private val previewJobs = mutableSetOf<Job>()
     private var foreground = true
+    private var lockDelayMs = 0L
     var sprite by mutableStateOf<Sprite?>(null)
         private set
     private var saved = emptyMap<String, Endpoint>()
@@ -81,6 +109,11 @@ internal class LanViewModel @JvmOverloads constructor(
     private var api: PaneLanApi? = null
     private var pairing: PairingClient? = null
     private var action: Job? = null
+    private var batch: TransferQueue? = null
+    private var transferToken = 0
+    private var uploadedWhileAway: SharePath? = null
+    var retry by mutableStateOf<TransferQueue?>(null)
+        private set
     private var agentPoll: Job? = null
     private var bound = false
     private var ready: PlaybackRequest? = null
@@ -108,13 +141,17 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     private suspend fun reload(repository: PaneRepository) {
-        val (rows, timestamp) = withContext(Dispatchers.IO) { repository.hosts() to repository.settings().lastSyncUtc }
+        val (rows, settings) = withContext(Dispatchers.IO) { repository.hosts() to repository.settings() }
+        lockDelayMs = settings.autoLockSeconds * 1000L
         saved = rows.mapNotNull { row ->
             val address = row.lanHint?.let { runCatching { Endpoint.parse(it) }.getOrNull() }
-            address?.let { row.hostId to it.copy(port = 44771) }
+            // Before the first business connection the legacy hint is the pairing listener.
+            address?.let { row.hostId to if (row.lastConnectedAtUtc == null && it.port == 44772)
+                Endpoint(it.address, 44771) else it }
         }.toMap()
+        recentId = rows.firstOrNull { it.status == HostStatus.PAIRED && it.lastConnectedAtUtc != null }?.hostId
         state = state.copy(computers = rows.map { Computer(it.hostId, it.displayName, it.status == HostStatus.REVOKED) },
-            lastSyncUtc = timestamp)
+            lastSyncUtc = settings.lastSyncUtc)
     }
 
     fun note(message: UiMessage?) { state = state.copy(message = message) }
@@ -135,7 +172,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 handleFailure(e)
             } finally {
                 if (isActive) {
-                    state = state.copy(busy = false, sas = null, transfer = null)
+                    state = state.copy(busy = false, sas = null)
                     pollAgentSession()
                 }
             }
@@ -167,7 +204,6 @@ internal class LanViewModel @JvmOverloads constructor(
             route != null && route != DirectPathState.VERIFIED_LAN ->
                 disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
             e is LanFailure -> note(UiMessage(R.string.request_failed, e.status))
-            state.transfer != null -> note(UiMessage(R.string.transfer_failed))
             e is InvalidResponse -> note(UiMessage(if (state.tab == HostTab.AGENTS)
                 R.string.agent_load_failed else R.string.operation_failed))
             else -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
@@ -178,11 +214,19 @@ internal class LanViewModel @JvmOverloads constructor(
         action?.cancel()
         agentPoll?.cancel()
         routeGeneration++
+        val interrupted = batch
+        stopBatch()
+        retry = when {
+            reason == Connection.REVOKED || message?.id == R.string.host_key_changed -> null
+            else -> interrupted ?: retry
+        }
+        temporary.clear()
         clearPreviews()
         folders.clear()
         mediaOrigin = null
         picked = null
         uploadFolder = null
+        uploadedWhileAway = null
         pairing?.close()
         pairing = null
         ready = null
@@ -262,34 +306,46 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
-    fun connect(computer: Computer, manual: String) {
+    fun connect(computer: Computer, manual: String, useSaved: Boolean = false) {
+        if (computer.revoked) return
         disconnect(Connection.CHECKING, null)
+        if (retry?.host != computer.id) retry = null
         run { repository ->
-            val peer = when {
-                manual.isNotBlank() -> permission.manual(manual.trim())
-                selected?.id == computer.id -> checkNotNull(selected).business
-                else -> saved[computer.id] ?: throw IllegalArgumentException()
-            }
-            val route = verify(peer)
-            host = computer.id
+            var attempted = manual.trim()
             var opened: PaneLanApi? = null
             try {
+                val peer = when {
+                    attempted.isNotBlank() -> permission.manual(attempted)
+                    !useSaved && selected?.id == computer.id -> checkNotNull(selected).business
+                    else -> saved[computer.id] ?: throw IllegalArgumentException()
+                }
+                attempted = peer.authority()
+                val route = verify(peer)
+                host = computer.id
                 val client = withContext(Dispatchers.IO) {
                     PaneLanApi(BusinessClient.connect(repository, computer.id, route.guard) {}).also { opened = it }
                 }
                 api = client
-                loadShares(client, repository)
+                loadShares(client, repository, peer)
+                selected = null
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (e is IllegalArgumentException) disconnect(Connection.OFFLINE, UiMessage(R.string.invalid_endpoint))
+                else handleFailure(e)
+                if (monitor != null) disconnect(Connection.OFFLINE, state.message)
+                state = state.copy(screen = Screen.COMPUTERS, failedEndpoint = attempted.takeIf { it.isNotBlank() })
             } finally {
                 if (api !== opened) opened?.close()
             }
         }
     }
 
-    private suspend fun loadShares(client: PaneLanApi, repository: PaneRepository) {
+    private suspend fun loadShares(client: PaneLanApi, repository: PaneRepository, peer: Endpoint? = null) {
         val id = checkNotNull(host)
         val (summary, shares, sync) = withContext(Dispatchers.IO) {
-            Triple(client.diagnostics(), client.shares(), repository.synced(id))
+            Triple(client.diagnostics(), client.shares(), repository.synced(id, peer))
         }
+        if (peer != null) reload(repository)
         val favorites = withContext(Dispatchers.IO) { repository.favorites(id) }
         folders.clear()
         clearPreviews()
@@ -738,6 +794,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun prepareUpload(): Boolean {
         if (state.busy || !state.available || state.share?.upload != true) return false
+        if (!canTransfer()) return false
         uploadFolder = state.directory
         return true
     }
@@ -765,7 +822,7 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun download(item: Selection) {
-        if (state.selection != item || state.share?.download != true || item.entry.directory) return
+        if (state.selection != item || state.share?.download != true || item.entry.directory || !canTransfer()) return
         val initial = Transfer(item.entry.name, false, size = item.entry.version.size)
         val canStat = state.share?.stat == true
         dismissSelection()
@@ -787,33 +844,101 @@ internal class LanViewModel @JvmOverloads constructor(
         return live
     }
 
-    // A dedicated, guarded connection releases upload staging and download pins on every exit.
-    private fun transfer(initial: Transfer, block: suspend (PaneLanApi, Int, (Transfer) -> Unit) -> Unit) = run { repo ->
-        val id = checkNotNull(host)
-        val guard = checkNotNull(monitor).guard
-        state = state.copy(transfer = initial)
-        val job = currentCoroutineContext().job
-        withContext(Dispatchers.IO) {
-            transferGroups(initial.count, { PaneLanApi(BusinessClient.connect(repo, id, guard) {}) }) { client, index ->
-                block(client, index) { progress ->
-                    app.mainExecutor.execute {
-                        if (job.isActive && state.transfer != null) state = state.copy(transfer = progress)
-                    }
-                }
-            }
+    private fun canTransfer(): Boolean {
+        if (batch == null && retry == null) return true
+        note(UiMessage(R.string.transfer_busy))
+        return false
+    }
+
+    private fun transfer(initial: Transfer, block: suspend (PaneLanApi, Int, (Transfer) -> Unit) -> Unit) {
+        if (!state.available || !foreground || !canTransfer()) return
+        startBatch(TransferQueue(checkNotNull(host), state.directory, initial, block))
+    }
+
+    private fun startBatch(queue: TransferQueue) {
+        val guard = monitor?.guard ?: return
+        if (!foreground || state.busy || batch != null || queue.host != host || !state.available) return
+        val initial = queue.initial
+        val token = try {
+            PaneTransferService.start(app, initial, ::cancelTransfer)
+        } catch (_: RuntimeException) {
+            retry = queue
+            return note(UiMessage(R.string.transfer_start_failed))
         }
-        state = state.copy(transfer = null)
-        if (initial.upload) {
-            reloadFolder(repo)
-            note(UiMessage(R.string.uploaded))
-        } else note(UiMessage(if (Build.VERSION.SDK_INT >= 29) R.string.downloaded else R.string.downloaded_private))
+        transferToken = token
+        batch = queue
+        retry = null
+        state = state.copy(transfer = initial, collapsed = false, busy = true, message = null)
+        viewModelScope.launch {
+            val repository = checkNotNull(local.await())
+            if (token != transferToken) return@launch
+            queue.start(viewModelScope, { PaneLanApi(BusinessClient.connect(repository, queue.host, guard) {}) },
+                progress = { item ->
+                    app.mainExecutor.execute {
+                        if (token == transferToken) {
+                            PaneTransferService.update(token, item)
+                            state = state.copy(transfer = item)
+                        }
+                    }
+                }, finished = { error ->
+                    if (token == transferToken) finishBatch(queue, error)
+                })
+        }
+    }
+
+    private fun finishBatch(queue: TransferQueue, error: Exception?) {
+        batch = null
+        stopBatch()
+        val upload = queue.initial.upload
+        if (upload) {
+            folders.invalidate(queue.folder)
+            if (!foreground && error == null) uploadedWhileAway = queue.folder
+        }
+        if (error != null) {
+            retry = queue
+            when {
+                error is HostKeyChangedException || monitor?.guard?.state != DirectPathState.VERIFIED_LAN ||
+                    error is LanFailure && (error.status == 401 || error.status == 403 && !error.denied) ->
+                    handleFailure(error)
+                error is MutationFailure && error.uncertain -> note(UiMessage(R.string.operation_uncertain))
+                else -> note(UiMessage(R.string.transfer_failed))
+            }
+        } else if (upload && foreground && !state.busy && state.screen == Screen.FOLDER &&
+            state.directory == queue.folder) {
+            run { reloadFolder(it); note(UiMessage(R.string.uploaded)) }
+        } else note(UiMessage(when {
+            upload -> R.string.uploaded
+            Build.VERSION.SDK_INT >= 29 -> R.string.downloaded
+            else -> R.string.downloaded_private
+        }))
+    }
+
+    private fun stopBatch() {
+        batch?.stop()
+        batch = null
+        PaneTransferService.finish(transferToken)
+        transferToken = 0
+        if (state.transfer != null) state = state.copy(transfer = null, busy = state.collapsed && state.busy, collapsed = false)
+    }
+
+    fun retryFailed() {
+        val queue = retry ?: return
+        val share = state.shares.find { it.id == queue.folder.shareId }
+        if (share == null || (if (queue.initial.upload) !share.upload else !share.download))
+            return note(UiMessage(R.string.share_denied))
+        startBatch(queue)
+    }
+
+    fun dismissRetry() { retry = null; note(null) }
+
+    fun expandTransfer() {
+        if (state.transfer != null && !state.busy) state = state.copy(collapsed = false, busy = true)
     }
 
     fun cancelTransfer() {
         val current = state.transfer ?: return
-        action?.cancel()
-        state = state.copy(transfer = null, busy = false, message = UiMessage(
-            if (current.upload) R.string.upload_cancelled else R.string.transfer_cancelled))
+        stopBatch()
+        note(UiMessage(if (current.upload) R.string.upload_cancelled else R.string.transfer_cancelled))
     }
 
     private fun clearPreviews() {
@@ -845,8 +970,11 @@ internal class LanViewModel @JvmOverloads constructor(
                     e is LanFailure && e.fileIdExpired -> note(UiMessage(R.string.source_changed))
                     e is LanFailure -> if (e.status == 401 || e.status == 403)
                         disconnect(Connection.UNVERIFIED, UiMessage(R.string.share_denied))
-                    e is MediaVersionMismatchException -> thumbnails.clear()
-                    e is InvalidResponse || e is android.graphics.ImageDecoder.DecodeException -> Unit
+                    e is MediaVersionMismatchException -> {
+                        thumbnails.clear()
+                        note(UiMessage(R.string.source_changed))
+                    }
+                    e is DocumentFailure || e is InvalidResponse || e is android.graphics.ImageDecoder.DecodeException -> Unit
                     e is IOException -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
                 }
             }
@@ -901,10 +1029,36 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private fun childPath(entry: Entry) = listOf(state.path, entry.name).filter { it.isNotEmpty() }.joinToString("/")
 
+    fun requireInstallAccess(item: Selection) {
+        check(foreground && state.opened == item && state.screen == Screen.INSTALL && state.available)
+        checkNotNull(api).requireActive()
+    }
+
+    suspend fun stream(item: Selection, limit: Long = item.entry.version.size,
+                       consume: (ByteArray) -> Unit): Boolean {
+        if (state.opened != item || state.share?.id != item.path.shareId || state.share?.stat != true) return false
+        return withReader { client ->
+            client.readOriginal(item, limit) {
+                try { consume(it) } catch (_: IOException) { throw DocumentFailure() }
+            }
+            true
+        } == true && state.opened == item && foreground
+    }
+
+    suspend fun bytes(item: Selection, limit: Int): ByteArray? {
+        val data = ByteArray(minOf(item.entry.version.size, limit.toLong()).toInt())
+        var offset = 0
+        val ok = stream(item, limit.toLong()) {
+            it.copyInto(data, offset)
+            offset += it.size
+        }
+        return data.takeIf { ok }
+    }
+
     fun choose(entry: Entry) {
         val share = state.share ?: return
-        if (state.busy || entry !in state.entries) return
-        if (!entry.directory && !entry.isImage && !entry.isVideo) return actions(entry)
+        if (!foreground || !state.available || state.busy || entry !in state.entries) return
+        if (!entry.kind.opensDirectly) return actions(entry)
         if (state.query != null) {
             run { repo ->
                 val path = checkNotNull(api).locate(state.directory, entry)
@@ -912,30 +1066,40 @@ internal class LanViewModel @JvmOverloads constructor(
             }
             return
         }
-        val path = childPath(entry)
-        if (entry.directory) return open(share, path)
-        if (!share.preview || !share.stat) return note(UiMessage(if (entry.isImage) R.string.preview_permission else R.string.play_permission))
-        if (entry.isImage) {
-            state = state.copy(screen = Screen.IMAGE, image = entry, message = null)
-            return
+        if (entry.directory) return open(share, childPath(entry))
+        if (!share.preview || !share.stat) return note(UiMessage(
+            if (entry.isVideo || entry.kind == FileKind.AUDIO) R.string.play_permission else R.string.preview_permission))
+        val item = Selection(entry, state.directory.child(entry.name))
+        if (entry.isVideo || entry.kind == FileKind.AUDIO) run { play(it, share, item.path.relativePath, entry) }
+        else openReader(share, item)
+    }
+
+    private fun openReader(share: Share, item: Selection, origin: LanState? = null) {
+        val entry = item.entry
+        mediaOrigin = origin
+        val screen = when (entry.kind) {
+            FileKind.TEXT, FileKind.CODE -> Screen.TEXT_VIEWER
+            FileKind.PDF -> Screen.PDF_VIEWER
+            FileKind.APK -> Screen.INSTALL
+            FileKind.PHOTO -> Screen.IMAGE
+            else -> Screen.DOC_VIEWER
         }
-        run { play(it, share, path, entry) }
+        val folder = if (origin == null) state else state.copy(share = share, path = item.path.parent.relativePath,
+            entries = listOf(entry), nextCursor = null, query = null)
+        state = folder.copy(screen = screen, image = entry.takeIf { it.isImage }, opened = item, message = null)
     }
 
     private suspend fun openLocated(repo: PaneRepository, share: Share, item: Selection) {
         val (entry, path) = item
         if (entry.directory) {
             fetchFolder(repo, share, path.relativePath, null, preferredSort, preferredOrder)
-        } else if ((!entry.isImage && !entry.isVideo) || !share.preview || !share.stat) {
+        } else if (!entry.kind.opensDirectly || !share.preview || !share.stat) {
             fetchFolder(repo, share, path.parent.relativePath, null, preferredSort, preferredOrder)
             state = state.copy(selection = item)
         } else {
             val origin = state.copy(busy = false)
-            if (entry.isImage) {
-                mediaOrigin = origin
-                state = state.copy(screen = Screen.IMAGE, share = share, path = path.parent.relativePath,
-                    entries = listOf(entry), image = entry, nextCursor = null, query = null)
-            } else play(repo, share, path.relativePath, entry, origin)
+            if (entry.isVideo || entry.kind == FileKind.AUDIO) play(repo, share, path.relativePath, entry, origin)
+            else openReader(share, item, origin)
         }
     }
 
@@ -950,11 +1114,15 @@ internal class LanViewModel @JvmOverloads constructor(
             // before loading progress, even if the service never starts playback.
             val movie = connect {}.use { probe ->
                 val grant = probe.freshGrant(share.id, path, entry.version)
-                val info = grant.withId { probe.probeMedia(it, entry.version) }
-                Movie(computer, share.id, path, entry.version, info.durationMs, info.tracks)
+                // Audio-only media has no video stream for the PC probe. Media3 extracts its timeline.
+                if (entry.kind == FileKind.AUDIO) Movie(computer, share.id, path, entry.version, 0, audioOnly = true)
+                else {
+                    val info = grant.withId { probe.probeMedia(it, entry.version) }
+                    Movie(computer, share.id, path, entry.version, info.durationMs, info.tracks)
+                }
             }
             val progress = ResumeProgress(movie, repository, client)
-            PlaybackRequest(movie, progress.load(), progress, ::connect) { reason ->
+            PlaybackRequest(movie, if (movie.audioOnly) 0 else progress.load(), progress, ::connect) { reason ->
                 if (api === client) playbackClosed(reason)
             }
         }
@@ -969,9 +1137,10 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     private fun returnFromMedia(message: UiMessage? = null) {
-        val browser = mediaOrigin ?: state.copy(screen = Screen.FOLDER, image = null)
+        temporary.clear()
+        val browser = mediaOrigin ?: state.copy(screen = Screen.FOLDER, image = null, opened = null)
         mediaOrigin = null
-        state = browser.copy(message = message)
+        state = browser.copy(message = message, transfer = state.transfer, collapsed = state.collapsed)
     }
 
     private fun playbackClosed(reason: PlaybackCloseReason) {
@@ -1022,7 +1191,10 @@ internal class LanViewModel @JvmOverloads constructor(
     fun back() {
         ready = null
         agentPoll?.cancel()
-        if (state.transfer != null) return cancelTransfer()
+        if (state.transfer != null && !state.collapsed) {
+            state = state.copy(collapsed = true, busy = false)
+            return
+        }
         if (state.busy && state.screen != Screen.PAIR) {
             action?.cancel()
             state = state.copy(busy = false)
@@ -1033,7 +1205,10 @@ internal class LanViewModel @JvmOverloads constructor(
                 selectTab(HostTab.AGENTS)
             }
             Screen.PLAYER -> playback?.finish()
-            Screen.IMAGE -> returnFromMedia()
+            Screen.IMAGE, Screen.PDF_VIEWER, Screen.TEXT_VIEWER, Screen.DOC_VIEWER, Screen.INSTALL -> {
+                clearPreviews()
+                returnFromMedia()
+            }
             Screen.FOLDER -> if (state.query != null) {
                 open(checkNotNull(state.share), state.path)
             } else if (state.path.isEmpty()) {
@@ -1049,20 +1224,33 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun foreground() {
         foreground = true
+        expireHandoff?.cancel()
+        if (temporary.handedOff) temporary.clear()
         if (state.screen == Screen.AGENT_SESSION) refreshAgentSession()
         else if (state.agentsVisible) selectTab(HostTab.AGENTS)
         picked?.let(::documentsPicked)
+        val uploaded = uploadedWhileAway
+        uploadedWhileAway = null
+        if (uploaded != null && state.screen == Screen.FOLDER && state.directory == uploaded && !state.busy) {
+            run { reloadFolder(it); note(UiMessage(R.string.uploaded)) }
+        }
     }
 
     fun background() {
         foreground = false
+        if (temporary.handedOff) {
+            // Give ACTION_VIEW time to acquire its descriptor until the authentication timeout.
+            expireHandoff = viewModelScope.launch {
+                delay(lockDelayMs)
+                temporary.clear()
+            }
+        } else temporary.clear()
         agentPoll?.cancel()
         clearPreviews()
         ready = null
-        if (state.transfer != null) cancelTransfer()
         // A pending stat/probe must not start a new movie after the gate has closed.
         if ((state.screen == Screen.FOLDER || state.screen == Screen.SHARES ||
-                state.screen == Screen.AGENT_SESSION) && state.busy) {
+                state.screen == Screen.AGENT_SESSION) && state.busy && (state.transfer == null || state.collapsed)) {
             action?.cancel()
             state = state.copy(busy = false)
         }

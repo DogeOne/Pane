@@ -67,7 +67,6 @@ private val SortBy.labelRes get() = when (this) {
             return
         }
     }
-    state.transfer?.let { TransferBanner(it, vm::cancelTransfer) }
     var search by remember(state.share, state.path, state.query) { mutableStateOf(state.query != null) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (state.share != null && state.query == null) SortMenu(state, vm)
@@ -86,7 +85,7 @@ private val SortBy.labelRes get() = when (this) {
     }
     if (search) FileSearch(vm)
     state.selection?.let { FileActions(vm, gate, it) }
-    PullToRefreshBox(isRefreshing = state.busy && state.transfer == null, onRefresh = vm::refreshVisible, modifier = Modifier.fillMaxSize()) {
+    PullToRefreshBox(isRefreshing = state.busy && (state.transfer == null || state.collapsed), onRefresh = vm::refreshVisible, modifier = Modifier.fillMaxSize()) {
         if (state.empty) Text(stringResource(when {
             state.query != null -> R.string.no_matches
             state.share == null -> R.string.no_shares
@@ -135,20 +134,62 @@ private val SortBy.labelRes get() = when (this) {
     DisposableEffect(memory, mode) { onDispose { memory[mode] = read() } }
 }
 
+internal data class Breadcrumb(val name: String, val relative: String)
+internal fun breadcrumbs(directory: SharePath): List<Breadcrumb> = buildList {
+    add(Breadcrumb(directory.shareId, ""))
+    if (directory.relativePath.isNotEmpty()) {
+        for (part in directory.relativePath.split('/')) {
+            val prefix = last().relative
+            add(Breadcrumb(part, if (prefix.isEmpty()) part else "$prefix/$part"))
+        }
+    }
+}
+
 @Composable internal fun Breadcrumbs(state: LanState, vm: LanViewModel) {
     val scroll = rememberScrollState()
     val share = checkNotNull(state.share)
-    val parts = listOf(share.id) + state.path.split('/').filter { it.isNotEmpty() }
-    LaunchedEffect(state.path, scroll.maxValue) {
+    val parts = remember(share, state.path) { breadcrumbs(state.directory) }
+    var expanded by remember(parts) { mutableStateOf(false) }
+    val expand = { expanded = true }
+    val label = stringResource(R.string.full_path)
+    LaunchedEffect(parts, scroll.maxValue) {
         if (scroll.maxValue != Int.MAX_VALUE) scroll.animateScrollTo(scroll.maxValue)
     }
-    Row(Modifier.horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
-        parts.forEachIndexed { i, name ->
+    Row(Modifier.fillMaxWidth().combinedClickable(onLongClickLabel = label, onLongClick = expand,
+        onClick = expand).horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
+        parts.forEachIndexed { i, part ->
             if (i > 0) Icon(Glyph.Next.image, null, Modifier.size(14.dp), tint = Color(0xff74938b))
-            val path = parts.subList(1, i + 1).joinToString("/")
-            TextButton({ vm.open(share, path) }, enabled = !state.busy, contentPadding = PaddingValues(6.dp)) {
-                Text(name, maxLines = 1, color = if (i == parts.lastIndex) MaterialTheme.colorScheme.onSurface
-                    else MaterialTheme.colorScheme.primary)
+            Box(Modifier.clip(RoundedCornerShape(12.dp)).combinedClickable(onLongClickLabel = label,
+                onLongClick = expand, onClick = { vm.open(share, part.relative) })
+                .heightIn(min = 48.dp).padding(horizontal = 7.dp), contentAlignment = Alignment.Center) {
+                Text(part.name, maxLines = 1, style = MaterialTheme.typography.labelLarge,
+                    color = if (i == parts.lastIndex) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary)
+            }
+        }
+    }
+    if (expanded) androidx.compose.ui.window.Dialog(onDismissRequest = { expanded = false }) {
+        val context = LocalContext.current
+        val full = parts.joinToString("/") { it.name }
+        Surface(shape = RoundedCornerShape(24.dp), tonalElevation = 3.dp) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 560.dp), contentPadding = PaddingValues(16.dp)) {
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        TextButton({ copyText(context, label, full) }) { Text(stringResource(R.string.copy_path)) }
+                    }
+                    Text(parts.joinToString(" / ") { it.name }, style = MaterialTheme.typography.bodyMedium)
+                    HorizontalDivider(Modifier.padding(vertical = 12.dp))
+                }
+                items(parts.size) { i ->
+                    val part = parts[i]
+                    Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
+                        .background(if (i == parts.lastIndex) Color(0xffd9f4ea) else Color.Transparent)
+                        .clickable(enabled = !state.busy) { expanded = false; vm.open(share, part.relative) }
+                        .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text((i + 1).toString(), Modifier.widthIn(min = 32.dp), color = MaterialTheme.colorScheme.primary)
+                        Text(part.name, Modifier.weight(1f))
+                    }
+                }
             }
         }
     }
@@ -203,7 +244,7 @@ private val SortBy.labelRes get() = when (this) {
             "$date  ·  $size  ·  $type"
         }
     }
-    val preview = visible && state.share?.preview == true && entry != null && (entry.isImage || entry.isVideo)
+    val preview = visible && state.share?.preview == true && entry?.kind?.thumbnail == true
     Surface(onClick = { if (entry != null) vm.choose(entry) else vm.open(checkNotNull(share)) },
         modifier = Modifier.fillMaxWidth(), enabled = !state.busy, shape = RoundedCornerShape(16.dp)) {
         if (grid) {
@@ -232,19 +273,15 @@ private val SortBy.labelRes get() = when (this) {
 }
 
 @Composable private fun Artwork(vm: LanViewModel, entry: Entry?, grid: Boolean, load: Boolean) {
-    val (glyph, tint) = when {
-        entry == null || entry.directory -> Glyph.Folder to Color(0xffba7410)
-        entry.isVideo -> Glyph.Video to Color(0xff6553bb)
-        entry.isImage -> Glyph.Picture to Color(0xff007f72)
-        else -> Glyph.File to Color(0xff4679a6)
-    }
+    val kind = entry?.kind ?: FileKind.FOLDER
     val size = if (grid) Modifier.fillMaxWidth().aspectRatio(1.6f) else Modifier.size(56.dp)
-    Box(size.clip(RoundedCornerShape(11.dp)).background(tint.copy(alpha = .11f)), contentAlignment = Alignment.Center) {
+    Box(size.clip(RoundedCornerShape(13.dp)).background(kind.accent.copy(alpha = .10f)), contentAlignment = Alignment.Center) {
         val preview = if (load && entry != null) key(entry.fileId, entry.version) {
             produceState<Preview?>(null) { value = vm.thumbnail(entry) }.value
         } else null
-        if (preview != null) Image(preview.bitmap, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
-        else Icon(glyph.image, null, Modifier.size(if (grid) 40.dp else 26.dp), tint)
+        if (preview != null) Image(preview.bitmap, null, Modifier.matchParentSize(),
+            contentScale = if (kind == FileKind.APK) ContentScale.Fit else ContentScale.Crop)
+        else FileTypeIcon(kind, Modifier.fillMaxSize(.76f))
         if (entry?.isVideo == true && (grid || preview?.durationMs != null)) {
             Row(Modifier.align(Alignment.BottomEnd).padding(if (grid) 5.dp else 2.dp)
                 .background(Color.Black.copy(alpha = .72f), RoundedCornerShape(6.dp))

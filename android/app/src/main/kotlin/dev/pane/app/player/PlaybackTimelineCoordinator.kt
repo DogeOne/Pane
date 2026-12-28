@@ -5,8 +5,25 @@ import dev.pane.app.api.*
 enum class Mode { ORIGINAL, TRANSCODE_FMP4, TRANSCODE_HLS }
 
 /** Main thread only. All targets and available bounds are original PTS in milliseconds. */
-class PlaybackTimelineCoordinator(val durationMs: Long) {
+class PlaybackTimelineCoordinator(duration: Long) {
+    var durationMs = duration
+        private set
+    var awaitingDuration = false
+        private set
     init { require(durationMs in 1..9007199254740991L) }
+
+    companion object {
+        // No invented duration goes to MediaSession or to the wire. This upper bound only
+        // allows the ORIGINAL clock to advance before an extractor publishes a duration.
+        fun streamingAudio() = PlaybackTimelineCoordinator(9007199254740991L).apply { awaitingDuration = true }
+    }
+
+    fun nativeDuration(duration: Long) {
+        if (mode != Mode.ORIGINAL || duration !in 1..9007199254740991L) return
+        awaitingDuration = false
+        durationMs = duration
+        window = Timeline(duration, 0, 0, duration, 0)
+    }
 
     var mode = Mode.ORIGINAL
         private set

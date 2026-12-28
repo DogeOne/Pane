@@ -46,6 +46,8 @@ class LocalizationTest {
             R.string.hashing, R.string.committing, R.string.verifying -> context.getString(id, "2 MB")
             R.string.transfer_progress -> context.getString(id, 20, "2 MB", "10 MB")
             R.string.batch_progress -> context.getString(id, 2, 3, "test.txt")
+            R.string.transfer_results, R.string.transfer_notification -> context.getString(id, 1, 2, 3)
+            R.string.endpoint_failed -> context.getString(id, "192.168.1.4:51113")
             else -> UiMessage(id).resolve(context)
         }
         val name = context.resources.getResourceEntryName(id)
@@ -141,6 +143,22 @@ class LocalizationTest {
         assertEquals("20% · 2 MB of 10 MB", en.getString(R.string.transfer_progress, 20, "2 MB", "10 MB"))
         assertEquals("Move to Trash", en.getString(R.string.move_trash))
         assertTrue(en.getString(R.string.trash_notice).contains("Pane Desktop"))
+    }
+
+    @Test fun directOpenTransfersAndReconnectUseLocalizedActionsAndEndpoint() {
+        val en = localized(Locale.US)
+        assertEquals("Copy path", en.getString(R.string.copy_path))
+        assertEquals("Retry failed", en.getString(R.string.transfer_retry))
+        assertTrue(en.getString(R.string.transfer_notification, 1, 3, 70).contains("70%"))
+        for (tag in listOf("zh", "zh-CN", "zh-Hans-CN")) {
+            val zh = localized(Locale.forLanguageTag(tag))
+            assertEquals("解锁后自动连接上次电脑", zh.getString(R.string.auto_connect))
+            assertEquals("复制路径", zh.getString(R.string.copy_path))
+            assertEquals("重试失败项", zh.getString(R.string.transfer_retry))
+            assertEquals("用其他应用临时打开", zh.getString(R.string.open_temporary))
+            assertTrue(zh.getString(R.string.stream_install).contains("不占用下载目录"))
+            assertTrue(zh.getString(R.string.endpoint_failed, "192.168.1.4:51113").contains("192.168.1.4:51113"))
+        }
     }
 
     @Test fun agentCenterUsesTheActiveLocaleForActionsStatusAndCountdown() {

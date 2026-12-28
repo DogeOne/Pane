@@ -146,7 +146,8 @@ internal class PlaybackController(context: Context) : Player.Listener {
     fun play(request: PlaybackRequest) {
         finish()
         current = request
-        val time = PlaybackTimelineCoordinator(request.movie.duration)
+        val time = if (request.movie.audioOnly) PlaybackTimelineCoordinator.streamingAudio()
+            else PlaybackTimelineCoordinator(request.movie.duration)
         player.clock = time
         exo.playWhenReady = true
         start(time.restart(request.resume, Quality.ORIGINAL))
@@ -154,10 +155,19 @@ internal class PlaybackController(context: Context) : Player.Listener {
 
     fun checkpoint() {
         val request = current ?: return
+        if (request.movie.audioOnly) return
         saves.trySend(request to player.currentPosition)
     }
 
+    override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+        if (movie?.audioOnly == true && exo.duration > 0) {
+            player.clock?.nativeDuration(exo.duration)
+            player.refresh()
+        }
+    }
+
     fun quality(quality: Quality) {
+        if (movie?.audioOnly == true) return
         val time = player.clock ?: return
         restoreOriginal = false
         if (quality == Quality.ORIGINAL && bitmapId != null) selectedSubtitleTrackId = "none"
@@ -343,7 +353,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
                     }
                 }
                 val source = when (val first = delivery) {
-                    null -> media.original(entry)
+                    null -> media.original(entry, movie.audioOnly)
                     is Fragment -> FragmentWindow(first, media, update).mediaSource()
                     is Playlist -> ReadyHls(first, media, update).mediaSource()
                 }
@@ -384,6 +394,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
             return finish(PlaybackCloseReason.CONNECTION_LOST)
         val position = player.currentPosition
         when {
+            movie?.audioOnly == true -> finish(PlaybackCloseReason.UNAVAILABLE)
             time.mode == Mode.ORIGINAL && error.errorCode in 3000..4999 ->
                 start(time.restart(position, Quality.HD))
             time.mode == Mode.TRANSCODE_FMP4 -> start(time.restart(position, time.quality, hls = true))

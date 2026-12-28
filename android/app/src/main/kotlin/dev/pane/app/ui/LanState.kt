@@ -26,6 +26,8 @@ internal fun parseInvite(input: String, now: Instant = Instant.now()): JsonObjec
 internal enum class Screen(@param:StringRes @get:StringRes val title: Int) {
     COMPUTERS(R.string.app_name), PAIR(R.string.pair_computer), SHARES(R.string.shares),
     FOLDER(R.string.files), PLAYER(R.string.player), IMAGE(R.string.image_viewer),
+    TEXT_VIEWER(R.string.text_viewer), PDF_VIEWER(R.string.pdf_viewer), DOC_VIEWER(R.string.doc_viewer),
+    INSTALL(R.string.install_apk),
     AGENT_SESSION(R.string.agent_session)
 }
 
@@ -69,6 +71,7 @@ internal data class LanState(
     val message: UiMessage? = null,
     val sas: String? = null,
     val computers: List<Computer> = emptyList(),
+    val failedEndpoint: String? = null,
     val lastSyncUtc: Long? = null,
     val diagnostics: Diagnostics? = null,
     val shares: List<Share> = emptyList(),
@@ -79,7 +82,9 @@ internal data class LanState(
     val agentDetail: AgentDetail? = null,
     val alerts: AgentFeed = AgentFeed(),
     val transfer: Transfer? = null,
+    val collapsed: Boolean = false,
     val selection: Selection? = null,
+    val opened: Selection? = null,
     val destination: Destination? = null,
     val query: String? = null,
     val pages: Int = 1,
@@ -137,8 +142,7 @@ internal data class LanState(
     fun disconnected(reason: Connection, note: UiMessage?) = LanState(
         screen = when {
             reason == Connection.REVOKED -> Screen.COMPUTERS
-            screen == Screen.PLAYER || screen == Screen.IMAGE || screen == Screen.FOLDER ||
-                screen == Screen.AGENT_SESSION -> Screen.SHARES
+            screen != Screen.COMPUTERS && screen != Screen.PAIR -> Screen.SHARES
             else -> screen
         },
         computers = computers, lastSyncUtc = lastSyncUtc, connection = reason, message = note
