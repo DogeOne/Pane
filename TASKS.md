@@ -148,7 +148,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest assembleDebug`
 
-- [ ] **T09｜Android 局域网试用版核心闭环：扫码配对、目录浏览、Media3 原画随机播与统一时间轴**（对应 P1 手机端功能，落实约束 A3/A6）
+- [x] **T09｜Android 局域网试用版核心闭环：扫码配对、目录浏览、Media3 原画随机播与统一时间轴**（对应 P1 手机端功能，落实约束 A3/A6，已合并 `4c86f96`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - Compose 页面与 ViewModel：
