@@ -19,18 +19,18 @@ import java.io.OutputStream
 import java.time.Instant
 import java.util.UUID
 
-private fun JsonObject.id(field: String) = string(field).also { require(it.matches(deviceIdFormat)) }
-private fun JsonObject.number(field: String): Long {
+internal fun JsonObject.id(field: String) = string(field).also { require(it.matches(deviceIdFormat)) }
+internal fun JsonObject.number(field: String): Long {
     val n = get(field)
     require(n is JsonPrimitive && n.isNumber)
     return n.asString.toLong().also { require(it in 0..9007199254740991L) }
 }
-private fun JsonObject.flag(field: String): Boolean {
+internal fun JsonObject.flag(field: String): Boolean {
     val b = get(field)
     require(b is JsonPrimitive && b.isBoolean)
     return b.asBoolean
 }
-private fun JsonObject.utc(field: String) = Instant.parse(string(field).also { require(it.endsWith('Z')) })
+internal fun JsonObject.utc(field: String) = Instant.parse(string(field).also { require(it.endsWith('Z')) })
 private fun JsonObject.version() = FileVersion.parse(getAsJsonObject("fileVersion"))
 private fun JsonObject.time() = with(getAsJsonObject("timeline")) {
     exactly("originalDurationMs", "originalPositionMs", "windowStartPtsMs", "windowEndPtsMs", "segmentStartPtsMs")
@@ -118,25 +118,99 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         client.close()
     }
 
-    private fun send(route: String, kind: String, fields: JsonObject, call: MediaCall = MediaCall(),
-                     lane: String = "playback", expected: Int = 200,
-                     query: Map<String, String> = emptyMap()): JsonObject {
+    private fun envelope(kind: String, fields: JsonObject, call: MediaCall, lane: String): JsonObject {
         require(call.id.matches(deviceIdFormat))
         fields.addProperty("kind", kind)
-        val envelope = JsonObject().apply {
+        return JsonObject().apply {
             addProperty("version", 1)
             addProperty("messageId", UUID.randomUUID().toString())
             addProperty("requestId", call.id)
             addProperty("lane", lane)
             add("payload", fields)
         }
-        val response = client.post(route, envelope, call, query).checked(expected, call.id, lane)
+    }
+
+    private fun send(route: String, kind: String, fields: JsonObject, call: MediaCall = MediaCall(),
+                     lane: String = "playback", expected: Int = 200,
+                     query: Map<String, String> = emptyMap()): JsonObject {
+        val response = client.post(route, envelope(kind, fields, call, lane), call, query).checked(expected, call.id, lane)
         return if (expected == 204) JsonObject() else requireNotNull(response).asJsonObject
     }
 
     fun diagnostics() = decode {
         val value = client.diagnostics().checked()!!.asJsonObject
         Diagnostics(Math.toIntExact(value.number("activeShares")), value.flag("mdns"))
+    }
+
+    fun agentsOverview(call: MediaCall = MediaCall()) = decode {
+        client.agentsOverview(call).checked()!!.asJsonObject.overview()
+    }
+
+    fun agentSession(sessionId: String, call: MediaCall = MediaCall()) = decode {
+        client.agentSession(sessionId, call).checked()!!.asJsonObject.detail(sessionId)
+    }
+
+    fun createAgentSession(provider: String, title: String, cwd: String, prompt: String,
+                           call: MediaCall = MediaCall()) = decode {
+        require(provider in agentProviders)
+        val fields = JsonObject().apply {
+            addProperty("provider", provider)
+            addProperty("title", title)
+            addProperty("cwd", cwd)
+            addProperty("prompt", prompt)
+            addProperty("idempotencyKey", UUID.randomUUID().toString())
+        }
+        client.post("agents/session/create", fields, call).checked()!!.asJsonObject.agentSession().also {
+            require(it.provider == provider && it.source == "pane_managed")
+        }
+    }
+
+    fun sendAgentMessage(sessionId: String, message: String, call: MediaCall = MediaCall()) = decode {
+        require(sessionId.matches(deviceIdFormat) && message.isNotBlank())
+        val fields = session(sessionId).apply {
+            addProperty("message", message)
+            addProperty("idempotencyKey", UUID.randomUUID().toString())
+        }
+        client.post("agents/session/send", fields, call).checked()!!.asJsonObject.agentSession(sessionId)
+    }
+
+    fun interruptAgentSession(sessionId: String, call: MediaCall = MediaCall()) = decode {
+        require(sessionId.matches(deviceIdFormat))
+        client.post("agents/session/interrupt", session(sessionId), call).checked()!!.asJsonObject.agentSession(sessionId)
+    }
+
+    fun approvalTarget(approvalId: String) = client.approvalTarget(approvalId)
+
+    fun decideAgentApproval(approvalId: String, decision: String, gate: AuthGate? = null,
+                            token: OperationAuthToken? = null, call: MediaCall = MediaCall()): AgentDecision {
+        val fields = JsonObject().apply {
+            addProperty("approvalId", approvalId)
+            addProperty("decision", decision)
+            addProperty("idempotencyKey", UUID.randomUUID().toString())
+        }
+        val reply = client.post("agents/approval/decide", fields, call, gate = gate, token = token)
+        return decode {
+            with(reply.checked()!!.asJsonObject) {
+                exactly("approvalId", "status")
+                require(id("approvalId") == approvalId)
+                val status = string("status")
+                require(status == if (decision == "approve") "approved" else "rejected")
+                AgentDecision(approvalId, status)
+            }
+        }
+    }
+
+    fun catchUpEvents(sinceSeq: Long, call: MediaCall = MediaCall()) = decode {
+        require(sinceSeq in 0..9007199254740991L)
+        val fields = JsonObject().apply { addProperty("sinceSeq", sinceSeq) }
+        val reply = client.post("events/catch-up", envelope("catch_up", fields, call, "control"), call)
+        val notification = if (reply.status == 204) null else reply.checked(request = call.id)!!.asJsonObject.notification()
+        val latest = reply.headers.values("Pane-Latest-Seq").single().toLong()
+        val incomplete = reply.headers.values("Pane-History-Incomplete").single().toBooleanStrict()
+        require(latest in 0..9007199254740991L)
+        require(latest >= sinceSeq || (reply.status == 204 && incomplete))
+        if (notification != null) require(notification.seq > sinceSeq && notification.seq <= latest)
+        EventPage(notification, latest, incomplete)
     }
 
     fun shares() = decode {

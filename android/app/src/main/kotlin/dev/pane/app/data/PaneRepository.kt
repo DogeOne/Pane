@@ -3,6 +3,7 @@ package dev.pane.app.data
 import android.content.Context
 import androidx.room.Room
 import com.google.gson.JsonObject
+import dev.pane.app.api.EventPage
 import dev.pane.app.api.SharePath
 import dev.pane.app.auth.*
 import dev.pane.app.protocol.*
@@ -201,6 +202,17 @@ class PaneRepository internal constructor(
         dao.save(value)
     }
     fun cursor(host: String) = dao.cursor(host)
+    fun acknowledgeEvents(host: String, lastAckSeq: Long, historyIncomplete: Boolean) =
+        save(SyncCursorEntity(host, lastAckSeq, now(), historyIncomplete))
+
+    // A confirmed 204 gap is the sole exception to monotonic acknowledgments. A delayed
+    // response must never rewind a cursor another connection already moved.
+    @Synchronized internal fun resetEventCursor(previous: SyncCursorEntity, page: EventPage) =
+        active(previous.hostId) { _, _ ->
+            require(page.notification == null && page.historyIncomplete && page.latestSeq in 0 until previous.lastAckSeq)
+            check(dao.cursor(previous.hostId) == previous)
+            dao.save(SyncCursorEntity(previous.hostId, page.latestSeq, now(), historyIncomplete = true))
+        }
 
     data class Reservation(val entry: IdempotencyLedgerEntity, val first: Boolean)
 

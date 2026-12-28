@@ -25,7 +25,8 @@ internal fun parseInvite(input: String, now: Instant = Instant.now()): JsonObjec
 
 internal enum class Screen(@param:StringRes @get:StringRes val title: Int) {
     COMPUTERS(R.string.app_name), PAIR(R.string.pair_computer), SHARES(R.string.shares),
-    FOLDER(R.string.files), PLAYER(R.string.player), IMAGE(R.string.image_viewer)
+    FOLDER(R.string.files), PLAYER(R.string.player), IMAGE(R.string.image_viewer),
+    AGENT_SESSION(R.string.agent_session)
 }
 
 internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int) {
@@ -52,7 +53,7 @@ internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int
 internal data class Computer(val id: String, val name: String, val revoked: Boolean)
 
 internal enum class HostTab(@param:StringRes @get:StringRes val label: Int) {
-    SHARES(R.string.shares), FAVORITES(R.string.favorites), TRASH(R.string.trash)
+    SHARES(R.string.shares), FAVORITES(R.string.favorites), TRASH(R.string.trash), AGENTS(R.string.agents)
 }
 
 internal data class Selection(val entry: Entry, val path: SharePath)
@@ -74,6 +75,9 @@ internal data class LanState(
     val tab: HostTab = HostTab.SHARES,
     val favorites: List<FavoriteEntity> = emptyList(),
     val trash: List<TrashItem> = emptyList(),
+    val agents: AgentsOverview? = null,
+    val agentDetail: AgentDetail? = null,
+    val alerts: AgentFeed = AgentFeed(),
     val transfer: Transfer? = null,
     val selection: Selection? = null,
     val destination: Destination? = null,
@@ -91,12 +95,18 @@ internal data class LanState(
     val image: Entry? = null
 ) {
     val available get() = connection == Connection.VERIFIED
+    val agentsVisible get() = available && tab == HostTab.AGENTS && screen == Screen.SHARES
+    val approvals get() = when {
+        agentsVisible -> agents?.pendingApprovals
+        screen == Screen.AGENT_SESSION && available -> agentDetail?.pendingApprovals
+        else -> null
+    }.orEmpty()
     fun canRestore(item: TrashItem) = available && screen == Screen.SHARES && tab == HostTab.TRASH &&
         shares.any { it.id == item.path.shareId && it.recycle }
 
     val directory get() = SharePath(checkNotNull(share).id, path)
     val empty get() = !busy && available && message == null && nextCursor == null &&
-        ((screen == Screen.SHARES && shares.isEmpty()) || (screen == Screen.FOLDER && entries.isEmpty()))
+        ((screen == Screen.SHARES && tab == HostTab.SHARES && shares.isEmpty()) || (screen == Screen.FOLDER && entries.isEmpty()))
 
     fun challenge(code: String): LanState {
         require(screen == Screen.PAIR && code.matches(Regex("[0-9]{6}")))
@@ -127,7 +137,8 @@ internal data class LanState(
     fun disconnected(reason: Connection, note: UiMessage?) = LanState(
         screen = when {
             reason == Connection.REVOKED -> Screen.COMPUTERS
-            screen == Screen.PLAYER || screen == Screen.IMAGE || screen == Screen.FOLDER -> Screen.SHARES
+            screen == Screen.PLAYER || screen == Screen.IMAGE || screen == Screen.FOLDER ||
+                screen == Screen.AGENT_SESSION -> Screen.SHARES
             else -> screen
         },
         computers = computers, lastSyncUtc = lastSyncUtc, connection = reason, message = note
