@@ -17,7 +17,7 @@
   <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
 </p>
 
-Share a folder on Windows and browse it from your Android phone. Play the original, switch to a smaller stream or pick up where you stopped. Pane’s first trial is a **local-network debug build**. Two-device acceptance is still pending.
+Share folders and local AI agents from Windows and access them directly over your LAN on Android — combining **Explorer-grade file management, an iOS-style filmstrip video player, and a Codex / Antigravity Agent Center**. Includes Windows `StrCmpLogicalW` natural sorting, thumbnail/grid views, full-screen photo viewer, search/favorites/verified uploads & downloads/organize, tag-based soft trash (leaves files untouched on disk until reviewed in Pane Desktop), multi-audio & WebVTT/PGS subtitles, biometric agent approvals, direct catch-up alerts, and Moonlight remote entry. Currently shipping the **P1–P4 LAN feature-complete debug build**; WAN/public direct networking (P6) follows separately.
 
 ## Quick start
 
@@ -65,7 +65,7 @@ Android also supports mDNS discovery (**Find computers**) and manual numeric IP 
 > Discovery grants no access; keep invitations private and revoke devices anytime from Pane Desktop or `panectl revoke DEVICE_ID`. On Android 17 (API 37), general discovery and manual IP require `ACCESS_LOCAL_NETWORK`, while the system picker grants access only to the selected service.
 
 > [!WARNING]
-> Overlapping shares use the strictest permissions. If file identity or recovery is uncertain, the PC refuses the operation. Live recycling is disabled (`recycle_unavailable`). There is no permanent-delete fallback.
+> Overlapping shares use the strictest permissions. Moving an item to Trash from Android only writes a soft-trash tag without touching the file on disk; physical removal into the Windows Recycle Bin happens only after local confirmation in `pane-desktop.exe` (Trash tab) or `panectl trash`, with no permanent-delete fallback. Legacy `files/recycle` remains `recycle_unavailable`.
 
 <br>
 
@@ -134,6 +134,6 @@ Use `.\build\` for the packaged programs. Run the last two commands from `daemon
 
 ## Current status and test coverage
 
-- **Verified locally.** The P0 checks and P1 regression suites cover Windows loopback pairing, browsing, revocation and generated media, plus Android JVM tests for Room, pinned HTTP/2, permission states and playback. Both suites consume the same v1 vectors.
-- **Pending on hardware.** The diagrams illustrate the design. Run the [physical checklist](docs/p1/MANUAL-DEVICE-CHECKLIST.md) for an unplugged WAN, Android 17 permissions, camera, biometrics, VPN changes, real 4K/HDR media, PiP and lock-screen controls.
-- **Beyond this trial.** Public IPv6/IPv4 WebRTC, live desktop agent control, phone agent alerts and remote desktop remain separate gates. Debug signing is local. This build includes no release APK or Windows installer.
+- **Verified locally (P0–P4).** Covers the Windows tray/WebView2 desktop app `pane-desktop.exe`, proxy/VPN-coexisting direct LAN binding, Windows `StrCmpLogicalW` sorting, verified thumbnails & filmstrips, search/favorites/SHA-256 transfers/organize, tag-based soft trash & desktop OS Recycle Bin confirmation, multi-audio/WebVTT/PGS playback, Codex App Server & Antigravity ACP managed sessions/approvals/direct event catch-up, and Sunshine probe + official Moonlight launch. Both runtimes verify the same v1 vectors.
+- **Pending on physical hardware.** The diagrams illustrate the design. Newly integrated P2 file mutations, P3 subtitle tracks and P4 live model turns passed scripted/offline suites; run the [physical checklist](docs/p1/MANUAL-DEVICE-CHECKLIST.md) on real hardware for full end-to-end validation.
+- **Planned next (P5–P6).** Public IPv6/IPv4 WebRTC direct connectivity, deep lockscreen/lid remote desktop validation, and signed Release APK / Windows installer packages remain separate milestones.

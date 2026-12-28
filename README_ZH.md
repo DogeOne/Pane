@@ -17,7 +17,7 @@
   <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
 </p>
 
-在 Windows 上选一个文件夹共享，就能用安卓手机浏览里面的视频。可以直接看原画，也可以切换到更低的分辨率，下次打开时接着看。当前提供 **P1 局域网试用调试版**，双机真机验收仍待完成。
+在 Windows 上共享文件夹与本机智能体，用安卓手机在局域网内直连完成 **文件管理、影片播放与 Codex / Antigravity 智能体协作**。支持 Windows 资源管理器自然排序、缩略图/网格视图与图片缩放浏览、搜索/收藏/上传下载/整理、标签式软回收站（原盘文件保留，桌面端复核还原或移入系统回收站）、iOS 相册式底部胶片帧拖动播放器（多音轨、WebVTT 软字幕与 PGS 烧录）、以及生物识别确认的 Agent 审批与 Moonlight 远控入口。当前提供 **P1–P4 局域网全功能调试版**，跨公网直连（P6）留待后续阶段。
 
 ## 快速开始
 
@@ -65,7 +65,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 > 局域网内默认不信任发现广播，请妥善保管配对邀请；可随时在桌面端或 `panectl revoke DEVICE_ID` 立即撤权。Android 17（API 37）上常规发现和手动 IP 需要 `ACCESS_LOCAL_NETWORK`，系统选择器只授权所选服务。
 
 > [!WARNING]
-> 共享目录重叠时按最严格的权限处理。文件身份或恢复能力无法确认时，电脑会拒绝操作。当前真实共享的回收功能已禁用（`recycle_unavailable`），不会退回永久删除。
+> 共享目录重叠时按最严格的权限处理。手机端「移入回收站」只给目标打逻辑标签、不动原盘物理文件，需在电脑桌面端 `pane-desktop.exe` 的「回收站」页面或 `panectl trash` 确认后才移入 Windows 系统回收站（永不退回永久删除）。原协议 `files/recycle` 保持 `recycle_unavailable`。
 
 <br>
 
@@ -134,6 +134,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 
 ## 当前版本状态与实测边界
 
-- **本机已验证。** P0 检查和 P1 回归覆盖 Windows 回环配对、浏览、撤权与合成媒体，以及 Android JVM 上的 Room、双向认证 HTTP/2、权限状态和播放逻辑。两端读取同一份 v1 向量。
-- **待真机验证。** 以上配图为功能示意。断外网双机、Android 17 权限、相机、生物识别、VPN 切换、4K/HDR 实片、画中画与锁屏播控均需按[真机清单](docs/p1/MANUAL-DEVICE-CHECKLIST.md)实测。
-- **试用范围之外。** 公网 IPv6/IPv4 WebRTC、桌面助手真实会话控制、手机端任务通知与远程桌面另行验收。调试包在本机签名，当前不提供正式 APK 或 Windows 安装程序。
+- **已完成并通过双端自动化验证（P0–P4）。** 包含 Windows 轻量桌面端 `pane-desktop.exe`、代理/VPN 共存直连、Windows `StrCmpLogicalW` 自然排序、缩略图与胶片预览条、搜索/收藏/断点校验传输/目录整理、标签式软回收站与桌面系统回收站复核、多音轨/WebVTT/PGS 字幕切换、Codex App Server 与 Antigravity ACP 托管会话/审批/直连离线通知补收，以及 Sunshine 探测与官方 Moonlight 唤起。两端共享同一份 v1 测试向量。
+- **待真机现场回归。** 以上配图为功能示意。新合入的 P2 文件操作、P3 复杂字幕与 P4 真实 Codex/Antigravity 模型回合均在离线/脚本化环境下通过回归，真机全流程仍建议按[真机清单](docs/p1/MANUAL-DEVICE-CHECKLIST.md)复核。
+- **留待后续阶段（P5–P6）。** 跨公网 IPv6/IPv4 WebRTC 直连、合盖/锁屏深度远控与正式签名 Release 安装包在后续阶段展开。当前调试包使用本机调试签名。

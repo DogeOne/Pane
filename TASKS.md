@@ -252,7 +252,7 @@
 
 ### P4 Agent 中心与远控入口（Codex App Server + Antigravity ACP + 直连通知 + Sunshine/Moonlight）
 
-- [ ] **T18｜电脑端 Agent 中心桥接（Codex App Server / Antigravity ACP 会话、审批、发消息、中断、直连通知推送与 Sunshine 状态探测）**
+- [x] **T18｜电脑端 Agent 中心桥接（Codex App Server / Antigravity ACP 会话、审批、发消息、中断、直连通知推送与 Sunshine 状态探测）**（已合并 `98843b8`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 在 `daemon/internal/agent` 与 `daemon/internal/server` 新增面向真实本地 CLI 协议的托管会话桥接（`codex app-server --stdio` 与 `agy acp --stdio`，无黑框，退出时零进程残留），支持创建会话、查看消息流、发送后续消息、中断当前轮次、单胜者幂等审批决定并自动写入 `daemon/internal/events` 直连通知账本；同时只读探测本地 Sunshine 远控服务状态与已有 CLI 会话列表。
@@ -260,7 +260,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/agent/... ./internal/events/... ./internal/server/... ./internal/desktop/..."`
 
-- [ ] **T19｜手机端完整 Agent 中心（会话/消息/发指令/中断、生物识别确认审批卡片、直连离线通知补收与 Sunshine/Moonlight 远控入口）**
+- [x] **T19｜手机端完整 Agent 中心（会话/消息/发指令/中断、生物识别确认审批卡片、直连离线通知补收与 Sunshine/Moonlight 远控入口）**（已合并 `6a0d14e`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 在已连接电脑视图新增 **智能体 / Agents** 与 **远程桌面 / Remote** 入口：实时查看 Codex / Antigravity 会话与消息流、新建会话、发消息、中断任务、经 `AuthGate` 强生物识别确认后批准或拒绝审批卡片；
