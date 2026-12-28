@@ -100,6 +100,7 @@ class LanTest {
     }
 
     private fun pickerService() = NsdServiceInfo().apply {
+        serviceName = "Pane PC"
         serviceType = "._pane._tcp"
         hostAddresses = listOf(peer.address)
         port = peer.port
@@ -107,39 +108,176 @@ class LanTest {
         validTxt.forEach { (k, v) -> setAttribute(k, v.decodeToString()) }
     }
 
-    @Test fun pickerUnregisterRetainsGrantUntilServiceLoss() {
+    private class FakeSubscriptions : ServiceSubscriptions {
+        private var picker: NsdManager.ServiceInfoCallback? = null
+        var live: NsdManager.ServiceInfoCallback? = null
+            private set
+        var denyWatch = false
+        var watched: NsdServiceInfo? = null
+            private set
+
+        override fun showPicker(callback: NsdManager.ServiceInfoCallback) {
+            check(picker == null && live == null)
+            picker = callback
+        }
+
+        override fun watch(service: NsdServiceInfo, callback: NsdManager.ServiceInfoCallback) {
+            check(live == null && callback !== picker)
+            if (denyWatch) throw SecurityException()
+            watched = service
+            live = callback
+        }
+
+        override fun unregister(callback: NsdManager.ServiceInfoCallback) {
+            when (callback) {
+                picker -> picker = null
+                live -> live = null
+                else -> return
+            }
+            callback.onServiceInfoCallbackUnregistered()
+        }
+
+        fun select(service: NsdServiceInfo, pickerError: Int? = null) {
+            val callback = checkNotNull(picker)
+            callback.onServiceUpdated(service)
+            if (picker == null) return // Registration failed synchronously.
+            picker = null
+            if (pickerError == null) callback.onServiceInfoCallbackUnregistered()
+            else callback.onServiceInfoCallbackRegistrationFailed(pickerError)
+        }
+
+        fun withdraw() {
+            check(picker == null)
+            checkNotNull(live).onServiceLost()
+        }
+
+        fun disconnect(code: Int?) {
+            val callback = checkNotNull(live)
+            live = null
+            if (code == null) callback.onServiceInfoCallbackUnregistered()
+            else callback.onServiceInfoCallbackRegistrationFailed(code)
+        }
+    }
+
+    @Test fun liveServiceLossAfterPickerUnregisterCancelsVerifiedPathWithoutNetworkChange() {
         val service = pickerService()
         val network = checkNotNull(service.network)
+        val subscriptions = FakeSubscriptions()
         val found = mutableListOf<DiscoveryHint>()
         AndroidDiscovery(RuntimeEnvironment.getApplication(), permission, { found.add(it) }, { fail() }).use { nsd ->
-            val callback = nsd.beginPicker()
-            callback.onServiceUpdated(service)
-            callback.onServiceInfoCallbackUnregistered()
+            nsd.pick(subscriptions)
+            subscriptions.select(service)
+            assertSame(service, subscriptions.watched)
             assertEquals(LanPermission.SYSTEM_PICKER_GRANTED, permission.state)
             assertEquals(LanGrant.PICKER, permission.grantForPath(found.single().pairing, network.networkHandle))
             assertEquals(LanGrant.PICKER, permission.grantForPath(peer, network.networkHandle))
             assertNull(permission.grantForPath(peer, ShadowNetwork.newInstance(43).networkHandle))
-            callback.onServiceLost()
-            assertEquals(LanPermission.REVOKED_AT_RUNTIME, permission.state)
-            assertNull(permission.grant(peer))
+            DirectPathGuard(peer, permission).use { guard ->
+                guard.changed { verifiedEvidence().copy(networkHandle = network.networkHandle) }
+                assertEquals(VERIFIED_LAN, guard.state)
+                var cancelled = false
+                guard.onPause { cancelled = true }
+                subscriptions.withdraw()
+                assertEquals(LanPermission.REVOKED_AT_RUNTIME, permission.state)
+                assertNull(permission.grant(peer))
+                assertNull(subscriptions.live)
+                assertTrue(cancelled)
+                assertEquals(PAUSED_LAN_PERMISSION_MISSING, guard.state)
+                assertThrows(IOException::class.java) { guard.requirePath() }
+            }
         }
     }
 
-    @Test fun onlyPermissionDenialRevokesASelectionOnRegistrationFailure() {
+    @Test fun pickerErrorDoesNotDetachLiveSubscriptionUnlessAccessDenied() {
+        val subscriptions = FakeSubscriptions()
         var failures = 0
         AndroidDiscovery(RuntimeEnvironment.getApplication(), permission, {}, { failures++ }).use { nsd ->
-            val callback = nsd.beginPicker()
-            callback.onServiceUpdated(pickerService())
-            callback.onServiceInfoCallbackRegistrationFailed(NsdManager.FAILURE_INTERNAL_ERROR)
+            nsd.pick(subscriptions)
+            subscriptions.select(pickerService(), NsdManager.FAILURE_INTERNAL_ERROR)
             assertEquals(LanPermission.SYSTEM_PICKER_GRANTED, permission.state)
+            assertNotNull(subscriptions.live)
             nsd.stop()
             assertNull(permission.grant(peer))
-            val next = nsd.beginPicker()
-            next.onServiceUpdated(pickerService())
-            next.onServiceInfoCallbackRegistrationFailed(NsdManager.FAILURE_PERMISSION_DENIED)
+            assertNull(subscriptions.live)
+            nsd.pick(subscriptions)
+            subscriptions.select(pickerService(), NsdManager.FAILURE_PERMISSION_DENIED)
             assertEquals(LanPermission.REVOKED_AT_RUNTIME, permission.state)
+            assertNull(subscriptions.live)
             assertEquals(2, failures)
         }
+    }
+
+    @Test fun liveUpdatesMustRetainBothEndpointsAndSelectedNetwork() {
+        val subscriptions = FakeSubscriptions()
+        val other = InetAddress.getByName("192.168.4.9")
+        AndroidDiscovery(RuntimeEnvironment.getApplication(), permission, {}, { fail() }).use { nsd ->
+            for (invalid in listOf(
+                pickerService().apply { hostAddresses = listOf(other) },
+                pickerService().apply { network = ShadowNetwork.newInstance(43) },
+                pickerService().apply { network = null },
+                pickerService().apply { setAttribute("pair", "44773") },
+                pickerService().apply { port = 44774; setAttribute("mtls", "44774") },
+                pickerService().apply { setAttribute("id", "other") }
+            )) {
+                nsd.pick(subscriptions)
+                subscriptions.select(pickerService())
+                val live = checkNotNull(subscriptions.live)
+                live.onServiceUpdated(pickerService().apply { hostAddresses = listOf(other, peer.address) })
+                assertEquals(LanPermission.SYSTEM_PICKER_GRANTED, permission.state)
+                assertNull(permission.grant(peer.copy(address = other)))
+                live.onServiceUpdated(invalid)
+                assertEquals(LanPermission.REVOKED_AT_RUNTIME, permission.state)
+                assertNull(subscriptions.live)
+            }
+        }
+    }
+
+    @Test fun unexpectedLiveUnregistrationRegistrationFailureAndDenialRevokeSelection() {
+        val subscriptions = FakeSubscriptions()
+        var failures = 0
+        var found = 0
+        AndroidDiscovery(RuntimeEnvironment.getApplication(), permission, { found++ }, { failures++ }).use { nsd ->
+            for (code in listOf(null, NsdManager.FAILURE_INTERNAL_ERROR, NsdManager.FAILURE_PERMISSION_DENIED)) {
+                nsd.pick(subscriptions)
+                subscriptions.select(pickerService())
+                assertEquals(LanPermission.SYSTEM_PICKER_GRANTED, permission.state)
+                subscriptions.disconnect(code)
+                assertEquals(LanPermission.REVOKED_AT_RUNTIME, permission.state)
+                assertNull(subscriptions.live)
+            }
+            subscriptions.denyWatch = true
+            nsd.pick(subscriptions)
+            subscriptions.select(pickerService())
+            assertEquals(LanPermission.REVOKED_AT_RUNTIME, permission.state)
+            assertNull(subscriptions.live)
+            assertEquals(3, found)
+            assertEquals(4, failures)
+        }
+    }
+
+    @Test fun reselectionDiscoveryAndCloseDisposeLiveCallbacksAndIgnoreStaleEvents() {
+        val subscriptions = FakeSubscriptions()
+        var failures = 0
+        AndroidDiscovery(RuntimeEnvironment.getApplication(), permission, {}, { failures++ }).use { nsd ->
+            nsd.pick(subscriptions)
+            subscriptions.select(pickerService())
+            val stale = checkNotNull(subscriptions.live)
+            nsd.pick(subscriptions)
+            assertNull(subscriptions.live)
+            subscriptions.select(pickerService())
+            stale.onServiceLost()
+            stale.onServiceInfoCallbackUnregistered()
+            assertEquals(LanPermission.SYSTEM_PICKER_GRANTED, permission.state)
+            nsd.discover()
+            assertNull(subscriptions.live)
+            assertNull(permission.grant(peer))
+            assertEquals(1, failures) // General discovery still requires broad access.
+            nsd.pick(subscriptions)
+            subscriptions.select(pickerService())
+            assertNotNull(subscriptions.live)
+        }
+        assertNull(subscriptions.live)
+        assertNull(permission.grant(peer))
     }
 
     @Test fun sameSubnetCannotTransferPickerGrantToAnotherNetwork() {

@@ -15,6 +15,17 @@ foreach ($file in @(
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing Android build prerequisite: $file" }
 }
 
+# Match complete JVM arguments, including quoted values and quoted whole options.
+# A temp-looking string inside another property's value must stay intact.
+function Remove-JavaTempOption([string]$options) {
+    $argument = '(?<!\S)(?:[^\s"'']|"[^"]*"|''[^'']*'')+(?=\s|$)'
+    return [regex]::Replace($options, $argument, {
+        param($match)
+        if ($match.Value -cmatch '^["'']?-Djava\.io\.tmpdir=') { return '' }
+        return $match.Value
+    }).Trim()
+}
+
 $previous = @{}
 Push-Location $project
 try {
@@ -33,9 +44,8 @@ try {
     }
     $env:TMP = $env:TEMP
     # Keep other JVM flags. Pass one temp override to the wrapper, and let child JVMs inherit TEMP/TMP.
-    $tempOption = '(?<!\S)(?:"-Djava\.io\.tmpdir=[^"]*"|-Djava\.io\.tmpdir=(?:"[^"]*"|\S*))(?=\s|$)'
-    $env:JAVA_TOOL_OPTIONS = ($env:JAVA_TOOL_OPTIONS -creplace $tempOption, '').Trim()
-    $env:GRADLE_OPTS = ($env:GRADLE_OPTS -creplace $tempOption, '').Trim() + ' "-Djava.io.tmpdir=' + $env:TEMP + '"'
+    $env:JAVA_TOOL_OPTIONS = Remove-JavaTempOption $env:JAVA_TOOL_OPTIONS
+    $env:GRADLE_OPTS = (Remove-JavaTempOption $env:GRADLE_OPTS) + ' "-Djava.io.tmpdir=' + $env:TEMP + '"'
 
     # Windows PowerShell represents redirected JVM stderr (including startup notices) as ErrorRecords.
     # Forward the text and use the actual native exit status for success/failure.
