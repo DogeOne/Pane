@@ -242,7 +242,7 @@
 
 ### P3 视频播放深度打磨（多音轨、字幕与画质切换）
 
-- [ ] **T17｜双端多音轨与字幕轨道切换（WebVTT 软字幕渲染 + PGS 位图字幕烧录 + 原画/自动画质切换）**
+- [x] **T17｜双端多音轨与字幕轨道切换（WebVTT 软字幕渲染 + PGS 位图字幕烧录 + 原画/自动画质切换）**（已合并 `fe18788`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 电脑端：在 `/v1/media/probe` 轨道中返回语言与字幕类型（`language`、`subtitleKind`），新增 `POST /v1/media/subtitle` 调用 `Peer.Text` 安全输出 WebVTT 文本字幕（继续走已验证句柄）。
