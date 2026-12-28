@@ -173,7 +173,7 @@
 
 ### P1 体验打磨（用户追加）
 
-- [ ] **T11｜Android 端全面中文化与双语资源化（跟随系统语言自动切换中文/英文）**
+- [x] **T11｜Android 端全面中文化与双语资源化（跟随系统语言自动切换中文/英文）**（已合并 `8a157f7`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 在 `android/app/src/main/res/values/strings.xml`（英文）与 `android/app/src/main/res/values-zh-rCN/strings.xml`（自然地道的简体中文）抽离全部用户可见文案，覆盖指纹锁屏与生物识别弹窗、连接状态徽章与诊断、Android 17 局域网权限引导、扫码/手动配对与 6 位核对码界面、共享目录与文件浏览、撤权与轮换身份确认弹窗、Media3 播放器控制/画质/手势/画中画提示。
