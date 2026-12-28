@@ -270,7 +270,7 @@
 
 ### P4.5 体验精修（用户反馈 + 独立 UX 评审）
 
-- [ ] **T20｜电脑端原地修改共享目录权限（桌面端 + `panectl`）与 APK 真实应用图标缩略图提取**
+- [x] **T20｜电脑端原地修改共享目录权限（桌面端 + `panectl`）与 APK 真实应用图标缩略图提取**（已合并 `c940276`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 在 `daemon/internal/store`、`files`、`server`、`desktop` 与 `panectl` 新增 `/share/update` 原地修改已添加共享目录权限（保留软回收站标签与续播进度，立刻推进权限 epoch 生效），并在 `pane-desktop.exe` 每张共享卡片提供中/英双语「编辑权限」交互。
