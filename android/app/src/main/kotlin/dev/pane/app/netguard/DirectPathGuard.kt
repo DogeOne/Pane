@@ -29,7 +29,10 @@ internal data class Prefix(val address: InetAddress, val bits: Int) {
     }
 }
 
-internal data class Route(val prefix: Prefix, val onLink: Boolean)
+internal data class Route(
+    val prefix: Prefix, val onLink: Boolean, val gateway: InetAddress? = null,
+    val interfaceName: String? = null, val type: Int? = null
+)
 internal data class Evidence(
     val online: Boolean = true,
     val lanInterface: Boolean = false,
@@ -38,14 +41,29 @@ internal data class Evidence(
     val networkHandle: Long? = null,
     // null means no independent observation was possible.
     val proxy: Boolean? = null, val vpn: Boolean? = null, val redirect: Boolean? = null,
-    val bindNetwork: ((Socket) -> Unit)? = null
+    val bindNetwork: ((Socket) -> Unit)? = null,
+    val interfaceName: String? = null,
+    val wifi: Boolean = false, val ethernet: Boolean = false
+)
+
+// Constructed only after all three risk checks are explicitly false and the adapter
+// is verified. Neither the closure's identity nor the order of Android lists is evidence.
+private data class PathFingerprint(
+    val handle: Long?, val interfaceName: String?, val wifi: Boolean, val ethernet: Boolean,
+    val source: InetAddress, val grant: LanGrant, val prefixes: Set<Prefix>, val routes: Set<Route>,
+    val bound: Boolean
 )
 
 internal class VerifiedPath(
-    val peer: Endpoint, val local: InetAddress, val grant: LanGrant,
-    val networkHandle: Long?, val bindNetwork: ((Socket) -> Unit)? = null
+    val peer: Endpoint, val local: InetAddress, val grant: LanGrant, facts: Evidence
 ) {
+    val networkHandle = facts.networkHandle
+    val bindNetwork = facts.bindNetwork
     val evidence = "interfaces,routes,no-proxy,no-redirect"
+    private val fingerprint = PathFingerprint(networkHandle, facts.interfaceName, facts.wifi, facts.ethernet,
+        local, grant, facts.local.toSet(), facts.routes.toSet(), bindNetwork != null)
+
+    fun sameBinding(other: VerifiedPath?) = fingerprint == other?.fingerprint
 }
 
 /** Each verification is for exactly one peer and one network generation. */
@@ -58,7 +76,9 @@ class DirectPathGuard internal constructor(
     @Volatile var state = DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE
         private set
     @Volatile private var path: VerifiedPath? = null
+    internal val activeLanHandle get() = path?.networkHandle
     private var generation = 0L
+    private var inspection = 0L
     private var closed = false
     private val observer = permission.observe {
         val ticket = pause()
@@ -70,11 +90,22 @@ class DirectPathGuard internal constructor(
         return AutoCloseable { cancellations.remove(cancel) }
     }
 
-    internal fun pause(): Long {
+    // Compare the handle and revoke under the same lock. Never run transport or
+    // permission callbacks under it: they may close sockets or re-enter this guard.
+    private fun beginPause(): Long {
+        state = DirectPathState.PAUSED_NETWORK_CHANGE
+        path = null
+        return ++generation
+    }
+
+    internal fun pause(handle: Long? = null): Long? {
         val ticket = synchronized(this) {
-            state = DirectPathState.PAUSED_NETWORK_CHANGE
-            path = null
-            ++generation
+            // A disappearing alternate network may be the candidate of a pending
+            // recheck. Discard that snapshot even when the current binding survives.
+            ++inspection
+            val active = activeLanHandle
+            if (handle != null && active != null && handle != active) return null
+            beginPause()
         }
         cancellations.forEach { it() }
         return ticket
@@ -82,37 +113,62 @@ class DirectPathGuard internal constructor(
 
     internal fun changed(collect: () -> Evidence) {
         val ticket = pause()
-        val facts = try { collect() } catch (_: Exception) { Evidence() }
-        evaluate(ticket, facts)
+        val result = inspect(collect, null)
+        finish(ticket, result.state, result.path)
     }
 
-    @Synchronized private fun finish(ticket: Long, next: DirectPathState, verified: VerifiedPath? = null) {
-        if (!closed && ticket == generation) {
-            path = verified
-            state = next
+    /** Check the pinned route against fresh evidence before invalidating active requests. */
+    internal fun reevaluate(report: (DirectPathState) -> Unit = {}, collect: () -> Evidence) {
+        val (observed, previous) = synchronized(this) {
+            if (closed) return
+            ++inspection to path
         }
+        val result = inspect(collect, previous?.local)
+        val ticket = synchronized(this) {
+            // A hard loss, permission callback or newer decision outranks this snapshot.
+            if (closed || inspection != observed || path !== previous) return
+            if (previous?.sameBinding(result.path) == true) return
+            if (previous == null) ++generation else beginPause()
+        }
+        if (previous != null) {
+            cancellations.forEach { it() }
+            // A different valid route must also retire the UI's old session.
+            if (result.path != null) report(DirectPathState.PAUSED_NETWORK_CHANGE)
+        }
+        if (finish(ticket, result.state, result.path)) report(result.state)
     }
 
-    private fun evaluate(ticket: Long, facts: Evidence) {
+    @Synchronized private fun finish(ticket: Long?, next: DirectPathState, verified: VerifiedPath? = null): Boolean {
+        if (closed || ticket != generation) return false
+        path = verified
+        state = next
+        return true
+    }
+
+    private data class Decision(val state: DirectPathState, val path: VerifiedPath? = null)
+
+    private fun inspect(collect: () -> Evidence, preferred: InetAddress?): Decision {
+        val facts = try { collect() } catch (_: Exception) { Evidence() }
         val grant = permission.grantForPath(peer, facts.networkHandle)
-            ?: return finish(ticket, DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
-        if (!facts.online) return finish(ticket, DirectPathState.OFFLINE)
+            ?: return Decision(DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
+        if (!facts.online) return Decision(DirectPathState.OFFLINE)
         val risks = listOf(facts.proxy, facts.vpn, facts.redirect)
-        if (true in risks) return finish(ticket, DirectPathState.PAUSED_PROXY_OR_REDIRECT_RISK)
+        if (true in risks) return Decision(DirectPathState.PAUSED_PROXY_OR_REDIRECT_RISK)
         val remote = peer.address
         val loopback = testLoopback && remote.isLoopbackAddress
         val matching = facts.routes.filter { it.prefix.matches(remote) }
-        val source = facts.local.firstOrNull { local ->
+        val sources = facts.local.filter { local ->
             val ip = local.address
             !ip.isAnyLocalAddress && !ip.isMulticastAddress && ip.isLoopbackAddress == loopback &&
                 (loopback || ip != remote) && local.matches(remote) &&
                 matching.any { it.prefix.bits == local.bits && it.prefix.matches(ip) && it.onLink }
         }
+        val source = sources.firstOrNull { it.address == preferred } ?: sources.firstOrNull()
         if (null in risks || !facts.lanInterface || (!loopback && !remote.isLanHint()) ||
             source == null || matching.any { !it.onLink }) {
-            return finish(ticket, DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE)
+            return Decision(DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE)
         }
-        finish(ticket, DirectPathState.VERIFIED_LAN, VerifiedPath(peer, source.address, grant, facts.networkHandle, facts.bindNetwork))
+        return Decision(DirectPathState.VERIFIED_LAN, VerifiedPath(peer, source.address, grant, facts))
     }
 
     internal fun requirePath(expected: VerifiedPath? = null): VerifiedPath {

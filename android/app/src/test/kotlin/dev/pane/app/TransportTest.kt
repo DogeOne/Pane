@@ -446,6 +446,20 @@ class TransportTest {
         }
     }
 
+    @Test fun unchangedRechecksKeepInFlightPinnedRequestsAlive() {
+        start()
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            client().use { client ->
+                server.enqueue(MockResponse.Builder().body("{}").bodyDelay(300, TimeUnit.MILLISECONDS).build())
+                val response = pool.submit<Int> { client.fetch().status }
+                assertNotNull(server.takeRequest(3, TimeUnit.SECONDS))
+                repeat(4) { guard.reevaluate { verifiedEvidence("127.0.0.1", 8) } }
+                assertEquals(200, response.get(3, TimeUnit.SECONDS))
+            }
+        } finally { pool.shutdownNow() }
+    }
+
     @Test fun cancellationClosesActiveStreamsAndPreventsReuse() {
         start()
         val pool = Executors.newSingleThreadExecutor()
