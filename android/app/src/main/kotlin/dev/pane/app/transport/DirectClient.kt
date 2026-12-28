@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import okhttp3.*
+import okhttp3.Headers.Companion.headersOf
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.Closeable
@@ -178,7 +179,73 @@ internal class DirectClient(
     }
 
     fun execute(method: String, path: String, body: JsonElement?, headers: Headers = Headers.EMPTY,
-                query: Map<String, String> = emptyMap(), mediaCall: MediaCall? = null): Reply {
+                query: Map<String, String> = emptyMap(), mediaCall: MediaCall? = null): Reply =
+        exchange(method, path, body, headers, query, mediaCall) { response, exchange, _ ->
+            val limit = when {
+                path == "/v1/media/thumbnail" -> 3L shl 20
+                path == "/v1/media/filmstrip" -> 7L shl 20
+                path == "/v1/trash/list" -> 8L shl 20
+                path.startsWith("/v1/media/") || path == "/v1/files/download/chunk" -> 32L shl 20
+                else -> 2L shl 20
+            }
+            val source = response.body.source()
+            if (response.body.contentLength() > limit || source.request(limit + 1)) throw IOException("Response too large")
+            val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
+                try { Wire.parse(source.readByteArray()) }
+                catch (_: IllegalArgumentException) {
+                    if (response.isSuccessful) throw InvalidResponse("Invalid response JSON")
+                    // paned may send only a status or a plain-text denial. Never expose its text.
+                    null
+                }
+            }
+            checkPath(exchange.verified)
+            val received = epoch(response.headers)
+            // An HTTP/2 stream may finish after a newer epoch on another stream.
+            synchronized(this) {
+                if (received != null && epochs[exchange.connection] != received) throw IOException("Stale media epoch")
+                Reply(response.code, value, response.headers, received)
+            }
+        }
+
+    // Bound each event separately. A stream may live as long as the session screen.
+    fun streamAgentSession(sessionId: String, call: MediaCall, onData: (String) -> Unit): Int =
+        exchange("GET", "/v1/agents/stream", null, headersOf("Accept", "text/event-stream"),
+            mapOf("sessionId" to sessionId), call) { response, exchange, active ->
+            if (response.code != 200 || !response.header("Content-Type").orEmpty()
+                    .substringBefore(';').trim().equals("text/event-stream", ignoreCase = true)) {
+                return@exchange response.code
+            }
+            val source = response.body.source()
+            val limit = 2L shl 20
+            var event = ""
+            val data = StringBuilder()
+            while (!active.isCanceled() && !source.exhausted()) {
+                val line = source.readUtf8LineStrict(limit)
+                if (active.isCanceled()) break
+                if (line.isEmpty()) {
+                    if (event == "detail" && data.isNotEmpty()) {
+                        checkPath(exchange.verified)
+                        onData(data.toString())
+                    }
+                    event = ""
+                    data.clear()
+                } else if (!line.startsWith(':')) {
+                    val value = line.substringAfter(':', "").removePrefix(" ")
+                    when (line.substringBefore(':')) {
+                        "event" -> event = value
+                        "data" -> {
+                            if (data.length + value.length + 1 > limit) throw IOException("Event too large")
+                            data.append(value).append('\n')
+                        }
+                    }
+                }
+            }
+            response.code
+        }
+
+    private fun <T> exchange(method: String, path: String, body: JsonElement?, headers: Headers,
+                             query: Map<String, String>, mediaCall: MediaCall?,
+                             read: (Response, Exchange, Call) -> T): T {
         val verified = checkPath()
         val payload = body?.let(Wire::canonical)
         require((payload?.size ?: 0) <= if (path == "/v1/files/upload/chunk") 1500 * 1024 else 65536)
@@ -193,30 +260,7 @@ internal class DirectClient(
         try {
             call.execute().use { response ->
                 checkPath(verified)
-                val limit = when {
-                    path == "/v1/media/thumbnail" -> 3L shl 20
-                    path == "/v1/media/filmstrip" -> 7L shl 20
-                    path == "/v1/trash/list" -> 8L shl 20
-                    path.startsWith("/v1/media/") || path == "/v1/files/download/chunk" -> 32L shl 20
-                    else -> 2L shl 20
-                }
-                val source = response.body.source()
-                if (response.body.contentLength() > limit || source.request(limit + 1)) throw IOException("Response too large")
-                val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
-                    try { Wire.parse(source.readByteArray()) }
-                    catch (_: IllegalArgumentException) {
-                        if (response.isSuccessful) throw InvalidResponse("Invalid response JSON")
-                        // paned may send only a status or a plain-text denial. Never expose its text.
-                        null
-                    }
-                }
-                checkPath(verified)
-                val received = epoch(response.headers)
-                // An HTTP/2 stream may finish after a newer epoch on another stream.
-                synchronized(this) {
-                    if (received != null && epochs[exchange.connection] != received) throw IOException("Stale media epoch")
-                    return Reply(response.code, value, response.headers, received)
-                }
+                return read(response, exchange, call)
             }
         } catch (e: IOException) {
             if (trust.changed) {

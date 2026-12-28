@@ -2,7 +2,7 @@ package dev.pane.app.auth
 
 import dev.pane.app.protocol.pinFormat
 
-enum class OperationType { DELETE_FILE, AGENT_APPROVAL, REMOTE_CONTROL, REDUCE_SECURITY_LEVEL }
+enum class OperationType { DELETE_FILE, AGENT_APPROVAL, AGENT_REJECTION, REMOTE_CONTROL, REDUCE_SECURITY_LEVEL }
 enum class Policy { STRONG, STRONG_OR_CREDENTIAL }
 
 data class Target(val operationType: OperationType, val targetId: String, val targetDigest: String) {

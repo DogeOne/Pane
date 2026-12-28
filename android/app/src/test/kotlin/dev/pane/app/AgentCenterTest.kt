@@ -6,6 +6,16 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
@@ -22,6 +32,7 @@ import dev.pane.app.protocol.*
 import dev.pane.app.security.DeviceIdentity
 import dev.pane.app.transport.BusinessClient
 import dev.pane.app.transport.InvalidResponse
+import dev.pane.app.transport.MediaCall
 import dev.pane.app.ui.*
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.Dispatcher
@@ -31,16 +42,21 @@ import mockwebserver3.RecordedRequest
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
+import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowToast
 import java.net.InetAddress
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
@@ -128,12 +144,18 @@ class AgentCenterTest {
         server.enqueue(body("""{"approvalId":"other","status":"rejected"}"""))
         val summary = api.agentsOverview()
         assertEquals(listOf(true, false), summary.sessions.map { it.writable })
+        assertFalse(summary.orcaAvailable)
+        assertTrue(summary.providers.isEmpty() && summary.workspaces.isEmpty())
+        assertFalse(summary.supportsOptions)
+        assertFalse(summary.sessions.first().resumable)
+        assertEquals("", summary.sessions.first().workspaceId)
         assertEquals(47984, summary.remoteDesktop.sunshinePort)
         take("agents/overview", "GET")
         val result = api.agentSession("sid")
         assertEquals(summary.pendingApprovals, result.pendingApprovals)
         assertEquals(listOf("user", "assistant", "system", "tool"), result.messages.map { it.role })
-        assertTrue(result.session.active)
+        assertTrue(result.session.isActive)
+        assertEquals(listOf("text", "text", "system", "tool"), result.messages.map { it.kind })
         take("agents/session?sessionId=sid", "GET")
 
         val ids = mutableSetOf<UUID>()
@@ -143,7 +165,7 @@ class AgentCenterTest {
             assertTrue(ids.add(UUID.fromString(fields.string("idempotencyKey"))))
             return fields
         }
-        assertTrue(api.createAgentSession("codex", "Title", "D:/work", "开始").active)
+        assertTrue(api.createAgentSession("codex", "Title", "D:/work", "开始").isActive)
         val create = keyed("agents/session/create", "provider", "title", "cwd", "prompt")
         assertEquals("codex", create.string("provider"))
         assertEquals("Title", create.string("title"))
@@ -156,9 +178,9 @@ class AgentCenterTest {
         assertEquals("interrupting", api.interruptAgentSession("sid").status)
         assertEquals(json("""{"sessionId":"sid"}"""), take("agents/session/interrupt"))
 
-        fun token(id: String): OperationAuthToken {
+        fun token(id: String, decision: String = "approve"): OperationAuthToken {
             var issued: OperationAuthToken? = null
-            gate.authorize(api.approvalTarget(id)) { issued = it }
+            gate.authorize(api.approvalTarget(id, decision)) { issued = it }
             return checkNotNull(issued)
         }
         assertThrows(IllegalStateException::class.java) { api.decideAgentApproval("permit", "approve") }
@@ -172,13 +194,191 @@ class AgentCenterTest {
         assertEquals("permit", once.target.targetId)
         assertEquals("approved", api.decideAgentApproval("permit", "approve", gate, once).status)
         assertThrows(IllegalStateException::class.java) { api.decideAgentApproval("permit", "approve", gate, once) }
-        assertEquals("rejected", api.decideAgentApproval("other", "reject").status)
+        assertThrows(IllegalStateException::class.java) { api.decideAgentApproval("other", "reject") }
+        assertThrows(IllegalStateException::class.java) { api.decideAgentApproval("other", "reject", gate, token("other")) }
+        assertEquals("rejected", api.decideAgentApproval("other", "reject", gate, token("other", "reject")).status)
+        assertEquals(OperationType.AGENT_REJECTION, prompts.last().first.operationType)
         for ((id, choice) in listOf("permit" to "approve", "other" to "reject")) {
             val decision = keyed("agents/approval/decide", "approvalId", "decision")
             assertEquals(id, decision.string("approvalId"))
             assertEquals(choice, decision.string("decision"))
         }
         assertEquals(7, server.requestCount)
+    }
+
+    private fun p5Session(status: String = "working") = """
+        {"sessionId":"sid","provider":"copilot","title":"Implement UI","cwd":"D:/work","status":"$status",
+         "createdAt":"$at","updatedAt":"$at","writable":true,"source":"orca_chat",
+         "workspaceId":"wt1","workspaceName":"topic","repoName":"Pane","branch":"main","model":"gpt-6.3-astra",
+         "effort":"high","permissionMode":"on-request","lastPreview":"Last reply","resumable":false,
+         "canInterrupt":false,"canSendNow":true}
+    """.trimIndent().replace("\n", "")
+
+    private fun p5Overview() = """
+        {"capabilities":$caps,"remoteDesktop":$remote,"sessions":[${p5Session()},${session(desktop = true)}],
+         "pendingApprovals":[],"orcaAvailable":true,
+         "workspaces":[
+           {"workspaceId":"wt1","name":"topic","repo":"Pane","path":"D:/work","branch":"main","source":"orca","lastActivityAt":"$at"},
+           {"workspaceId":"share_projects","name":"Projects","repo":"","path":"D:/Projects","branch":"","source":"share","lastActivityAt":""}],
+         "providers":[
+           {"id":"codex","name":"Codex","sources":["direct","orca"],"defaultProvider":false,"models":[]},
+           {"id":"copilot","name":"GitHub Copilot","sources":["orca"],"defaultProvider":true,
+            "models":[{"id":"fast","label":"Fast","isDefault":false,"defaultEffort":"low","efforts":["low"]},
+                      {"id":"gpt-6.3-astra","label":"Astra","isDefault":true,"defaultEffort":"high","efforts":["high","xhigh"]}]}]}
+    """.trimIndent()
+
+    private fun p5Detail(status: String) = """
+        {"session":${p5Session(status)},"messages":[
+        {"id":"m1","role":"thinking","text":"Thinking…","createdAt":"$at","kind":"thinking"},
+        {"id":"m2","role":"tool","text":"output","createdAt":"$at","kind":"tool","title":"ls","status":"completed"},
+        {"id":"m3","role":"assistant","text":"","createdAt":"$at","kind":"diff","title":"UI.kt","diff":"@@ -1 +1 @@\n-old\n+new"}],
+        "pendingApprovals":[]}
+    """.trimIndent().replace("\n", "")
+
+    @Test fun extendedSchemaAndLaunchFieldsMatchTheSelectedSourceAndWorkspace() {
+        server.enqueue(body(p5Overview()))
+        server.enqueue(body(p5Detail("working")))
+        server.enqueue(body(p5Session()))
+        server.enqueue(body(p5Session()))
+        server.enqueue(body(session()))
+        val overview = api.agentsOverview()
+        take("agents/overview", "GET")
+        assertTrue(overview.orcaAvailable)
+        assertEquals(Instant.parse(at), overview.workspaces.first().lastActivityAt)
+        assertNull(overview.workspaces.last().lastActivityAt)
+        assertEquals(listOf("high", "xhigh"), overview.providers.last().models.last().efforts)
+        val detail = api.agentSession("sid")
+        take("agents/session?sessionId=sid", "GET")
+        val session = detail.session
+        assertEquals(overview.sessions.first(), session)
+        assertTrue(session.canSendNow && session.isOrca && session.isActive && !session.canInterrupt)
+        assertEquals("Pane / topic", session.workspaceLabel)
+        assertEquals("Last reply", session.lastPreview)
+        assertEquals("main", session.branch)
+        assertEquals("gpt-6.3-astra · high", session.modelLabel)
+        assertEquals(listOf("thinking", "tool", "diff"), detail.messages.map { it.kind })
+        assertEquals("ls", detail.messages[1].title)
+        assertEquals("completed", detail.messages[1].status)
+        assertTrue(detail.messages[2].diff.endsWith("+new"))
+
+        api.createAgentSession("copilot", "", "", "start", source = "orca", workspaceId = "wt1",
+            model = session.model, effort = "high", permissionMode = " ")
+        val fields = take("agents/session/create")
+        fields.exactly("provider", "title", "cwd", "prompt", "source", "workspaceId", "model", "effort", "idempotencyKey")
+        assertEquals("wt1", fields.string("workspaceId"))
+        assertEquals("", fields.string("cwd"))
+        assertEquals("orca", fields.string("source"))
+        assertEquals("high", fields.string("effort"))
+        api.sendAgentMessage("sid", "urgent", now = true)
+        assertTrue(take("agents/session/send").flag("now"))
+        api.createAgentSession("codex", "", "", "inspect", "direct", "share_projects", "", " ", "read-only")
+        val direct = take("agents/session/create")
+        direct.exactly("provider", "title", "cwd", "prompt", "source", "workspaceId", "permissionMode", "idempotencyKey")
+        assertEquals("read-only", direct.string("permissionMode"))
+    }
+
+    @Test fun optionsRoundTripAndResolveAgainstCurrentCatalogWithoutManualCwd() {
+        val overview = json(p5Overview()).overview()
+        val choices = AgentChoices(overview, emptyList(), AgentOptions.load(app))
+        assertEquals(AgentOptions("orca", "wt1", "copilot", "gpt-6.3-astra", "high"), choices.selected)
+        val changed = choices.selected.copy(effort = "xhigh", permissionMode = "read-only")
+        changed.save(app)
+        val persisted = AgentOptions.load(app)
+        assertEquals(changed, persisted)
+        assertEquals(persisted, AgentChoices(overview, emptyList(), persisted).selected)
+        val next = AgentChoices(overview, emptyList(), persisted.copy(model = "fast"))
+        assertEquals("low", next.effort)
+        val direct = AgentChoices(overview.copy(orcaAvailable = false), emptyList(), persisted)
+        assertEquals(AgentOptions("direct", "share_projects", "codex", "", "", "read-only"), direct.selected)
+        val fallback = AgentChoices(overview.copy(workspaces = emptyList()),
+            listOf(Share("photos", true, true, true)), direct.selected)
+        assertEquals("share_photos", fallback.selected.workspaceId)
+        val recent = overview.workspaces.last().copy(workspaceId = "recent_1", source = "recent")
+        val directOnly = overview.copy(workspaces = listOf(recent), providers = emptyList())
+        val ask = AgentChoices(directOnly, emptyList(), direct.selected.copy(provider = "antigravity"))
+        assertEquals("recent_1", ask.selected.workspaceId)
+        assertTrue(ask.askOnly)
+        assertEquals("on-request", ask.selected.permissionMode)
+        val legacy = AgentChoices(json(overview()).overview(), emptyList(), changed)
+        assertEquals("direct", legacy.source)
+        assertEquals(legacyProviders, legacy.providers.map { it.id })
+    }
+
+    @Test fun providerSlugsSourcesAndReadOnlyRulesAreEnforced() {
+        for (slug in listOf("", "A", "_codex", "a.b", "a".repeat(33))) {
+            assertThrows(IllegalArgumentException::class.java) { json(p5Session().replace("copilot", slug)).agentSession() }
+        }
+        val terminal = json(p5Session().replace("orca_chat", "orca_terminal")).agentSession()
+        assertTrue(terminal.isOrca)
+        assertFalse(terminal.writable || terminal.canCompose || terminal.canSendNow)
+        val stopped = json(session("stopped")).apply { addProperty("writable", false) }
+        assertFalse(stopped.agentSession().canSend)
+        stopped.addProperty("resumable", true)
+        assertTrue(stopped.agentSession().canSend)
+        assertFalse(stopped.agentSession().copy(status = "interrupting").canSendDirect)
+        assertTrue(json(session().replace("codex", "a-0_b")).agentSession().canCompose)
+        assertThrows(IllegalArgumentException::class.java) { json(session().replace("pane_managed", "unknown")).agentSession() }
+        assertThrows(IllegalArgumentException::class.java) { json(p5Detail("idle").replace("completed", "bogus")).detail("sid") }
+    }
+
+    private fun frame(status: String) = "event: detail\ndata: ${p5Detail(status)}\n\n"
+
+    @Test fun pinnedSseReadsMultipleDetailFramesIncrementallyAndBindsSessionId() {
+        val first = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val split = frame("working").replace(",\"messages\"", ",\ndata: \"messages\"")
+        server.enqueue(agentStream(": keepalive\n\nevent: other\ndata: ignored\n\n$split",
+            ": keepalive\r\n\r\n" + frame("done").replace("\n", "\r\n")) { release.await(6, TimeUnit.SECONDS) })
+        val pool = Executors.newSingleThreadExecutor()
+        val statuses = CopyOnWriteArrayList<String>()
+        try {
+            val done = pool.submit {
+                api.streamAgentSession("sid", MediaCall()) {
+                    statuses.add(it.session.status)
+                    first.countDown()
+                }
+            }
+            assertTrue(first.await(4, TimeUnit.SECONDS))
+            assertEquals(listOf("working"), statuses)
+            val request = server.takeRequest()
+            assertEquals("/v1/agents/stream?sessionId=sid", request.target)
+            assertEquals("GET", request.method)
+            assertEquals("text/event-stream", request.headers["Accept"])
+            assertNotNull(request.headers["Pane-Direct-Evidence"])
+            release.countDown()
+            done.get(4, TimeUnit.SECONDS)
+            assertEquals(listOf("working", "done"), statuses)
+            server.enqueue(agentStream(frame("done")))
+            assertThrows(InvalidResponse::class.java) { api.streamAgentSession("another", MediaCall()) { fail() } }
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun mediaCallAndGuardPauseBothStopABlockedLiveStream() {
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            for (pause in listOf(false, true)) {
+                val received = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val call = MediaCall()
+                server.enqueue(agentStream(frame("working"), frame("done")) { release.await(6, TimeUnit.SECONDS) })
+                try {
+                    val done = pool.submit {
+                        try {
+                            api.streamAgentSession("sid", call) {
+                                assertEquals("working", it.session.status)
+                                received.countDown()
+                            }
+                        } catch (_: java.io.IOException) { /* HTTP/2 reset */ }
+                    }
+                    assertTrue(received.await(4, TimeUnit.SECONDS))
+                    if (pause) guard.pause() else call.cancel()
+                    done.get(2, TimeUnit.SECONDS)
+                } finally { release.countDown() }
+            }
+        } finally { pool.shutdownNow() }
     }
 
     private fun alert(seq: Long, key: String, expiry: String? = null): String {
@@ -396,6 +596,247 @@ class AgentCenterTest {
         assertEquals(2, vm.state.agents!!.sessions.size)
     }
 
+    private val posted = CopyOnWriteArrayList<JsonObject>()
+    @Volatile private var streams = 0
+
+    private fun connectOrca(stream: () -> MockResponse) {
+        launchHost()
+        status = "working"
+        val normal = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.target) {
+                "/v1/agents/overview" -> body(p5Overview())
+                "/v1/agents/session?sessionId=sid" -> {
+                    detailReads++
+                    body(p5Detail(status))
+                }
+                "/v1/agents/stream?sessionId=sid" -> {
+                    streams++
+                    stream()
+                }
+                "/v1/agents/session/send" -> {
+                    posted.add(Wire.parse(request.body!!.toByteArray()).asJsonObject)
+                    status = "working"
+                    body(p5Session(status))
+                }
+                else -> normal.dispatch(request)
+            }
+        }
+        vm.selectTab(HostTab.AGENTS)
+        ready()
+        vm.openAgentSession("sid")
+        ready()
+        await { streams > 0 }
+    }
+
+    @Test fun unsupportedThenNonSseThenEofAllFallBackToPollingWhileOpen() {
+        connectOrca {
+            when (streams) {
+                1 -> MockResponse.Builder().code(404).build()
+                2 -> body("{}")
+                else -> agentStream(frame("working"))
+            }
+        }
+        for (attempt in 1..3) {
+            if (attempt > 1) {
+                status = "working"
+                vm.refreshVisible()
+                ready()
+                await { streams == attempt }
+            }
+            status = "done"
+            await {
+                main.idleFor(Duration.ofMillis(2500))
+                vm.state.agentDetail?.session?.status == "done"
+            }
+            assertFalse(vm.state.agentLive)
+            assertTrue(vm.state.available)
+        }
+        vm.back()
+        ready()
+        val before = detailReads
+        main.idleFor(Duration.ofSeconds(30))
+        assertEquals(before, detailReads)
+    }
+
+    @Test fun liveTurnCompletionDrainsOnlyTheHeadAndOrcaSendNowBypassesQueue() {
+        val release = CountDownLatch(1)
+        try {
+            connectOrca {
+                if (streams == 1) agentStream(frame("working"), frame("completed")) { release.await(8, TimeUnit.SECONDS) }
+                else MockResponse.Builder().code(404).build()
+            }
+            await { vm.state.agentLive }
+            vm.sendAgentMessage("one")
+            vm.sendAgentMessage("remove")
+            vm.sendAgentMessage("two")
+            val key = vm.state.queuedPrompts.first().key
+            vm.cancelQueued(vm.state.queuedPrompts[1].key)
+            assertEquals(listOf("one", "two"), vm.state.queuedPrompts.map { it.text })
+            assertTrue(posted.isEmpty())
+            release.countDown()
+            await { posted.isNotEmpty() && !vm.state.busy }
+            assertEquals("one", posted.single().string("message"))
+            assertEquals(key, posted.single().string("idempotencyKey"))
+            assertFalse(posted.single().has("now"))
+            assertEquals("two", vm.state.queuedPrompts.single().text)
+            vm.sendAgentMessage("urgent", now = true)
+            ready()
+            assertTrue(posted.last().flag("now"))
+            assertEquals("urgent", posted.last().string("message"))
+            assertEquals("two", vm.state.queuedPrompts.single().text)
+            vm.back()
+            ready()
+            assertTrue(vm.state.queuedPrompts.isEmpty())
+            vm.openAgentSession("sid")
+            ready()
+            assertEquals("two", vm.state.queuedPrompts.single().text)
+            vm.retire("pc")
+            await { !vm.state.busy }
+            assertTrue(vm.state.agentQueues.isEmpty())
+        } finally { release.countDown() }
+    }
+
+    // Keep the manually driven Compose frame clock in its own Robolectric sandbox.
+    @Config(instrumentedPackages = ["dev.pane.app.ui"])
+    @Test fun workbenchAndMarkdownLayOutAtPhoneWidthAndCopyEntireCodeBlock() {
+        connect()
+        // Step the frame clock explicitly. The sheet and activity indicator
+        // schedule subsequent animation frames even while the UI is idle.
+        ShadowChoreographer.setPaused(true)
+        try {
+            renderWorkbench()
+            main.idleFor(Duration.ofMillis(100))
+        } finally {
+            ShadowChoreographer.setPaused(false)
+        }
+    }
+
+    private fun renderWorkbench() {
+        val sheet = mutableStateOf(false)
+        val code = "val greeting = \"Hello\"".repeat(16)
+        val markdown = "# Heading\n> **quote**\n- item\n```kotlin\n$code\n```"
+        val preview = mutableStateOf(true)
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            var bounds = Rect.Zero
+            activity.setContent {
+                MaterialTheme {
+                    if (preview.value) {
+                        Box(Modifier.onGloballyPositioned { bounds = it.boundsInWindow() }) {
+                            AgentMarkdown(markdown)
+                        }
+                    } else if (vm.state.agentsVisible) {
+                        AgentCenter(vm, gate)
+                        if (sheet.value) NewSessionSheet(vm, json(p5Overview()).overview()) { sheet.value = false }
+                    } else {
+                        Column {
+                            AgentSessionHeader(vm)
+                            AgentSessionScreen(vm, gate)
+                        }
+                    }
+                }
+            }
+            main.idleFor(Duration.ofMillis(200))
+            assertTrue(bounds.width > 0f && bounds.height > 0f)
+            val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+            assertTrue(copyText(activity, "kotlin", code))
+            assertEquals(code, clipboard!!.primaryClip!!.getItemAt(0).text.toString())
+            preview.value = false
+            main.idleFor(Duration.ofMillis(200))
+            sheet.value = true
+            main.idleFor(Duration.ofMillis(400))
+            sheet.value = false
+            status = "running"
+            vm.openAgentSession("sid")
+            ready()
+            vm.sendAgentMessage("Next task")
+            main.idleFor(Duration.ofMillis(200))
+            assertEquals("Next task", vm.state.queuedPrompts.single().text)
+            // Dispose the repeating animations and drain pending frame callbacks
+            // before Robolectric resets the main looper for the next activity.
+            activity.setContentView(android.view.View(activity))
+            main.idleFor(Duration.ofMillis(100))
+        }
+    }
+
+    @Test fun staleIdleReadsCannotDrainTwoPromptsAndRetryKeepsTheSameKey() {
+        connect()
+        status = "running"
+        vm.openAgentSession("sid")
+        ready()
+        val normal = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.target != "/v1/agents/session/send") return normal.dispatch(request)
+                posted.add(Wire.parse(request.body!!.toByteArray()).asJsonObject)
+                return if (posted.size == 1) MockResponse.Builder().code(409).build() else body(session("running"))
+            }
+        }
+        vm.sendAgentMessage("first")
+        vm.sendAgentMessage("second")
+        status = "completed"
+        vm.refreshVisible()
+        await { posted.size == 1 && !vm.state.busy }
+        assertTrue(vm.state.queuedPrompts.first().attempted)
+        assertTrue(vm.dispatchQueued(retry = true))
+        ready()
+        assertEquals(posted.first(), posted.last())
+        assertEquals("second", vm.state.queuedPrompts.single().text)
+        vm.refreshVisible()
+        ready()
+        assertEquals(2, posted.size)
+        status = "running"
+        vm.refreshVisible()
+        ready()
+        status = "done"
+        vm.refreshVisible()
+        await { vm.state.queuedPrompts.isEmpty() && !vm.state.busy }
+        assertEquals(listOf("first", "first", "second"), posted.map { it.string("message") })
+    }
+
+    @Test fun pollingDrainsRunningQueueButNeverInBackgroundOrDuringApproval() {
+        connect()
+        status = "running"
+        vm.openAgentSession("sid")
+        ready()
+        vm.sendAgentMessage("later")
+        vm.sendAgentMessage("discard")
+        vm.cancelQueued(vm.state.queuedPrompts.last().key)
+        assertEquals("later", vm.state.queuedPrompts.single().text)
+        status = "waiting_approval"
+        main.idleFor(Duration.ofMillis(2500))
+        await { vm.state.agentDetail?.session?.needsAttention == true }
+        vm.background()
+        status = "idle"
+        main.idleFor(Duration.ofSeconds(10))
+        assertEquals("later", vm.state.queuedPrompts.single().text)
+        vm.foreground()
+        await { vm.state.queuedPrompts.isEmpty() && !vm.state.busy }
+        assertEquals("running", vm.state.agentDetail!!.session.status)
+    }
+
+    @Test fun leavingOrLockingAnOrcaScreenStopsDeliveryAndRestartsOnReturn() {
+        val release = CountDownLatch(1)
+        try {
+            connectOrca { agentStream(frame("working"), frame("done")) { release.await(8, TimeUnit.SECONDS) } }
+            await { vm.state.agentLive }
+            vm.background()
+            assertFalse(vm.state.agentLive)
+            vm.foreground()
+            ready()
+            await { streams == 2 && vm.state.agentLive }
+            vm.back()
+            ready()
+            release.countDown()
+            vm.refreshVisible()
+            ready()
+            assertNull(vm.state.agentDetail)
+            assertFalse(vm.state.agentLive)
+            assertTrue(vm.state.agentsVisible)
+        } finally { release.countDown() }
+    }
+
     @Test fun unseenBadgeSurvivesReconnectUntilAgentsIsOpened() {
         launchHost()
         assertEquals(1, vm.state.alerts.unreadCount(Instant.now()))
@@ -503,11 +944,15 @@ class AgentCenterTest {
         assertEquals(api.approvalTarget("permit") to Policy.STRONG, prompts.single())
         vm.decideAgentApproval(item, false, gate)
         ready()
+        assertEquals(0, decisions)
+        assertEquals(api.approvalTarget("permit", "reject") to Policy.STRONG, prompts.last())
+        accept = true
+        vm.decideAgentApproval(item, false, gate)
+        ready()
         assertTrue(vm.state.approvals.isEmpty())
         assertEquals(1, decisions)
-        assertEquals(1, prompts.size)
+        assertEquals(3, prompts.size)
 
-        accept = true
         pending = approval
         conflict = true
         status = "waiting_approval"
@@ -517,7 +962,7 @@ class AgentCenterTest {
         vm.decideAgentApproval(vm.state.approvals.single(), true, gate)
         ready()
         assertEquals(2, decisions)
-        assertEquals(2, prompts.size)
+        assertEquals(4, prompts.size)
         assertTrue(vm.state.approvals.isEmpty())
         assertEquals(UiMessage(R.string.agent_approval_closed), vm.state.message)
         assertEquals("running", vm.state.agentDetail!!.session.status)
@@ -596,8 +1041,8 @@ class AgentCenterTest {
         vm.openAgentSession("sid")
         ready()
         val normal = server.dispatcher
-        val reply = java.util.concurrent.CountDownLatch(1)
-        val started = java.util.concurrent.CountDownLatch(1)
+        val reply = CountDownLatch(1)
+        val started = CountDownLatch(1)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 if (!request.target.startsWith("/v1/agents/session?")) return normal.dispatch(request)

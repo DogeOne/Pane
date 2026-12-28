@@ -59,12 +59,7 @@ import java.util.Date
         val folder = state.screen == Screen.FOLDER && state.share != null && state.available
         val session = state.screen == Screen.AGENT_SESSION
         if (session) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                GlyphButton(Glyph.Back, R.string.back, click = vm::back)
-                Text(state.agentDetail?.session?.title ?: stringResource(state.screen.title), Modifier.weight(1f),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleLarge)
-                ConnectionBadge(state)
-            }
+            AgentSessionHeader(vm)
         } else if (folder) {
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 GlyphButton(Glyph.Back, R.string.back, click = vm::back)

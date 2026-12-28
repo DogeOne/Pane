@@ -150,26 +150,41 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         client.agentSession(sessionId, call).checked()!!.asJsonObject.detail(sessionId)
     }
 
+    fun streamAgentSession(sessionId: String, call: MediaCall, onDetail: (AgentDetail) -> Unit) {
+        val status = client.streamAgentSession(sessionId, call) { data ->
+            onDetail(decode { Wire.parse(data.encodeToByteArray()).asJsonObject.detail(sessionId) })
+        }
+        if (status == 401 || status == 403) throw LanFailure(status)
+    }
+
     fun createAgentSession(provider: String, title: String, cwd: String, prompt: String,
-                           call: MediaCall = MediaCall()) = decode {
-        require(provider in agentProviders)
+                           source: String? = null, workspaceId: String? = null, model: String? = null,
+                           effort: String? = null, permissionMode: String? = null, call: MediaCall = MediaCall()) = decode {
+        require(provider.matches(providerSlug))
+        require(source.isNullOrBlank() || source == "direct" || source == "orca")
         val fields = JsonObject().apply {
             addProperty("provider", provider)
             addProperty("title", title)
             addProperty("cwd", cwd)
             addProperty("prompt", prompt)
+            for ((name, value) in mapOf("source" to source, "workspaceId" to workspaceId, "model" to model,
+                "effort" to effort, "permissionMode" to permissionMode)) {
+                if (!value.isNullOrBlank()) addProperty(name, value)
+            }
             addProperty("idempotencyKey", UUID.randomUUID().toString())
         }
         client.post("agents/session/create", fields, call).checked()!!.asJsonObject.agentSession().also {
-            require(it.provider == provider && it.source == "pane_managed")
+            require(it.provider == provider && it.source == if (source == "orca") "orca_chat" else "pane_managed")
         }
     }
 
-    fun sendAgentMessage(sessionId: String, message: String, call: MediaCall = MediaCall()) = decode {
+    fun sendAgentMessage(sessionId: String, message: String, now: Boolean = false, call: MediaCall = MediaCall(),
+                         idempotencyKey: String = UUID.randomUUID().toString()) = decode {
         require(sessionId.matches(deviceIdFormat) && message.isNotBlank())
         val fields = session(sessionId).apply {
             addProperty("message", message)
-            addProperty("idempotencyKey", UUID.randomUUID().toString())
+            if (now) addProperty("now", true)
+            addProperty("idempotencyKey", idempotencyKey)
         }
         client.post("agents/session/send", fields, call).checked()!!.asJsonObject.agentSession(sessionId)
     }
@@ -179,7 +194,7 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         client.post("agents/session/interrupt", session(sessionId), call).checked()!!.asJsonObject.agentSession(sessionId)
     }
 
-    fun approvalTarget(approvalId: String) = client.approvalTarget(approvalId)
+    fun approvalTarget(approvalId: String, decision: String = "approve") = client.approvalTarget(approvalId, decision)
 
     fun decideAgentApproval(approvalId: String, decision: String, gate: AuthGate? = null,
                             token: OperationAuthToken? = null, call: MediaCall = MediaCall()): AgentDecision {

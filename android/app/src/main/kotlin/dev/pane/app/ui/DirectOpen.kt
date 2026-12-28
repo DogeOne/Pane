@@ -18,14 +18,16 @@ import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.util.UUID
 
-internal fun copyText(context: Context, label: String, text: String) {
-    try {
+internal fun copyText(context: Context, label: String, text: String): Boolean {
+    return try {
         checkNotNull(context.getSystemService(ClipboardManager::class.java))
             .setPrimaryClip(ClipData.newPlainText(label, text))
         if (Build.VERSION.SDK_INT < 33) Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
+        true
     } catch (_: Exception) {
         // The Binder transaction limit can be smaller than a text preview.
         Toast.makeText(context, R.string.copy_failed, Toast.LENGTH_LONG).show()
+        false
     }
 }
 

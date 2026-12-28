@@ -94,6 +94,11 @@ class BusinessClient internal constructor(
             query = mapOf("sessionId" to sessionId), mediaCall = call)
     }
 
+    internal fun streamAgentSession(sessionId: String, call: MediaCall, onData: (String) -> Unit): Int {
+        require(sessionId.matches(deviceIdFormat))
+        return client.streamAgentSession(sessionId, call, onData)
+    }
+
     val mediaRevision get() = client.mediaRevision
     fun requireActive() = client.requireActive()
 
@@ -125,12 +130,8 @@ class BusinessClient internal constructor(
             // Enforce consent even for callers of the raw route. Send exactly the snapshot we checked.
             val snapshot = value.deepCopy()
             snapshot.exactly("approvalId", "decision", "idempotencyKey")
-            val target = approvalTarget(snapshot.string("approvalId"))
-            when (snapshot.string("decision")) {
-                "approve" -> check(gate != null && token != null && gate.consume(token, target))
-                "reject" -> Unit
-                else -> throw IllegalArgumentException()
-            }
+            val target = approvalTarget(snapshot.string("approvalId"), snapshot.string("decision"))
+            check(gate != null && token != null && gate.consume(token, target))
             return client.execute("POST", "/v1/$route", snapshot, mediaCall = call)
         }
         if (route == "trash/tag") {
@@ -141,14 +142,16 @@ class BusinessClient internal constructor(
         return client.execute("POST", "/v1/$route", value, query = query, mediaCall = call)
     }
 
-    internal fun approvalTarget(approvalId: String): Target {
+    internal fun approvalTarget(approvalId: String, decision: String = "approve"): Target {
+        require(decision == "approve" || decision == "reject")
         require(approvalId.matches(deviceIdFormat))
         val binding = JsonObject().apply {
             addProperty("hostId", hostId)
             addProperty("approvalId", approvalId)
-            addProperty("decision", "approve")
+            addProperty("decision", decision)
         }
-        return Target(OperationType.AGENT_APPROVAL, approvalId, Wire.canonical(binding).sha256().hex())
+        val operation = if (decision == "approve") OperationType.AGENT_APPROVAL else OperationType.AGENT_REJECTION
+        return Target(operation, approvalId, Wire.canonical(binding).sha256().hex())
     }
 
     internal fun trashTarget(value: JsonObject): Target {

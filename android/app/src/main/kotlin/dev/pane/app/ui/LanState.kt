@@ -64,6 +64,9 @@ internal data class Destination(val operation: Organize, val folder: SharePath? 
 internal data class Transfer(val name: String, val upload: Boolean, val done: Long = 0, val size: Long = -1,
                              val index: Int = 1, val count: Int = 1)
 
+internal data class QueuedPrompt(val text: String, val key: String = java.util.UUID.randomUUID().toString(),
+                                 val attempted: Boolean = false, val waitAfter: Instant? = null)
+
 internal data class LanState(
     val screen: Screen = Screen.COMPUTERS,
     val connection: Connection = Connection.OFFLINE,
@@ -80,6 +83,8 @@ internal data class LanState(
     val trash: List<TrashItem> = emptyList(),
     val agents: AgentsOverview? = null,
     val agentDetail: AgentDetail? = null,
+    val agentLive: Boolean = false,
+    val agentQueues: Map<String, List<QueuedPrompt>> = emptyMap(),
     val alerts: AgentFeed = AgentFeed(),
     val transfer: Transfer? = null,
     val collapsed: Boolean = false,
@@ -101,6 +106,9 @@ internal data class LanState(
 ) {
     val available get() = connection == Connection.VERIFIED
     val agentsVisible get() = available && tab == HostTab.AGENTS && screen == Screen.SHARES
+    val queuedPrompts get() = agentQueues[agentDetail?.session?.sessionId].orEmpty()
+    fun withQueue(id: String, queue: List<QueuedPrompt>) =
+        copy(agentQueues = if (queue.isEmpty()) agentQueues - id else agentQueues + (id to queue))
     val approvals get() = when {
         agentsVisible -> agents?.pendingApprovals
         screen == Screen.AGENT_SESSION && available -> agentDetail?.pendingApprovals
