@@ -2,6 +2,7 @@ package dev.pane.app.transport
 
 import com.google.gson.JsonElement
 import dev.pane.app.lan.Endpoint
+import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathGuard
 import dev.pane.app.netguard.VerifiedPath
 import dev.pane.app.protocol.Wire
@@ -58,14 +59,16 @@ class MediaCall(val id: String = java.util.UUID.randomUUID().toString()) {
     }
 }
 
-/** One trust anchor, endpoint and connection pool per client. No proxy, redirects, DNS or silent retries. */
+/** One paired trust anchor, destination and connection pool per client. Only DDNS uses network DNS. */
 internal class DirectClient(
     private val guard: DirectPathGuard, identity: DeviceIdentity, pin: String,
     private val onEpochChanged: (Long) -> Unit = {}
 ) : Closeable {
     private val closed = AtomicBoolean()
     private val trust = HostTrust(pin)
-    private val peer = guard.peer
+    private val peer = guard.target
+    @Volatile var activeEndpoint: Endpoint? = null
+        private set
     private val epochs = WeakHashMap<Connection, Long>()
     private var observedEpoch = false
     @Volatile var mediaRevision = 0L
@@ -76,7 +79,7 @@ internal class DirectClient(
         var connection: Connection? = null
     }
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
-    private val base = HttpUrl.Builder().scheme("https").host(checkNotNull(peer.address.hostAddress)).port(peer.port).build()
+    private val base = HttpUrl.Builder().scheme("https").host(peer.host).port(peer.port).build()
 
     private fun checkPath(expected: VerifiedPath? = null): VerifiedPath {
         if (closed.get()) throw IOException("Client closed")
@@ -90,9 +93,10 @@ internal class DirectClient(
             val socket = object : Socket(Proxy.NO_PROXY) {
                 override fun connect(endpoint: SocketAddress, timeout: Int) {
                     checkPath(verified)
-                    if (endpoint != InetSocketAddress(peer.address, peer.port)) throw IOException("Endpoint mismatch")
+                    if (endpoint !is InetSocketAddress || endpoint.isUnresolved || endpoint.port != peer.port ||
+                        !guard.accepts(endpoint.address)) throw IOException("Endpoint mismatch")
                     verified.bindNetwork?.invoke(this)
-                    bind(InetSocketAddress(verified.local, 0))
+                    verified.local?.let { bind(InetSocketAddress(it, 0)) }
                     super.connect(endpoint, timeout)
                     checkPath(verified)
                 }
@@ -113,7 +117,17 @@ internal class DirectClient(
 
     private val http = OkHttpClient.Builder()
         .proxy(Proxy.NO_PROXY)
-        .dns { host -> if (host == base.host) listOf(peer.address) else throw UnknownHostException() }
+        .dns { host ->
+            if (host != base.host) throw UnknownHostException()
+            val path = checkPath()
+            peer.address?.let { listOf(it) } ?: run {
+                val answers = path.resolve?.invoke(host) ?: throw UnknownHostException()
+                checkPath(path)
+                answers.filter(guard::accepts).distinct().sortedBy { it !is Inet6Address }
+                    .ifEmpty { throw UnknownHostException() }
+            }
+        }
+        .fastFallback(true)
         .socketFactory(socketFactory)
         .sslSocketFactory(tls(identity, trust).socketFactory, trust)
         .hostnameVerifier { _, session ->
@@ -138,25 +152,35 @@ internal class DirectClient(
             val exchange = request.tag(Exchange::class.java) ?: throw IOException("Missing path authorization")
             val verified = checkPath(exchange.verified)
             exchange.connection = connection
-            if (socket.localAddress != verified.local || socket.inetAddress != peer.address || socket.port != peer.port) {
+            if ((verified.local != null && socket.localAddress != verified.local) ||
+                !guard.accepts(socket.inetAddress) || socket.port != peer.port) {
                 socket.close()
                 throw IOException("Unverified socket route")
             }
-            val observed = Endpoint(socket.localAddress, socket.localPort)
+            // A device-local IPv6 scope ID has no meaning on the PC. The WAN tuple
+            // contains the actual address bytes and ports, without an Android zone.
+            fun endpoint(ip: InetAddress, port: Int) = Endpoint(
+                if (verified.mode == TransportPathMode.LAN) ip else InetAddress.getByAddress(ip.address), port)
+            val observed = endpoint(socket.localAddress, socket.localPort)
+            val server = endpoint(socket.inetAddress, socket.port)
+            activeEndpoint = server
             val response = chain.proceed(request.newBuilder()
                 .header("Pane-Client-Endpoint", observed.authority())
-                .header("Pane-Server-Endpoint", Endpoint(socket.inetAddress, socket.port).authority())
+                .header("Pane-Server-Endpoint", server.authority())
                 .header("Pane-LAN-Permission", verified.grant.header)
                 .header("Pane-Direct-Evidence", verified.evidence)
                 .build())
             try {
                 checkPath(verified)
-                observeEpoch(connection, response.headers)
+                if (!response.rejectedProbe) observeEpoch(connection, response.headers)
                 response
             } catch (e: Exception) { response.close(); throw e }
         }.build()
 
     private val subscription = guard.onPause { cancel() }
+
+    private val Response.rejectedProbe get() =
+        request.url.encodedPath == "/v1/diagnostics" && (code == 401 || code == 403)
 
     @Synchronized private fun observeEpoch(connection: Connection, headers: Headers) {
         val current = epoch(headers) ?: return
@@ -181,6 +205,9 @@ internal class DirectClient(
     fun execute(method: String, path: String, body: JsonElement?, headers: Headers = Headers.EMPTY,
                 query: Map<String, String> = emptyMap(), mediaCall: MediaCall? = null): Reply =
         exchange(method, path, body, headers, query, mediaCall) { response, exchange, _ ->
+            // A slow, oversized or malformed denial body must never turn a rejected
+            // pairing into a timeout that would trigger another connection attempt.
+            if (response.rejectedProbe) return@exchange Reply(response.code, null, response.headers, null)
             val limit = when {
                 path == "/v1/media/thumbnail" -> 3L shl 20
                 path == "/v1/media/filmstrip" -> 7L shl 20
@@ -256,6 +283,10 @@ internal class DirectClient(
         val call = http.newCall(Request.Builder().url(url).headers(headers)
             .tag(Exchange::class.java, exchange)
             .method(method, payload?.toRequestBody("application/json".toMediaType())).build())
+        // Limit the initial probe, including TLS and the response, without cutting off media or pairing.
+        if (path == "/v1/diagnostics" && activeEndpoint == null) {
+            call.timeout().timeout(if (peer.mode == TransportPathMode.LAN) 2500L else 8000L, TimeUnit.MILLISECONDS)
+        }
         mediaCall?.attach(call)
         try {
             call.execute().use { response ->

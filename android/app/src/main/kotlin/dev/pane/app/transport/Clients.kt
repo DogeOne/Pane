@@ -5,6 +5,7 @@ import com.google.gson.JsonPrimitive
 import dev.pane.app.auth.*
 import dev.pane.app.auth.Target
 import dev.pane.app.data.PaneRepository
+import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathGuard
 import dev.pane.app.protocol.*
 import dev.pane.app.security.DeviceIdentity
@@ -26,6 +27,7 @@ class PairingClient internal constructor(
     constructor(repository: PaneRepository, guard: DirectPathGuard, invite: JsonObject) :
         this(repository.identity, guard, invite, repository, repository.enrollment())
 
+    init { require(guard.mode == TransportPathMode.LAN) }
     private val exchange = PairingExchange(invite, phone)
     private val client = DirectClient(guard, phone, exchange.pin)
     private val registration = repository?.trackPairing(phone, client)
@@ -82,6 +84,7 @@ class BusinessClient internal constructor(
         }
     }
 
+    val activeEndpoint get() = client.activeEndpoint
     fun diagnostics() = client.execute("GET", "/v1/diagnostics", null)
     fun shares() = client.execute("GET", "/v1/shares", null)
     fun listTrash() = client.execute("GET", "/v1/trash/list", null)

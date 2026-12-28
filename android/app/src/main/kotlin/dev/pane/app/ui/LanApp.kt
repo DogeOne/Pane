@@ -30,6 +30,8 @@ import androidx.core.net.toUri
 import dev.pane.app.MainActivity
 import dev.pane.app.R
 import dev.pane.app.auth.AuthGate
+import dev.pane.app.data.RemoteAddresses
+import dev.pane.app.data.target
 import dev.pane.app.lan.*
 import java.text.DateFormat
 import java.time.Instant
@@ -76,6 +78,13 @@ import java.util.Date
             ConnectionBadge(state, Modifier.align(Alignment.CenterVertically))
         }
         if (state.busy && state.transfer == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (state.screen == Screen.SHARES || state.screen == Screen.COMPUTERS) {
+            state.activeEndpoint?.let { authority ->
+                val timing = state.diagnostics?.rttMs?.let { stringResource(R.string.endpoint_rtt, it) }
+                Text(listOfNotNull(authority, timing).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         if (!folder && !session && !state.agentsVisible) {
             val lastSync = state.lastSyncUtc?.let {
                 DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, LocalConfiguration.current.locales[0])
@@ -87,6 +96,11 @@ import java.util.Date
         state.message?.let {
             Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = Color(0xffe3edea)) {
                 Text(it.resolve(activity), Modifier.padding(14.dp))
+            }
+        }
+        state.handoffHost?.let { id ->
+            if (vm.remoteAddresses(id).candidates.isNotEmpty()) {
+                Button(vm::switchToRemote, enabled = !state.busy) { Text(stringResource(R.string.remote_switch)) }
             }
         }
         state.transfer?.let { item ->
@@ -121,10 +135,73 @@ import java.util.Date
 }
 
 @Composable private fun ConnectionBadge(state: LanState, modifier: Modifier = Modifier) {
-    Surface(modifier, shape = RoundedCornerShape(20.dp),
-        color = if (state.available) Color(0xffc1f3e1) else Color(0xffffe8d0)) {
-        Text(stringResource(state.connection.labelRes), Modifier.padding(12.dp, 7.dp), style = MaterialTheme.typography.labelMedium)
+    val mode = state.pathMode.takeIf { state.available }
+    val color = when (mode) {
+        TransportPathMode.LAN -> Color(0xffc1f3e1)
+        TransportPathMode.WAN_IPV6, TransportPathMode.WAN_IPV4 -> Color(0xffcceaff)
+        TransportPathMode.OVERLAY -> Color(0xffe0e1ff)
+        null -> Color(0xffffe8d0)
     }
+    Surface(modifier, shape = RoundedCornerShape(20.dp), color = color) {
+        Text(stringResource(mode?.labelRes ?: state.connection.labelRes), Modifier.padding(12.dp, 7.dp),
+            style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable private fun RemoteAddressDialog(pc: Computer, vm: LanViewModel, dismiss: () -> Unit) {
+    val addresses = vm.remoteAddresses(pc.id)
+    var value by remember(pc.id) { mutableStateOf(addresses.manual) }
+    var mesh by remember(pc.id) { mutableStateOf(addresses.manualTarget?.mode == TransportPathMode.OVERLAY) }
+    val parsed = remember(value) { runCatching { RemoteTarget.parse(value) }.getOrNull() }
+    val privateAddress = parsed?.mode == TransportPathMode.LAN && parsed.address?.isLinkLocalAddress == false
+    val valid = value.isEmpty() || (parsed != null && (parsed.mode != TransportPathMode.LAN || (mesh && privateAddress)))
+    AlertDialog(onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.remote_address)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(pc.name, style = MaterialTheme.typography.titleSmall)
+                OutlinedTextField(value, { value = it; mesh = false }, singleLine = true,
+                    label = { Text(stringResource(R.string.remote_manual)) },
+                    isError = !valid && !privateAddress, modifier = Modifier.fillMaxWidth())
+                if (privateAddress) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(mesh, { mesh = it })
+                        Text(stringResource(R.string.remote_private), style = MaterialTheme.typography.bodySmall)
+                    }
+                } else if (!valid) {
+                    Text(stringResource(R.string.remote_invalid), color = MaterialTheme.colorScheme.error)
+                }
+                Text(stringResource(R.string.remote_hint), style = MaterialTheme.typography.bodySmall)
+                if (value.isNotEmpty()) TextButton({ value = ""; mesh = false }) {
+                    Text(stringResource(R.string.remote_clear))
+                }
+                HorizontalDivider()
+                Text(stringResource(R.string.remote_synced), style = MaterialTheme.typography.titleSmall)
+                if (addresses.synced.isEmpty()) Text(stringResource(R.string.remote_sync_hint))
+                addresses.synced.forEach { item ->
+                    item.target()?.let { target ->
+                        Text(listOf(stringResource(target.mode.labelRes), item.label).filter { it.isNotBlank() }
+                            .distinct().joinToString(" · "), style = MaterialTheme.typography.labelMedium)
+                        Text(target.authority(), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton({ vm.saveRemote(pc.id, value, mesh && privateAddress); dismiss() }, enabled = valid) {
+                Text(stringResource(R.string.remote_save))
+            }
+        },
+        dismissButton = { TextButton(dismiss) { Text(stringResource(R.string.cancel)) } })
+}
+
+@Composable private fun RemoteSummary(addresses: RemoteAddresses) {
+    val target = addresses.candidates.firstOrNull() ?: return
+    val mode = if (target.address == null && target.authority() == addresses.last) addresses.lastMode else target.mode
+    val detail = if (target.address == null && target.authority() != addresses.last) "DDNS"
+        else stringResource((mode ?: target.mode).labelRes)
+    Text(stringResource(R.string.remote_ready, detail), style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary)
 }
 
 @Composable private fun Computers(vm: LanViewModel, activity: MainActivity) {
@@ -132,6 +209,7 @@ import java.util.Date
     var manual by remember(vm.selected) { mutableStateOf("") }
     val addressFocus = remember { FocusRequester() }
     var confirm by remember { mutableStateOf<Computer?>(null) }
+    var editing by remember { mutableStateOf<Computer?>(null) }
     var rotate by remember { mutableStateOf(false) }
     val ask = rememberLauncherForActivityResult(RequestPermission()) {
         vm.permission.result(it, activity.shouldShowRequestPermissionRationale(LAN_PERMISSION))
@@ -144,21 +222,32 @@ import java.util.Date
     }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        state.failedEndpoint?.let { attempted ->
+        state.computers.firstOrNull { it.id == state.failedHost && !it.revoked }?.let { pc ->
             Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.errorContainer) {
                 Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                    Text(stringResource(R.string.endpoint_failed, attempted))
+                    val attempted = state.failedEndpoint
+                    if (attempted != null) Text(stringResource(R.string.endpoint_failed, attempted))
+                    if (state.tried.isNotEmpty()) {
+                        val paths = state.tried.map {
+                            stringResource(if (it == TransportPathMode.LAN) R.string.local_network else R.string.path_remote)
+                        }.distinct()
+                        Text(stringResource(R.string.paths_attempted, paths.joinToString(" → ")))
+                    }
                     FlowRow {
+                        TextButton({ vm.connect(pc, manual) }, enabled = !state.busy) { Text(stringResource(R.string.agent_retry)) }
                         TextButton({
                             if (broad) rediscover()
                             else if (Build.VERSION.SDK_INT >= 37) vm.discovery.pick()
                         }) {
-                            Text(stringResource(R.string.find_again))
+                            Text(stringResource(R.string.find_computers))
                         }
-                        TextButton({
-                            manual = attempted
-                            addressFocus.requestFocus()
-                        }, enabled = broad) { Text(stringResource(R.string.edit_address)) }
+                        TextButton({ editing = pc }) { Text(stringResource(R.string.remote_edit)) }
+                        if (attempted != null && state.tried.lastOrNull() == TransportPathMode.LAN) {
+                            TextButton({
+                                manual = attempted
+                                addressFocus.requestFocus()
+                            }, enabled = broad) { Text(stringResource(R.string.edit_address)) }
+                        }
                     }
                 }
             }
@@ -171,7 +260,7 @@ import java.util.Date
         Text(stringResource(R.string.local_network), style = MaterialTheme.typography.titleLarge)
         Text(stringResource(vm.grant.guidanceRes), style = MaterialTheme.typography.bodyMedium)
         if (broad) {
-            if (state.failedEndpoint == null) OutlinedButton(::rediscover) { Text(stringResource(R.string.find_computers)) }
+            if (state.failedHost == null) OutlinedButton(::rediscover) { Text(stringResource(R.string.find_computers)) }
             OutlinedTextField(manual, { manual = it }, singleLine = true, modifier = Modifier.fillMaxWidth().focusRequester(addressFocus),
                 label = { Text(stringResource(R.string.business_address)) }, placeholder = { Text(stringResource(R.string.business_example)) })
         } else if (Build.VERSION.SDK_INT >= 37) {
@@ -199,9 +288,16 @@ import java.util.Date
             ElevatedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
                     Text(computer.name, style = MaterialTheme.typography.titleMedium)
-                    if (computer.revoked) Text(stringResource(R.string.connection_revoked)) else Row {
-                        TextButton({ vm.connect(computer, manual) }, enabled = !state.busy) { Text(stringResource(R.string.connect)) }
-                        TextButton({ confirm = computer }, enabled = !state.busy) { Text(stringResource(R.string.revoke)) }
+                    if (computer.revoked) Text(stringResource(R.string.connection_revoked)) else {
+                        vm.lanAddress(computer.id)?.let {
+                            Text(stringResource(R.string.lan_address, it), style = MaterialTheme.typography.bodySmall)
+                        }
+                        RemoteSummary(vm.remoteAddresses(computer.id))
+                        FlowRow {
+                            TextButton({ vm.connect(computer, manual) }, enabled = !state.busy) { Text(stringResource(R.string.connect)) }
+                            TextButton({ editing = computer }, enabled = !state.busy) { Text(stringResource(R.string.remote_address)) }
+                            TextButton({ confirm = computer }, enabled = !state.busy) { Text(stringResource(R.string.revoke)) }
+                        }
                     }
                 }
             }
@@ -209,6 +305,7 @@ import java.util.Date
         Button(vm::pairingScreen, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.pair_computer)) }
         TextButton({ rotate = true }, enabled = !state.busy) { Text(stringResource(R.string.rotate_identity)) }
     }
+    editing?.let { RemoteAddressDialog(it, vm) { editing = null } }
     if (rotate || confirm != null) {
         val dismiss = { rotate = false; confirm = null }
         AlertDialog(onDismissRequest = dismiss,

@@ -38,10 +38,17 @@ data class Endpoint(val address: InetAddress, val port: Int) {
     }
 }
 
-internal fun InetAddress.isLanHint() = !isLoopbackAddress && !isAnyLocalAddress && !isMulticastAddress &&
+// Tailscale reserves fd7a:115c:a1e0::/48 inside the otherwise LAN-eligible ULA range.
+private val tailscalePrefix = byteArrayOf(0xfd.toByte(), 0x7a, 0x11, 0x5c, 0xa1.toByte(), 0xe0.toByte())
+
+internal fun InetAddress.isTailscaleV6() = this is Inet6Address && address.let { bytes ->
+    tailscalePrefix.indices.all { bytes[it] == tailscalePrefix[it] }
+}
+
+internal fun InetAddress.isLanHint() = !isLoopbackAddress && !isAnyLocalAddress && !isMulticastAddress && !isTailscaleV6() &&
     (isSiteLocalAddress || isLinkLocalAddress || (this is Inet6Address && address[0].toInt() and 0xfe == 0xfc))
 
-private fun parsePort(text: String): Int {
+internal fun parsePort(text: String): Int {
     require(text.matches(Regex("[1-9][0-9]{0,4}")))
     return text.toInt().also { require(it <= 65535) }
 }

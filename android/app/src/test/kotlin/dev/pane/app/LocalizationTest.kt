@@ -48,6 +48,8 @@ class LocalizationTest {
             R.string.batch_progress -> context.getString(id, 2, 3, "test.txt")
             R.string.transfer_results, R.string.transfer_notification -> context.getString(id, 1, 2, 3)
             R.string.endpoint_failed -> context.getString(id, "192.168.1.4:51113")
+            R.string.lan_address, R.string.remote_ready, R.string.paths_attempted -> context.getString(id, "IPv6")
+            R.string.endpoint_rtt -> context.getString(id, 25L)
             else -> UiMessage(id).resolve(context)
         }
         val name = context.resources.getResourceEntryName(id)
@@ -102,6 +104,25 @@ class LocalizationTest {
         for (tag in listOf("zh", "zh-Hans-CN", "zh-SG")) {
             checkCatalog(Locale.forLanguageTag(tag), true)
         }
+    }
+
+    @Test fun allTranslatedStringNamesAndFormatArgumentsMatchWithoutResourceFallback() {
+        fun catalog(directory: String): Map<String, List<String>> {
+            val xml = java.io.File("src/main/res/$directory/strings.xml")
+            val strings = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+                .newDocumentBuilder().parse(xml).getElementsByTagName("string")
+            val arguments = Regex("""%(?:[0-9]+[$])?[dsf]""")
+            return (0 until strings.length).map { strings.item(it) as org.w3c.dom.Element }
+                .filterNot { it.getAttribute("translatable") == "false" }.associate {
+                    it.getAttribute("name") to arguments.findAll(it.textContent).map { match -> match.value }.sorted().toList()
+                }
+        }
+        val english = catalog("values")
+        for (language in listOf("values-zh", "values-zh-rCN")) assertEquals(language, english, catalog(language))
+        val zh = localized(Locale.SIMPLIFIED_CHINESE)
+        assertEquals("切换外网连接", zh.getString(R.string.remote_switch))
+        assertEquals("IPv6 外网直连", zh.getString(DirectPathState.VERIFIED_WAN_IPV6.diagnosticRes))
+        assertEquals("Overlay Direct", localized(Locale.US).getString(DirectPathState.VERIFIED_OVERLAY.diagnosticRes))
     }
 
     @Test fun browserViewerAndPlayerUseTranslatedLabelsAndArguments() {

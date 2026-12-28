@@ -39,7 +39,7 @@
     <string name="lan_granted">Local network access allowed.</string>
     <string name="lan_denied">Access denied. Try again, choose one computer or check app permissions in Settings.</string>
     <string name="lan_permanently_denied">Allow Nearby devices in Settings or choose one computer.</string>
-    <string name="lan_revoked_at_runtime">Local network access was revoked. All connections stopped. Check Settings.</string>
+    <string name="lan_revoked_at_runtime">Local network access was revoked. LAN connections stopped. Check Settings.</string>
     <string name="lan_system_picker_granted">Only the selected service is available.</string>
     <string name="path_verified_lan">Direct LAN connection verified.</string>
     <string name="path_paused_network_change">Network changed. Checking the connection…</string>
@@ -104,9 +104,8 @@
     <string name="pairing_denied">Pairing denied or expired. Request a new invitation.</string>
     <string name="source_changed">Source changed. Refresh the folder and reopen the file.</string>
     <string name="invalid_invite">Check the invitation and enter a numeric LAN IP address.</string>
-    <string name="direct_unverified">The PC couldn’t verify a direct LAN connection.</string>
     <string name="request_failed">The PC couldn’t complete this request (HTTP %1$d).</string>
-    <string name="disconnected">Disconnected. Check the PC, pairing and local network.</string>
+    <string name="disconnected">Disconnected. Check the PC, pairing and network connection.</string>
     <string name="computer_selected">Nearby computer selected. Its identity will be verified when you connect.</string>
     <string name="play_permission">To play this file, allow file details and previews on the PC.</string>
     <string name="connection_lost">Connection interrupted. Check the local network and reconnect.</string>
@@ -314,7 +313,6 @@
     <string name="transfer_details">Show transfer</string>
     <string name="transfer_busy">Finish the current transfer or retry the interrupted items first.</string>
     <string name="transfer_start_failed">Couldn’t start background transfers. Try again with Pane open.</string>
-    <string name="find_again">Find computers</string>
     <string name="agent_all">All</string>
     <string name="agent_active">Active</string>
     <string name="agent_attention">Needs you</string>
@@ -359,4 +357,28 @@
     <string name="agent_no_folder">No workspace available for this source.</string>
     <string name="agent_no_provider">No agents available for this source. Try another source.</string>
     <string name="agent_read_only_notice">Read-only session</string>
+
+    <string name="direct_lan">LAN Direct</string>
+    <string name="direct_ipv6">IPv6 Direct</string>
+    <string name="direct_ipv4">IPv4 Direct</string>
+    <string name="direct_overlay">Overlay Direct</string>
+    <string name="endpoint_rtt">Round trip %1$d ms</string>
+    <string name="lan_address">LAN · %1$s</string>
+    <string name="remote_ready">Remote ready · %1$s</string>
+    <string name="remote_address">Remote address</string>
+    <string name="remote_edit">Set remote address</string>
+    <string name="remote_synced">Synced from this PC</string>
+    <string name="remote_sync_hint">Connect to this PC with remote access enabled to sync its addresses.</string>
+    <string name="remote_manual">Custom IP or DDNS and port</string>
+    <string name="remote_hint">Use home.example.com:44771, [240e::1]:44771 or 100.64.0.1:44771. A custom address is tried first after LAN.</string>
+    <string name="remote_private">Use this private address on a VPN mesh</string>
+    <string name="remote_invalid">Enter a valid remote address and port (1–65535). Use brackets for IPv6.</string>
+    <string name="remote_clear">Clear custom address</string>
+    <string name="remote_save">Save</string>
+    <string name="remote_switch">Switch to Remote</string>
+    <string name="paths_attempted">Tried %1$s</string>
+    <string name="path_remote">Remote</string>
+    <string name="path_unavailable">No usable path. Check Wi-Fi, LAN permission or the remote address.</string>
+    <string name="pairing_rejected">The PC rejected this pairing. Check access on the PC and pair again if revoked.</string>
+    <string name="route_refused">The PC refused this connection. Check remote access or overlay settings on the PC and retry.</string>
 </resources>
