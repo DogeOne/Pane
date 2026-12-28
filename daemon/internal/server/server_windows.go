@@ -225,6 +225,19 @@ func (s *Server) admit(next http.Handler) http.Handler {
 func (s *Server) Errors() <-chan error { return s.failures }
 func (s *Server) Close() error         { return s.shutdown() }
 
+// ProbeEncoders lets the local desktop reuse the playback engine's cached
+// hardware check without adding a network operation.
+func (s *Server) ProbeEncoders(ctx context.Context) (media.Encoders, error) {
+	return s.engine.ProbeEncoders(ctx)
+}
+
+// ActiveConnections counts authenticated business sessions for the local UI.
+func (s *Server) ActiveConnections() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.clients)
+}
+
 func (s *Server) close() error {
 	s.closed.Store(true)
 	var result error

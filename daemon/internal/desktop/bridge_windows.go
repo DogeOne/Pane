@@ -1,0 +1,105 @@
+package desktop
+
+import (
+	_ "embed"
+	"encoding/json/v2"
+	"strings"
+	"time"
+
+	"pane/daemon/internal/files"
+)
+
+//go:embed ui/index.html
+var html string
+
+//go:embed ui/app.css
+var css string
+
+//go:embed ui/app.js
+var javascript string
+
+func page(key string, chinese bool) string {
+	lang := "en"
+	if chinese {
+		lang = "zh-CN"
+	}
+	return strings.NewReplacer("{{lang}}", lang, "{{nonce}}", key, "{{style}}", css, "{{script}}", javascript).Replace(html)
+}
+
+type request struct {
+	Key         string            `json:"key"`
+	ID          uint32            `json:"id"`
+	Method      string            `json:"method"`
+	Chinese     bool              `json:"chinese"`
+	Hint        string            `json:"hint"`
+	Digest      string            `json:"digest"`
+	Target      string            `json:"target"`
+	Path        string            `json:"path"`
+	Permissions files.Permissions `json:"permissions"`
+}
+type reply struct {
+	ID    uint32 `json:"id"`
+	Value any    `json:"value"`
+	Error string `json:"error,omitempty"`
+}
+
+func parseRequest(input, key string) (request, bool) {
+	var r request
+	if len(input) > 64<<10 || json.Unmarshal([]byte(input), &r, json.RejectUnknownMembers(true)) != nil || r.ID == 0 || r.Key != key || key == "" {
+		return request{}, false
+	}
+	return r, true
+}
+
+func answer(id uint32, value any, err error) reply {
+	if err != nil {
+		return reply{ID: id, Error: err.Error()}
+	}
+	return reply{ID: id, Value: value}
+}
+
+// Explicit allowlist. Never forward arbitrary admin calls, accept a host
+// URL, or insert a result into executable script.
+func (c *Controller) handle(r request) (any, error) {
+	switch r.Method {
+	case "status":
+		return c.Status()
+	case "shares":
+		return c.ListShares()
+	case "add":
+		return nil, c.AddShare(r.Target, r.Path, r.Permissions)
+	case "remove":
+		return nil, c.RemoveShare(r.Target)
+	case "devices":
+		return c.ListDevices()
+	case "revoke":
+		return nil, c.RevokeDevice(r.Target)
+	case "invite":
+		return c.StartPairing(5*time.Minute, r.Hint)
+	case "state":
+		return c.PairingState(), nil
+	case "approve", "reject":
+		return nil, c.decide(r.Method == "approve", r.Digest)
+	case "cancel":
+		return nil, c.CancelPairing()
+	}
+	return nil, errAdmin
+}
+
+// Serialize mutations off the STA. Only the window thread touches COM.
+func (w *window) serveRequests(done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		case r := <-w.requests:
+			value, err := w.c.handle(r)
+			select {
+			case <-done:
+				return
+			case w.replies <- answer(r.ID, value, err):
+				postMessage.Call(w.hwnd, wmReply, 0, 0)
+			}
+		}
+	}
+}

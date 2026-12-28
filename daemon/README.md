@@ -1,5 +1,39 @@
 # Pane for Windows
 
+## Desktop application
+
+Build from `daemon/` on Windows amd64 with Go 1.27 and the Microsoft Edge WebView2 Runtime installed. The GUI uses the pure-Go loader and COM bridge from `github.com/wailsapp/go-webview2` with direct Win32 calls. It loads the installed runtime without a C compiler, a separate loader DLL or a web server for the UI.
+
+```powershell
+$env:CGO_ENABLED = '0'
+go build -trimpath -ldflags='-H=windowsgui' -o ../build/pane-desktop.exe ./cmd/pane-desktop
+../build/pane-desktop.exe --version | Out-String
+../build/pane-desktop.exe --help | Out-String
+../build/pane-desktop.exe
+```
+
+The help and version flags write to stdout and exit without opening a window. Piping them in PowerShell captures output from the GUI executable. If the runtime is missing, install or repair Microsoft Edge WebView2 Runtime and reopen Pane.
+
+Pane Desktop runs the daemon in the current Windows session. It shares the same protected `%APPDATA%\Pane` directory and pinned loopback admin API as `panectl`. Run `panectl status` or other commands while the panel is open. Stop any standalone `paned` using that directory before starting Desktop. Launching Desktop twice restores the existing panel. Closing the window hides it in the tray and keeps streams running. Right-click the tray icon for **Open Pane**, **Pair a Phone** or **Quit Pane**. The language follows the Windows display language at launch. Switch between 简体中文 and English in the sidebar to update the window and tray together.
+
+| Option | Purpose |
+| --- | --- |
+| `--data-dir DIR` | Select a dedicated private directory. Use the same value with `panectl`. The WebView2 profile stays under `DIR\WebView2`. |
+| `--mtls-addr IP:PORT` | Bind the business listener, default `:44771`. |
+| `--pair-addr IP:PORT` | Bind the pairing listener, default `:44772`. |
+| `--disable-mdns` | Skip multicast discovery. |
+| `--ffmpeg-dir DIR` | Select a verified FFmpeg and FFprobe pair. Without this option Pane checks `ffmpeg\bin` beside the executable, then `D:\Agent\Tools\ffmpeg\bin`, then the current PATH. It leaves PATH unchanged. |
+| `--start-minimized` | Launch in the notification area. |
+
+1. **Overview** shows the live ports, private addresses, host fingerprint, device and share counts, and diagnostics. NVENC availability comes from a short hardware encode test. The address copy button copies the pairing endpoint.
+2. **Pair Phone** generates a private, single-use QR and link valid for five minutes. Use the same LAN on both devices. Pane suggests a private address automatically. If multiple adapters are present, choose the address reachable by the phone and enter it with the pairing port before generating the code. After the phone signs the challenge, check its ID and compare all six digits on both screens. Click **Confirm Pairing** only on a match. Otherwise click **Reject**. Cancel an unused invitation before generating another.
+3. **Shared Folders** opens the Windows folder picker. Choose a local directory and a unique share ID. Browse, Info and Preview are selected by default. Grant Search, Download, Upload and Organize individually. Overlapping paths use the strictest permissions and recycling remains disabled. Removing a share leaves the files on disk.
+4. **Paired Devices** shows public identity summaries and timestamps. Confirm **Revoke Now** to disconnect that device immediately. A revoked device needs a fresh identity to pair again.
+
+The embedded page uses WebView2 messages and bundled assets offline. Admin authentication stays in Go. The normal tests exercise the controller over loopback without a display. To also check the installed runtime, native dialog options, tray and hidden bilingual UI, set `$env:PANE_DESKTOP_SMOKE = '1'` in an interactive Windows session and run `go test -count=1 -v ./internal/desktop ./cmd/pane-desktop`.
+
+## Standalone daemon and CLI
+
 [`paned`](cmd/paned/main.go) runs in the current Windows user's session. Build both commands with Go 1.27 on Windows amd64 and a separately verified FFmpeg and FFprobe pair. The [dependency audit](../docs/p0/01-build-and-deps.md) covers the original modules. The CLI uses the pinned pure-Go `github.com/skip2/go-qrcode` module to render QR codes offline.
 
 ```powershell

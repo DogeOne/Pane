@@ -38,7 +38,7 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	var err error
 	var result any = struct{}{}
 	switch r.URL.Path {
-	case "/pair/invite", "/pair/wait", "/pair/decide":
+	case "/pair/invite", "/pair/wait", "/pair/decide", "/pair/cancel", "/pair/closed":
 		s.pairing.ServeHTTP(w, r)
 		return
 	case "/status", "/devices", "/share/list":

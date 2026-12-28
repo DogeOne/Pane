@@ -1,0 +1,247 @@
+package desktop
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json/v2"
+	"encoding/xml"
+	"image/png"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"pane/daemon/internal/crypto"
+	"pane/daemon/internal/files"
+)
+
+func TestEmbeddedPageAndBridge(t *testing.T) {
+	for _, zh := range []bool{true, false} {
+		key := crypto.Nonce()
+		data := page(key, zh)
+		if strings.Contains(data, "{{") || !strings.Contains(data, "default-src 'none'") || !strings.Contains(data, "connect-src 'none'") ||
+			!strings.Contains(data, `<script nonce="`+key+`">`) || !strings.Contains(data, "prefers-color-scheme:dark") ||
+			!strings.Contains(data, "window.chrome.webview") || strings.Contains(data, "https://") || strings.Contains(data, "http://") || strings.Contains(data, "innerHTML") {
+			t.Fatal("asset integrity or offline policy")
+		}
+		if strings.Contains(data, `<html lang="zh-CN">`) != zh || !strings.Contains(data, "确认配对") || !strings.Contains(data, "Confirm Pairing") {
+			t.Fatal("missing localization")
+		}
+		good := `{"id":1,"method":"state","key":"` + key + `"}`
+		if _, ok := parseRequest(good, key); !ok {
+			t.Fatal("valid request rejected")
+		}
+		for _, bad := range []string{strings.ReplaceAll(good, key, "wrong"), strings.Replace(good, "{", `{"token":"x",`, 1), strings.Repeat(" ", 65537) + good} {
+			if _, ok := parseRequest(bad, key); ok {
+				t.Fatal("unauthorized message accepted")
+			}
+		}
+	}
+	c := &Controller{state: PairState{State: "idle"}}
+	for _, method := range []string{"pair/decide", "approve", "unknown", "pair/invite", "reject"} {
+		if _, err := c.handle(request{Method: method}); err == nil {
+			t.Fatal("unsafe call accepted")
+		}
+	}
+}
+
+func TestIconAndQRCode(t *testing.T) {
+	if binary.LittleEndian.Uint32(iconData) != 65536 || binary.LittleEndian.Uint16(iconData[4:]) < 4 {
+		t.Fatal("invalid ico")
+	}
+	for i := range int(binary.LittleEndian.Uint16(iconData[4:])) {
+		e := iconData[6+i*16:]
+		start, n := binary.LittleEndian.Uint32(e[12:]), binary.LittleEndian.Uint32(e[8:])
+		img, err := png.Decode(bytes.NewReader(iconData[start : start+n]))
+		check(t, err)
+		if img.Bounds().Dx() != int(e[0]) || img.Bounds().Dy() != int(e[1]) {
+			t.Fatal("icon dimensions")
+		}
+	}
+	svg, err := qrSVG("pane://pair?invite=example")
+	check(t, err)
+	var code struct {
+		Path struct {
+			Data string `xml:"d,attr"`
+		} `xml:"path"`
+	}
+	check(t, xml.Unmarshal([]byte(svg), &code))
+	if len(code.Path.Data) < 100 || !strings.HasPrefix(code.Path.Data, "M4 4") || strings.Contains(svg, "example") {
+		t.Fatal("missing quiet zone or non-geometric QR")
+	}
+}
+
+func TestSingleInstance(t *testing.T) {
+	name := className(t.TempDir())
+	first, err := acquireInstance(name)
+	check(t, err)
+	second, err := acquireInstance(name)
+	if err != windows.ERROR_ALREADY_EXISTS || second != 0 {
+		t.Fatal("duplicate host")
+	}
+	check(t, windows.CloseHandle(first))
+	again, err := acquireInstance(name)
+	check(t, err)
+	check(t, windows.CloseHandle(again))
+	if className(`C:\Pane`) != className(`c:\pane`) || className("one") == className("two") {
+		t.Fatal("mutex scope")
+	}
+}
+
+func TestPickerResultsWithoutDisplay(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	check(t, initSTA())
+	defer windows.CoUninitialize()
+	// Stub the modal Show call only. GetDisplayName and Release use a real
+	// Windows shell item for the test directory.
+	dialog := fileDialog{vtbl: new([30]uintptr)}
+	dialog.vtbl[3] = windows.NewCallback(func(*fileDialog, uintptr) uintptr { return cancelled })
+	if path, err := dialog.show(0); path != "" || err != nil {
+		t.Fatal("picker cancellation should not be an error")
+	}
+	dialog.vtbl[3] = windows.NewCallback(func(*fileDialog, uintptr) uintptr { return uintptr(windows.E_FAIL) })
+	if path, err := dialog.show(0); path != "" || err != errPicker {
+		t.Fatal("picker failure should be sanitized")
+	}
+	root := t.TempDir()
+	iid, err := windows.GUIDFromString("{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
+	check(t, err)
+	create := windows.NewLazySystemDLL("shell32.dll").NewProc("SHCreateItemFromParsingName")
+	dialog.vtbl[3] = windows.NewCallback(func(*fileDialog, uintptr) uintptr { return 0 })
+	dialog.vtbl[20] = windows.NewCallback(func(_ *fileDialog, out **shellItem) uintptr {
+		hr, _, _ := create.Call(uintptr(unsafe.Pointer(wide(root))), 0, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(out)))
+		return hr
+	})
+	path, err := dialog.show(0)
+	check(t, err)
+	if !strings.EqualFold(path, root) {
+		t.Fatal("unexpected picked folder")
+	}
+}
+
+func TestMediaSelectionAndAddresses(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "ffmpeg", "bin")
+	check(t, os.MkdirAll(dir, 0700))
+	for _, tool := range []string{"ffmpeg.exe", "ffprobe.exe"} {
+		check(t, os.WriteFile(filepath.Join(dir, tool), nil, 0600))
+	}
+	if got, found := mediaDir("", filepath.Join(root, "pane-desktop.exe")); !found || got != dir {
+		t.Fatal("missing adjacent tools")
+	}
+	if got, found := mediaDir(root, ""); found || got != root {
+		t.Fatal("explicit override ignored")
+	}
+	for _, tc := range []struct{ bind, want string }{
+		{"", "192.168.2.1:44772"}, {"[fd00::2]:0", "[fd00::2]:44772"}, {"127.0.0.1:0", "127.0.0.1:44772"}, {"8.8.8.8:0", ""},
+	} {
+		if suggest(tc.bind, 44772, []string{"192.168.2.1", "fd00::1"}) != tc.want {
+			t.Fatal("incorrect suggestion")
+		}
+	}
+}
+
+func TestBridgePublicFields(t *testing.T) {
+	c := launch(t, t.TempDir())
+	_, err := c.handle(request{Method: "add", Target: "media", Path: t.TempDir(), Permissions: files.Permissions{Browse: true}})
+	check(t, err)
+	for _, method := range []string{"devices", "shares", "state", "status"} {
+		value, err := c.handle(request{Method: method})
+		check(t, err)
+		raw, err := json.Marshal(answer(1, value, nil))
+		check(t, err)
+		for _, s := range []string{"token", "bearer", "secret", "dpapi", "private", "grant", "admin.json"} {
+			if strings.Contains(strings.ToLower(string(raw)), `"`+s+`":`) {
+				t.Fatal("unsafe response field")
+			}
+		}
+	}
+	_, err = c.handle(request{Method: "remove", Target: "media"})
+	check(t, err)
+	_, err = c.handle(request{Method: "invite"})
+	check(t, err)
+	if _, err = c.handle(request{Method: "invite"}); err != errPair {
+		t.Fatal("overlapping desktop invites")
+	}
+	_, err = c.handle(request{Method: "cancel"})
+	check(t, err)
+}
+
+// Opt in to a real, hidden STA/WebView2 round trip on an interactive Windows
+// machine. The normal suite needs neither Explorer nor an interactive display.
+func TestNativeWebView(t *testing.T) {
+	if os.Getenv("PANE_DESKTOP_SMOKE") != "1" {
+		t.Skip("set PANE_DESKTOP_SMOKE=1 for the installed WebView2/Explorer test")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	check(t, initSTA())
+	defer windows.CoUninitialize()
+	d, err := openDialog()
+	check(t, err)
+	var flags uint32
+	hr, _, _ := comProc(d.vtbl[10]).Call(uintptr(unsafe.Pointer(d)), uintptr(unsafe.Pointer(&flags)))
+	d.release()
+	const want = fosPickFolders | fosForceFileSystem | fosPathMustExist
+	if int32(hr) < 0 || flags&want != want {
+		t.Fatal("folder picker options")
+	}
+	cfg := loopback(t.TempDir())
+	cfg.StartMinimized = true
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+	original := javascript
+	defer func() { javascript = original }()
+	// Exercise actual DOM events, both languages, status and the QR renderer.
+	// Never trigger an approval or open an interactive dialog in a test.
+	javascript += `
+ const testTimer = setInterval(() => {
+   if (!document.querySelector('#ports').textContent.includes('/')) return;
+   clearInterval(testTimer);
+   document.querySelector('.langs button[lang="zh-CN"]').click();
+   if (document.querySelector('#title').textContent !== '概览') return;
+   document.querySelector('.langs button[lang="en"]').click();
+   if (document.querySelector('#title').textContent !== 'Overview') return;
+   document.querySelector('[data-tab="pair"]').click();
+   document.querySelector('#qr').onload = () => {
+     if (document.querySelector('#uri').value.startsWith('pane://pair?invite=')) {
+       setTimeout(() => document.querySelector('#cancel').click(), 300);
+     }
+   };
+   document.querySelector('#generate').click();
+ }, 100);`
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	var scanned bool
+	for {
+		select {
+		case err := <-done:
+			check(t, err)
+			if !scanned || ctx.Err() == context.DeadlineExceeded {
+				t.Fatal("missing WebView2 round trip")
+			}
+			// The browser process releases its profile after the controller closes.
+			time.Sleep(time.Second)
+			return
+		case <-time.After(5 * time.Millisecond):
+			windowMap.Range(func(_, value any) bool {
+				w := value.(*window)
+				state := w.c.PairingState().State
+				if state == "waiting_scan" {
+					scanned = true
+				}
+				if state == "idle" && scanned {
+					cancel()
+				}
+				return true
+			})
+		}
+	}
+}

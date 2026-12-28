@@ -1,0 +1,323 @@
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const all = selector => document.querySelectorAll(selector);
+  const bridge = window.chrome.webview;
+  const key = document.currentScript.nonce;
+  let sequence = 0;
+  const calls = new Map();
+  function send(method, args = {}) {
+    const id = ++sequence;
+    bridge.postMessage({key, id, method, ...args});
+    return id;
+  }
+  function call(method, args) {
+    return new Promise((resolve, reject) => calls.set(send(method, args), {resolve, reject}));
+  }
+  bridge.addEventListener('message', ({data}) => {
+    if (data.event === 'pair') {
+      navigate('pair');
+      return poll();
+    }
+    const pending = calls.get(data.id);
+    if (!pending) return;
+    calls.delete(data.id);
+    if (data.error) pending.reject(data.error);
+    else pending.resolve(data.value);
+  });
+
+  const labels = {
+    home:['概览','Overview'], pair:['扫码配对','Pair Phone'], shares:['共享目录','Shared Folders'], devices:['已配对设备','Paired Devices'],
+    local:['本机管理','Local controls'], tray:['关闭窗口后，Pane 会继续在系统托盘中运行。','Closing this window keeps Pane running in the system tray.'],
+    checking:['正在检查','Checking'], online:['服务运行中','Host running'], unavailable:['暂时不可用','Unavailable'],
+    manual:['手机手动配对地址','Manual pairing address'], copy:['复制','Copy'], copied:['已复制','Copied'], copyFailed:['复制失败，请手动复制。','Select the text and copy it manually.'],
+    network:['局域网连接','Local network'], lan:['本机地址','LAN addresses'], ports:['业务 / 配对端口','Service / Pairing'], connections:['活跃连接','Active connections'],
+    host:['主机状态','Host status'], desktop:['桌面','Desktop'], operable:['可用','Ready'], locked:['不可操作','Not interactive'],
+    yes:['可用','Available'], no:['不可用','Unavailable'], on:['已开启','On'], off:['未开启','Off'], leases:['个活动请求','active leases'],
+    loopback:['本机回环','Loopback'], idle:['等待连接','Idle'], paused:['直连未验证','Unverified'], direct:['已验证直连','Direct verified'],
+    noLAN:['未检测到私有地址','No private address'], pin:['主机指纹','Host fingerprint'], full:['复制完整指纹','Copy full fingerprint'],
+    sameNetwork:['让手机和电脑连接同一局域网','Connect both devices to the same LAN'],
+    steps:['生成二维码后，在手机上打开 Pane 扫码。随后请在两台设备上核对 6 位核对码。','Generate a code and scan it with Pane on your phone. Then compare the six digits on both devices.'],
+    hint:['配对地址（可选，默认自动检测）','Pairing address (optional, detected automatically)'],
+    generate:['生成配对二维码','Generate QR Code'], scanNow:['用手机上的 Pane 扫码','Scan with Pane on your phone'],
+    scanHelp:['此二维码只能使用一次。扫码后，请等待手机完成身份验证。','This code works once. Wait for the phone to verify its identity after scanning.'],
+    private:['请勿分享二维码或配对链接。','Keep the code and pairing link private.'],
+    copyURI:['复制配对链接','Copy pairing link'], remaining:['剩余时间','Time left'], cancel:['取消','Cancel'],
+    verify:['核对两台设备的 6 位核对码','Compare the six digits'], match:['仅当手机显示相同的核对码，且设备 ID 正确时，才确认配对。','Confirm only if the code on your phone matches and you recognize the device ID.'],
+    approve:['确认配对','Confirm Pairing'], reject:['拒绝','Reject'], succeeded:['配对成功','Phone paired'], rejected:['已拒绝配对','Pairing rejected'],
+    expired:['二维码已过期，请重新生成。','This code expired. Generate a new one.'], error:['配对已中断，请重试。','Pairing interrupted. Try again.'],
+    shareID:['共享 ID','Share ID'], path:['本地文件夹','Local folder'], pick:['选择文件夹','Pick Folder'], add:['添加共享','Add Share'],
+    permissions:['允许手机执行的操作','Phone permissions'], browse:['浏览','Browse'], stat:['信息','Info'], preview:['预览','Preview'],
+    search:['搜索','Search'], download:['下载','Download'], upload:['上传','Upload'], organize:['整理','Organize'], recycle:['回收站（保护性禁用）','Recycle Bin (disabled for safety)'],
+    overlap:['目录重叠时，重叠部分按最严格的权限执行。','Overlapping folders use the strictest permissions.'],
+    emptyShares:['尚未共享任何目录','No shared folders yet'], emptyDevices:['尚未配对手机','No phones paired yet'],
+    remove:['移除','Remove'], removeDetail:['手机将立即失去此共享的访问权限。电脑上的文件会保留。','Phones will lose access to this share. Files on this PC will stay in place.'],
+    active:['已配对','Paired'], revoked:['已撤权','Revoked'], revoke:['立即撤权','Revoke Now'],
+    revokeDetail:['此手机将立即断开连接。再次配对需要新的设备身份。','This phone will disconnect immediately. Pairing again requires a new device identity.'],
+    pairedAt:['配对时间','Paired'], added:['已添加共享目录','Share added'], removed:['已移除共享','Share removed'],
+    invalidID:['共享 ID 只能包含 1 到 128 个英文字母、数字、下划线或短横线。','Use 1–128 letters (A–Z), digits, underscores or hyphens for the share ID.'],
+    invalidRoot:['请选择可访问的本地目录。专用数据目录、链接和网络路径不可共享。','Choose an accessible local folder outside private data. Links and network paths are blocked.'],
+    invalidPermissions:['请至少选择一项可用权限。','Select at least one available permission.'], duplicateID:['共享 ID 已存在，请换一个。','This share ID already exists. Choose another.'],
+    pairFailed:['无法创建或确认配对，请重新生成二维码。','Pairing failed. Generate a new QR code.'],
+    stalePair:['核对码已失效，请重试。','That comparison is no longer valid. Try again.'],
+    invalidHint:['请输入私有 IP 地址和端口，或留空自动检测。','Enter a private IP address and port or leave blank for automatic detection.'],
+    pickerFailed:['无法打开文件夹选择器，请直接输入路径。','Could not open the folder picker. Enter a path instead.'],
+    adminFailed:['本机操作失败，请检查服务状态后重试。','Local operation failed. Check the host and try again.']
+  };
+  let lang = document.documentElement.lang;
+  const t = name => (labels[name] || labels.adminFailed)[lang === 'en' ? 1 : 0];
+  const set = (id, text) => { $(id).textContent = text; };
+  const permissions = ['browse','stat','preview','search','download','upload','organize','recycle'];
+  function node(tag, text, className) {
+    const el = document.createElement(tag);
+    if (text != null) el.textContent = text;
+    if (className) el.className = className;
+    return el;
+  }
+  permissions.forEach((name, i) => {
+    const label = node('label'), box = node('input'), caption = node('span');
+    caption.dataset.t = name;
+    Object.assign(box, {type:'checkbox', name, checked:i < 3, disabled:name === 'recycle'});
+    label.append(box, caption);
+    $('permissions').append(label);
+  });
+  let toastTimer;
+  function notice(name) {
+    set('toast', t(name));
+    $('toast').hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4000);
+  }
+  function action(el, fn) {
+    el.onclick = async event => {
+      event.preventDefault();
+      if (el.disabled) return;
+      el.disabled = true;
+      try { await fn(event); } catch (err) { notice(err); }
+      finally { el.disabled = false; }
+    };
+  }
+  function copy(value) {
+    if (!value) return;
+    const area = node('textarea');
+    area.className = 'clipboard';
+    area.value = value;
+    document.body.append(area);
+    area.select();
+    try { notice(document.execCommand('copy') ? 'copied' : 'copyFailed'); }
+    finally { area.remove(); }
+  }
+
+  let tab = 'home', status, connected, shares, devices;
+  let state = {state:'idle'}, invite, polling = false, refreshing = false, refreshAgain = false;
+  function navigate(next) {
+    tab = next;
+    all('section').forEach(s => { s.hidden = s.id !== tab; });
+    all('[data-tab]').forEach(b => b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
+    set('title', t(tab));
+    document.querySelector('main').scrollTop = 0;
+    refresh();
+  }
+  all('[data-tab],[data-go]').forEach(b => { b.onclick = () => navigate(b.dataset.tab || b.dataset.go); });
+  function translate(next) {
+    lang = next;
+    document.documentElement.lang = lang;
+    all('[data-t]').forEach(el => { el.textContent = t(el.dataset.t); });
+    all('.langs button').forEach(b => b.setAttribute('aria-pressed', b.lang === lang));
+    set('title', t(tab));
+    renderStatus();
+    renderPair();
+    renderLists();
+    send('language', {chinese:lang !== 'en'});
+  }
+  all('.langs button').forEach(b => { b.onclick = () => translate(b.lang); });
+
+  function renderStatus() {
+    set('live', t(connected === undefined ? 'checking' : connected ? 'online' : 'unavailable'));
+    $('live').classList.toggle('off', !connected);
+    if (!status) return;
+    const s = status;
+    set('address', s.lanHint || t('noLAN'));
+    $('hint').placeholder = s.lanHint || '192.168.1.10:44772';
+    $('copyAddress').disabled = !s.lanHint;
+    set('shareCount', s.activeShares);
+    set('deviceCount', s.pairedDevices);
+    set('ips', s.lan.join('\n') || t('noLAN'));
+    set('ports', s.mtlsPort + ' / ' + s.pairPort);
+    set('connections', s.activeConnections);
+    set('mdns', t(s.mdns ? 'on' : 'off'));
+    set('netguard', t(s.direct ? 'direct' : s.netguard === 'loopback' ? 'loopback' : s.netguard === 'offline' ? 'idle' : 'paused'));
+    set('desktop', t(s.lifecycle.desktopOperable ? 'operable' : 'locked'));
+    set('leases', s.powerLeases + ' ' + t('leases'));
+    set('ffmpeg', t(s.ffmpeg ? 'yes' : 'no'));
+    set('nvenc', !s.ffmpeg ? '—' : !s.nvenc ? t('checking') :
+      [s.nvenc.h264 && 'H.264', s.nvenc.hevc && 'HEVC'].filter(Boolean).join(' / ') || t('no'));
+    set('pin', s.shortFingerprint);
+    $('pin').title = s.hostKeyFingerprint;
+  }
+  $('copyAddress').onclick = () => copy(status?.lanHint);
+  $('copyPin').onclick = () => copy(status?.hostKeyFingerprint);
+  $('copyInvite').onclick = () => copy(invite?.inviteUri);
+
+  function renderPair() {
+    const scan = state.state === 'waiting_scan' && !!invite, verify = state.state === 'confirm_sas';
+    $('intro').hidden = scan || verify;
+    $('timer').hidden = !scan && !verify;
+    $('waiting').hidden = !scan;
+    $('sasCard').hidden = !verify;
+    $('attention').hidden = !verify;
+    if (scan) {
+      if ($('uri').value !== invite.inviteUri) {
+        $('qr').src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(invite.qrSvg);
+        $('uri').value = invite.inviteUri;
+      }
+      set('inviteAddress', invite.lanHint || t('noLAN'));
+    } else {
+      invite = null;
+      $('qr').removeAttribute('src');
+      $('uri').value = '';
+    }
+    set('sas', state.sas || '');
+    set('phoneID', state.phoneDeviceId || '');
+    $('pairResult').hidden = scan || verify || state.state === 'idle';
+    set('pairResult', $('pairResult').hidden ? '' : t(state.state));
+    countdown();
+  }
+  function countdown() {
+    if ($('timer').hidden) return;
+    const seconds = Math.max(0, Math.ceil((Date.parse(state.expiresAt) - Date.now()) / 1000));
+    set('countdown', Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2,'0'));
+    $('approve').disabled = $('reject').disabled = deciding || seconds === 0;
+  }
+  let deciding = false;
+  async function poll() {
+    if (polling || !['waiting_scan','confirm_sas'].includes(state.state)) return;
+    polling = true;
+    try {
+      const next = await call('state');
+      if (next.state !== state.state || next.transcriptDigest !== state.transcriptDigest) {
+        state = next;
+        renderPair();
+        if (state.state === 'confirm_sas') navigate('pair');
+        if (state.state === 'succeeded') refresh();
+      }
+    } catch (err) { notice(err); }
+    finally { polling = false; }
+  }
+  action($('generate'), async () => {
+    invite = await call('invite', {hint:$('hint').value.trim()});
+    state = {state:'waiting_scan', expiresAt:invite.expiresAt};
+    renderPair();
+  });
+  for (const method of ['approve','reject','cancel']) {
+    action($(method), async event => {
+      if (deciding || (method !== 'cancel' && !event.isTrusted)) return;
+      deciding = true;
+      countdown();
+      try { await call(method, {digest:state.transcriptDigest || ''}); }
+      finally { deciding = false; await poll(); }
+    });
+  }
+  function confirmAction(method, target) {
+    set('confirmTitle', t(method));
+    set('confirmTarget', target);
+    set('confirmDetail', t(method + 'Detail'));
+    set('yes', t(method));
+    const dialog = $('confirm');
+    dialog.returnValue = 'cancel';
+    dialog.showModal();
+    return new Promise(resolve => { dialog.onclose = () => resolve(dialog.returnValue === 'yes'); });
+  }
+  function renderList(list, items, isShares) {
+    if (!items) return;
+    const content = document.createDocumentFragment();
+    if (!items.length) {
+      const empty = node('article', null, 'empty');
+      empty.append(node('h2', t(isShares ? 'emptyShares' : 'emptyDevices')));
+      const b = node('button', t(isShares ? 'pick' : 'pair'));
+      b.onclick = () => isShares ? $('pick').click() : navigate('pair');
+      empty.append(b);
+      content.append(empty);
+    }
+    for (const item of items) {
+      const target = isShares ? item.shareId : item.deviceId;
+      const card = node('article'), info = node('div'), title = node('h2', target);
+      info.append(title);
+      card.append(info);
+      if (isShares) {
+        info.append(node('code', item.path), node('p', permissions.filter(k => item.permissions[k]).map(t).join(' · ')));
+      } else {
+        title.append(node('span', t(item.status), item.status === 'active' ? 'badge' : 'badge off'));
+        const pin = node('code', 'SPKI  ' + item.fingerprint.slice(0,16));
+        pin.title = item.fingerprint;
+        info.append(pin, node('p', t('pairedAt') + '  ' + new Date(item.pairedAt).toLocaleString(lang)));
+      }
+      if (isShares || item.status === 'active') {
+        const method = isShares ? 'remove' : 'revoke';
+        const button = node('button', t(method), 'danger');
+        action(button, async () => {
+          if (!await confirmAction(method, target)) return;
+          await call(method, {target});
+          notice(isShares ? 'removed' : 'revoked');
+          refresh();
+        });
+        card.append(button);
+      }
+      content.append(card);
+    }
+    list.replaceChildren(content);
+  }
+  function renderLists() {
+    renderList($('shareList'), shares, true);
+    renderList($('deviceList'), devices, false);
+  }
+  action($('pick'), async () => {
+    const selected = await call('pick');
+    if (!selected) return;
+    $('path').value = selected;
+    if (!$('shareID').value) $('shareID').value = selected.split('\\').pop().replace(/[^A-Za-z0-9_-]+/g, '_').slice(0,128);
+  });
+  $('shareForm').onsubmit = async event => {
+    event.preventDefault();
+    if ($('add').disabled) return;
+    $('add').disabled = true;
+    const granted = Object.fromEntries([...all('#permissions input')].map(b => [b.name,b.checked]));
+    try {
+      await call('add', {target:$('shareID').value.trim(), path:$('path').value, permissions:granted});
+      $('shareForm').reset();
+      all('#permissions input').forEach((box,i) => { box.checked = i < 3; });
+      notice('added');
+      refresh();
+    } catch (err) { notice(err); }
+    finally { $('add').disabled = false; }
+  };
+
+  async function refresh() {
+    if (refreshing) { refreshAgain = true; return; }
+    refreshing = true;
+    try {
+      status = await call('status');
+      connected = true;
+      if (tab === 'shares' || tab === 'devices') {
+        const current = tab;
+        const items = await call(current);
+        if (JSON.stringify(current === 'shares' ? shares : devices) !== JSON.stringify(items)) {
+          if (current === 'shares') shares = items;
+          else devices = items;
+          renderLists();
+        }
+      }
+    } catch { connected = false; }
+    finally {
+      refreshing = false;
+      renderStatus();
+      if (refreshAgain) { refreshAgain = false; refresh(); }
+    }
+  }
+  translate(lang);
+  navigate('home');
+  send('ready');
+  setInterval(() => { countdown(); poll(); }, 500);
+  setInterval(() => { if (!document.hidden && !$('confirm').open) refresh(); }, 4000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+})();
