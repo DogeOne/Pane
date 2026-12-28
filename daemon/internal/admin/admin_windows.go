@@ -40,6 +40,27 @@ type ID struct {
 	ID string `json:"id"`
 }
 
+type AdminTrashItem struct {
+	store.TrashTag
+	FullPath       string `json:"fullPath"`
+	Exists         bool   `json:"exists"`
+	VersionMatches bool   `json:"versionMatches"`
+}
+
+type RecycleRequest struct {
+	IDs []string `json:"ids"`
+}
+
+type RecycleResult struct {
+	Recycled []string `json:"recycled"`
+	Missing  []string `json:"missing"`
+	Failed   []string `json:"failed"`
+}
+
+type PruneResult struct {
+	Pruned int `json:"pruned"`
+}
+
 var ErrAdmin = errors.New("local administration failed")
 
 func DefaultDir() string {

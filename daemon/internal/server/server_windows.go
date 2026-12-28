@@ -57,6 +57,7 @@ type Server struct {
 	shutdown                       func() error
 
 	policy           sync.RWMutex
+	trash            sync.RWMutex // serialize tag changes with local review and organize
 	mu               sync.Mutex
 	clients          map[net.Conn]*client
 	feeds            map[string]*events.Ledger

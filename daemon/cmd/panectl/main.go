@@ -25,6 +25,8 @@ const usage = `panectl [--data-dir DIR] status | devices | revoke DEVICE
 panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT]
 panectl [--data-dir DIR] share list | remove SHARE
 panectl [--data-dir DIR] share add SHARE PATH [--browse --search --stat --preview --download --upload --organize --recycle]
+panectl [--data-dir DIR] trash list | restore ID | recycle ID | prune
+--recycle allows phone tags. Only trash recycle ID moves an item to the Windows Recycle Bin.
 Only named permissions are enabled. Pairing requires confirmation after comparing the six digits.`
 
 func main() {
@@ -55,6 +57,17 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case len(args) == 2 && cmd == "revoke":
 		body = admin.ID{ID: args[1]}
 	case cmd == "pair":
+	case cmd == "trash" && len(args) >= 2:
+		switch {
+		case len(args) == 2 && (args[1] == "list" || args[1] == "prune"):
+			cmd = "trash/" + args[1]
+		case len(args) == 3 && args[1] == "restore" && args[2] != "":
+			cmd, body = "trash/restore", admin.ID{ID: args[2]}
+		case len(args) == 3 && args[1] == "recycle" && args[2] != "":
+			cmd, body = "trash/recycle-os", admin.RecycleRequest{IDs: []string{args[2]}}
+		default:
+			return errors.New(usage)
+		}
 	case cmd == "share" && len(args) >= 2:
 		cmd += "/" + args[1]
 		switch {

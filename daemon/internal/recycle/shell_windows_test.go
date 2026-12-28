@@ -38,6 +38,22 @@ func TestPostDeleteRequiresBinItem(t *testing.T) {
 	}
 }
 
+func TestMoveToWindowsBinRefusesUnsafePaths(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "item")
+	data := []byte("keep both streams")
+	must(t, os.WriteFile(path, data, 0600))
+	must(t, os.WriteFile(path+":extra", []byte("extra"), 0600))
+	info, err := os.Stat(path)
+	must(t, err)
+	for _, unsafe := range []string{"item", dir + `\..\escape`, dir + `\CON.txt`, path + ":extra", path} {
+		if err := MoveToWindowsBin(unsafe); err == nil {
+			t.Fatal("unsafe Shell submission", unsafe)
+		}
+	}
+	unchanged(t, path, info, data)
+}
+
 func TestAuthorizationBeforeShell(t *testing.T) {
 	reg, dir := fixture(t)
 	path := filepath.Join(dir, "file")

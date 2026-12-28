@@ -99,7 +99,11 @@ func (c *client) file(ctx context.Context, op string, data []byte, order files.B
 			skip = n
 		}
 		epoch := reg.PolicyFor(device)
-		entries, more, err := reg.ListPageOrdered(ctx, device, t, req.Query, int(skip), size, order)
+		trash, err := c.server.db.TrashPaths()
+		if err != nil {
+			return nil, err
+		}
+		entries, more, err := reg.ListVisiblePage(ctx, device, t, req.Query, int(skip), size, order, trash)
 		if err != nil {
 			return nil, err
 		}
@@ -190,9 +194,23 @@ func (c *client) mutate(ctx context.Context, op string, data []byte) (any, error
 	if found || err != nil {
 		return receipt, err
 	}
+	if op == "files/organize" {
+		c.server.trash.RLock()
+		defer c.server.trash.RUnlock()
+	}
 	scope, err := reg.BindMutation(device, b.OpType, src.ref(), dest)
 	if err != nil {
 		return nil, err
+	}
+	if op == "files/organize" {
+		trash, err := c.server.db.TrashPaths()
+		if err != nil {
+			return nil, err
+		}
+		if trash.Hidden(scope.Source.ShareID, scope.Source.RelativePath) ||
+			trash.Hidden(scope.Destination.ShareID, scope.Destination.RelativePath) {
+			return nil, files.AccessDenied
+		}
 	}
 	raw, err := crypto.Canonical(scope)
 	if err != nil {

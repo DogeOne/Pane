@@ -9,7 +9,7 @@ import (
 
 const stagePrefix = ".pane-tmp-"
 
-// Staged trees exist only for the isolated Shell recovery tests. They cannot
+// Staged trees protect local Shell operations and recovery tests. They cannot
 // provide exclusive membership against another process under this account.
 // Public copy/move must never publish a tree by directory rename.
 type stagedTree struct {

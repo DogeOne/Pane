@@ -33,7 +33,7 @@ button.link { background:none; padding:5px; border:none }
 button.link:hover { text-decoration:underline }
 button.danger { background:var(--danger); color:var(--red); border-color:transparent }
 button.danger:hover { box-shadow:inset 0 0 0 1px var(--red) }
-aside { display:flex; flex-direction:column; background:var(--surface); border-right:1px solid var(--line); padding:28px 14px 20px }
+aside { display:flex; flex-direction:column; overflow:auto; background:var(--surface); border-right:1px solid var(--line); padding:28px 14px 20px }
 .brand { display:flex; align-items:center; gap:12px; font-size:25px; letter-spacing:-.8px; font-weight:700; margin:0 12px 35px }
 .logo { width:37px; height:37px; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:11fr 6fr; gap:3px; padding:8px; background:linear-gradient(40deg,#006050,#0f9980); border-radius:11px }
 .logo i { background:white; border-radius:2px }
@@ -74,7 +74,8 @@ code,.mono,#countdown { font-family:Consolas,monospace; font-variant-numeric:tab
 .hero button:hover { box-shadow:0 0 0 3px #ffffff52 }
 .columns,.counts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:15px; margin-top:15px }
 article,.counts button,dialog { background:var(--surface); border:1px solid var(--line); border-radius:16px; padding:20px; color:var(--ink) }
-.counts button { justify-content:start; padding:14px 20px }
+.counts { grid-template-columns:repeat(3,minmax(0,1fr)) }
+.counts button { justify-content:start; padding:14px 16px; white-space:normal; text-align:left }
 .counts strong { margin-left:auto; font-size:22px }
 dl { margin:16px 0 0; display:grid; grid-template-columns:auto minmax(0,1fr); gap:12px 8px }
 dd { font-weight:550; margin:0; text-align:right; font-size:13px; white-space:pre-line; overflow-wrap:anywhere }
@@ -108,6 +109,17 @@ input[type=checkbox] { width:15px; height:15px; margin:0; accent-color:#006b59 }
 .foot { justify-content:space-between }
 .foot p { max-width:68% }
 #shareList { margin-top:18px }
+#trashBadge { margin-left:auto; padding:1px 8px; border-radius:12px; background:var(--soft); font-size:12px; color:var(--teal) }
+nav button[aria-current=page] #trashBadge { background:var(--surface) }
+.trash-tools { margin:16px 0; justify-content:end; flex-wrap:wrap }
+#trashList article { flex-wrap:wrap }
+#trashList article>div { flex-basis:260px }
+#trashList .row { flex-wrap:wrap; justify-content:end; flex:0 1 auto; margin-left:auto }
+#trashList h2 { flex-wrap:wrap; gap:6px 10px }
+#trashList .changed { background:var(--danger); color:var(--red) }
+#trashList .changed::before { background:currentColor }
+#trashList .badge { padding:3px 9px }
+#trashList code, #confirmTarget { unicode-bidi:plaintext }
 .list { display:grid; gap:12px }
 .list article { display:flex; gap:15px; align-items:center; overflow-wrap:anywhere }
 .list article>div { flex:1; min-width:0 }
@@ -119,7 +131,7 @@ input[type=checkbox] { width:15px; height:15px; margin:0; accent-color:#006b59 }
 dialog { padding:28px; width:390px; box-shadow:0 15px 60px #001a1640 }
 dialog::backdrop { background:#001c1877 }
 dialog code { display:block; margin:12px 0 }
-dialog .row { justify-content:end; margin-top:22px }
+dialog .row { justify-content:end; margin-top:22px; flex-wrap:wrap }
 #toast { position:fixed; max-width:65vw; bottom:22px; left:50%; transform:translateX(-50%); background:var(--ink); color:var(--surface); padding:12px 22px; border-radius:14px; box-shadow:0 4px 22px #0002 }
 .clipboard { position:fixed; left:-999px }
 @media(max-width:920px) {
@@ -131,6 +143,7 @@ dialog .row { justify-content:end; margin-top:22px }
   article { padding:16px }
   .pair-card { padding:22px }
   .columns,.counts { gap:10px }
+  .counts button { padding-inline:10px; gap:6px }
 }
 @media(max-height:650px) {
   main { padding-block:16px }

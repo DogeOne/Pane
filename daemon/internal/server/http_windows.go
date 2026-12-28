@@ -139,6 +139,10 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		c.progress(w, r.WithContext(ctx), raw)
 		return
 	}
+	if op == "trash/tag" || op == "trash/list" || op == "trash/restore" {
+		c.trashRequest(w, r.WithContext(ctx), op, raw)
+		return
+	}
 	if r.Method != "POST" {
 		w.WriteHeader(405)
 		return

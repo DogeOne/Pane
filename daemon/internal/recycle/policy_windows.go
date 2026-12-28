@@ -1,5 +1,5 @@
-// Package recycle tests recoverable deletion through the Windows Shell.
-// Live shares refuse submission until object and tree binding can be proven.
+// Package recycle moves locally confirmed items through the Windows Shell.
+// Remote recoverable_delete requests always refuse Shell submission.
 // There is no permanent-delete or retry path.
 package recycle
 

@@ -1,7 +1,9 @@
 package recycle
 
 import (
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -166,9 +168,38 @@ type Result struct {
 	Receipt                       *files.Receipt
 }
 
-// Perform requires a sealed target. Only the isolated fixture tests can
-// issue one. An optional additional authorization check can veto an
-// operation but can never override the system policy.
+// MoveToWindowsBin accepts only a local absolute path. Admin callers with a
+// share use MoveReviewedToWindowsBin to retain the original root and policy.
+func MoveToWindowsBin(fullPath string) error {
+	if !filepath.IsAbs(fullPath) || filepath.Clean(fullPath) != fullPath || strings.HasPrefix(fullPath, `\\`) {
+		return files.InvalidPath
+	}
+	reg := files.NewRegistry()
+	defer reg.Close()
+	var root files.FileVersion
+	if err := reg.AddChecked("local", filepath.Dir(fullPath), files.Permissions{Stat: true, Recycle: true}, func(version files.FileVersion) error {
+		root = version
+		return nil
+	}); err != nil {
+		return err
+	}
+	t := files.Path("local", filepath.Base(fullPath))
+	entry, err := reg.Stat("local:review", t)
+	if err != nil {
+		return err
+	}
+	return MoveReviewedToWindowsBin(reg, t, root, entry.Version)
+}
+
+func MoveReviewedToWindowsBin(reg *files.Registry, target files.Target, root, version files.FileVersion) error {
+	return reg.WithReviewedRecycleTarget(target, root, version, func(t *files.RecycleTarget) error {
+		_, err := Perform(t, nil)
+		return err
+	})
+}
+
+// Perform requires a sealed target. An additional authorization check can
+// veto an operation but can never override the system policy.
 func Perform(t *files.RecycleTarget, allowed func() bool) (Result, error) {
 	if t == nil || t.Path() == "" {
 		return Result{}, files.RecycleUnavailable

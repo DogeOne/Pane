@@ -24,7 +24,7 @@ func (r *Registry) BindMutation(device, op string, src, dest Target) (MutationSc
 		if err != nil {
 			return scope, err
 		}
-		scope.Destination = ReceiptPath{d.owner.ShareID, dest.RelativePath, d.owner.grant}
+		scope.Destination = ReceiptPath{d.owner.ShareID, d.owner.relative(d.parent.path + `\` + d.name), d.owner.grant}
 	} else {
 		access = recycle
 	}
@@ -33,10 +33,11 @@ func (r *Registry) BindMutation(device, op string, src, dest Target) (MutationSc
 		if err != nil {
 			return scope, err
 		}
-		if _, err = v.openTarget(s, rel, tok, access, 0, shareAll); err != nil {
+		o, err := v.openTarget(s, rel, tok, access, 0, shareAll)
+		if err != nil {
 			return scope, err
 		}
-		scope.Source = ReceiptPath{s.ShareID, rel, s.grant}
+		scope.Source = ReceiptPath{s.ShareID, s.relative(o.path), s.grant}
 	}
 	if !v.current() {
 		return scope, AccessDenied
