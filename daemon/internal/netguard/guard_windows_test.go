@@ -349,3 +349,18 @@ func TestWindowsProbeSanitized(t *testing.T) {
 	}
 	t.Log(g.LogLine())
 }
+
+func TestWindowsInboundLANRequiresTupleAndOnLink(t *testing.T) {
+	// Documentation off-subnet target must stay blocked even in InboundLAN mode.
+	off := WindowsProbe{InboundLAN: true, Unredirected: func(netip.Addr, netip.Addr) bool { return true }}.Inspect(
+		netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	if off.complete() {
+		t.Fatalf("off-subnet inbound probe unexpectedly complete: %+v", off)
+	}
+	// Missing socket tuple proof must stay blocked even on a real local subnet.
+	noTuple := WindowsProbe{InboundLAN: true}.Inspect(
+		netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	if noTuple.RedirectRiskExcluded {
+		t.Fatalf("missing Unredirected proof unexpectedly passed: %+v", noTuple)
+	}
+}

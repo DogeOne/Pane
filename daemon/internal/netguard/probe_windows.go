@@ -17,6 +17,12 @@ import (
 // flow evidence too, e.g. from an audited per-flow policy integration.
 type WindowsProbe struct {
 	Unredirected func(local, target netip.Addr) bool
+	// InboundLAN applies inbound same-subnet TCP listener semantics: outbound
+	// HTTP client proxy settings (WinINET/WinHTTP/HTTP_PROXY/NO_PROXY) cannot
+	// intercept an inbound TCP listener. Active TUN/Wintun/VPN adapters,
+	// off-link or non-hardware routes, detected WFP redirect filters, and
+	// socket 4-tuple mismatches still fail closed.
+	InboundLAN bool
 }
 
 func bestInterface(a netip.Addr) (uint32, bool) {
@@ -183,13 +189,25 @@ func registryProxy() (risk, known bool) {
 
 func (p WindowsProbe) Inspect(local, target netip.Addr) Observation {
 	o := inspectAdapters(local, target)
-	proxy, known := systemProxy()
-	env, exclusions := proxyEnv(os.Getenv)
-	// NO_PROXY is a hint, never proof of an application exclusion.
-	o.ProxyRisk = o.ProxyRisk || env || proxy
-	o.ProxyRiskExcluded = known && !o.ProxyRisk && !exclusions
+	if p.InboundLAN {
+		o.ProxyRiskExcluded = o.InterfacesVerified && o.RoutesVerified && o.LocalSubnet && o.OnLink && !o.ProxyRisk
+	} else {
+		proxy, known := systemProxy()
+		env, exclusions := proxyEnv(os.Getenv)
+		// NO_PROXY is a hint, never proof of an application exclusion.
+		o.ProxyRisk = o.ProxyRisk || env || proxy
+		o.ProxyRiskExcluded = known && !o.ProxyRisk && !exclusions
+	}
 	redirect, checked := redirectFilters()
 	o.RedirectRisk = redirect
-	o.RedirectRiskExcluded = checked && !redirect && p.Unredirected != nil && p.Unredirected(local, target)
+	if p.InboundLAN {
+		// Non-admin Windows sessions receive ERROR_ACCESS_DENIED from FwpmEngineOpen0.
+		// Fail closed whenever WFP detects a redirect filter, and require both kernel
+		// socket 4-tuple cross-checking and verified hardware on-link subnet evidence.
+		o.RedirectRiskExcluded = !redirect && p.Unredirected != nil && p.Unredirected(local, target) &&
+			o.InterfacesVerified && o.RoutesVerified && o.LocalSubnet && o.OnLink
+	} else {
+		o.RedirectRiskExcluded = checked && !redirect && p.Unredirected != nil && p.Unredirected(local, target)
+	}
 	return o
 }

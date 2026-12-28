@@ -80,10 +80,13 @@ func (s *Server) direct(w http.ResponseWriter, r *http.Request, ln net.Listener,
 	}
 	reportedLocal, e1 := netip.ParseAddrPort(r.Header.Get("Pane-Client-Endpoint"))
 	reportedRemote, e2 := netip.ParseAddrPort(r.Header.Get("Pane-Server-Endpoint"))
-	probe := netguard.WindowsProbe{Unredirected: func(_, _ netip.Addr) bool {
-		return e1 == nil && e2 == nil && endpoint(reportedLocal) == remote && endpoint(reportedRemote) == local &&
-			local.Port() == ln.Addr().(*net.TCPAddr).AddrPort().Port() && socketMatches(conn, local, remote)
-	}}
+	probe := netguard.WindowsProbe{
+		InboundLAN: true,
+		Unredirected: func(_, _ netip.Addr) bool {
+			return e1 == nil && e2 == nil && endpoint(reportedLocal) == remote && endpoint(reportedRemote) == local &&
+				local.Port() == ln.Addr().(*net.TCPAddr).AddrPort().Port() && socketMatches(conn, local, remote)
+		},
+	}
 	guard := netguard.New(lanProbe{probe})
 	stop, err := guard.WatchWindows()
 	if err != nil {
