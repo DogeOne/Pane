@@ -52,7 +52,9 @@ func TestLocalCommands(t *testing.T) {
 			t.Fatal("accepted invalid permission update", args)
 		}
 	}
-	runCmd("share", "update", "music", "--recycle")
+	if got := strings.TrimSpace(runCmd("share", "update", "music", "--recycle")); got != "{}" {
+		t.Fatal("unexpected update response", got)
+	}
 	want := admin.Share{ID: "music", Path: root, Permissions: files.Permissions{Recycle: true}}
 	if err = json.Unmarshal([]byte(runCmd("share", "list")), &shares); err != nil || len(shares) != 1 || shares[0] != want {
 		t.Fatal(err, shares)

@@ -67,14 +67,15 @@ func TestSharePermissionEditor(t *testing.T) {
 	check(t, c.AddShare("music", root, files.Permissions{Browse: true}))
 	recycle := files.Permissions{Recycle: true}
 	if c.UpdateShare("bad/id", recycle) != errInvalidID || c.UpdateShare("music", files.Permissions{}) != errPermissions ||
-		c.UpdateShare("missing", recycle) != errAdmin {
+		c.UpdateShare("music", recycle) != errPermissions || c.UpdateShare("missing", files.Permissions{Stat: true}) != errAdmin {
 		t.Fatal("accepted invalid edit")
 	}
+	recycle.Stat = true
 	check(t, c.UpdateShare("music", recycle))
 	list, err := c.ListShares()
 	check(t, err)
 	if len(list) != 1 || list[0].Permissions != recycle {
-		t.Fatal("recycle-only edit failed", list)
+		t.Fatal("edit with tagging failed", list)
 	}
 	req, ok := parseRequest(`{"key":"test","id":1,"method":"share.update","target":"music","permissions":{"preview":true,"stat":true}}`, "test")
 	if !ok {
@@ -314,9 +315,11 @@ func TestNativeWebView(t *testing.T) {
    if (!preview.checked) return;
    preview.click();
    find('#editPermissions input[name="recycle"]').click();
+   if (!save.disabled || !find('#editError').textContent.includes('besides tagging')) return;
+   find('#editPermissions input[name="stat"]').click();
    if (save.disabled) return;
    save.click();
-   while (find('#shareEditor').open || find('#shareList article p')?.textContent !== 'Tag for trash (PC review)') await pause();
+   while (find('#shareEditor').open || find('#shareList article p')?.textContent !== 'Info · Tag for trash (PC review)') await pause();
    document.querySelector('[data-tab="home"]').click();
    if (document.querySelector('#title').textContent !== 'Overview') return;
    document.querySelector('[data-tab="pair"]').click();

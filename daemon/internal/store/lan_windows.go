@@ -88,6 +88,9 @@ func (s *Store) GetShare(id string) (Share, error) {
 // UpdateSharePermissions verifies and re-signs the same grant in one transaction.
 // Replacing the row would fire the share removal triggers and discard history.
 func (s *Store) UpdateSharePermissions(id string, perms files.Permissions) (Share, error) {
+	if perms == (files.Permissions{}) {
+		return Share{}, files.AccessDenied
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return Share{}, err

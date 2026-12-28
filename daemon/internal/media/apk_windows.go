@@ -10,6 +10,7 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"io/fs"
 	"path"
 	"slices"
 	"strings"
@@ -62,41 +63,99 @@ func apkDirectory(r io.ReaderAt, size int64) (*zip.Reader, error) {
 	return z, nil
 }
 
+// Read through EOF to verify the ZIP checksum. Both sizes are untrusted,
+// so enforce the expansion limit on the actual stream as well.
+func apkEntry(f *zip.File, limit int) []byte {
+	if f == nil || f.CompressedSize64 > uint64(limit) || f.UncompressedSize64 > uint64(limit) {
+		return nil
+	}
+	stream, err := f.Open()
+	if err != nil {
+		return nil
+	}
+	defer stream.Close()
+	var data bytes.Buffer
+	data.Grow(int(f.UncompressedSize64) + bytes.MinRead)
+	n, err := data.ReadFrom(io.LimitReader(stream, int64(f.UncompressedSize64)+1))
+	if err != nil || uint64(n) != f.UncompressedSize64 {
+		return nil
+	}
+	return data.Bytes()
+}
+
 func apkThumbnail(r io.ReaderAt, size int64, limit int) (Preview, error) {
 	z, err := apkDirectory(r, size)
 	if err != nil {
 		return Preview{}, err
 	}
-	type candidate struct {
-		file *zip.File
-		rank int
-	}
-	var icons []candidate
-	var manifest bool
+	files := make(map[string]*zip.File)
 	for _, f := range z.File {
-		// Never inflate arbitrary resources (DEX files and native libraries
-		// can be large). Bound both the input and output of each icon read.
-		if f.CompressedSize64 > maxIconBytes || f.UncompressedSize64 > maxIconBytes || !f.Mode().IsRegular() {
+		if !f.Mode().IsRegular() {
 			continue
 		}
-		if f.Name == "AndroidManifest.xml" {
-			manifest = true
-		} else if rank := iconRank(f.Name); rank > 0 {
-			icons = append(icons, candidate{f, rank})
+		if files[f.Name] != nil {
+			return Preview{}, ErrMedia // ambiguous manifest, table or resource
 		}
+		files[f.Name] = f
 	}
-	if !manifest {
+	refs, ok := manifestIcons(apkEntry(files["AndroidManifest.xml"], 4<<20))
+	if !ok {
 		return Preview{}, ErrMedia
 	}
-	slices.SortStableFunc(icons, func(a, b candidate) int { return b.rank - a.rank })
-	// Permit a corrupt top choice without letting an archive force thousands
-	// of decompressions. Each read is still checked by the verified handle.
-	for _, icon := range icons[:min(len(icons), 8)] {
-		src := decodeIcon(icon.file)
-		if src == nil {
+
+	var table []byte
+	attempts := 8
+	for _, ref := range refs {
+		// A file shared by multiple configurations only consumes one attempt.
+		densities := make(map[*zip.File]uint16)
+		var icons []*zip.File
+		add := func(name string, density uint16) {
+			f := files[name]
+			if f == nil || !strings.HasPrefix(name, "res/") || !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00") {
+				return
+			}
+			switch strings.ToLower(path.Ext(name)) {
+			case ".png", ".jpg", ".jpeg":
+				if _, seen := densities[f]; !seen {
+					icons = append(icons, f)
+				}
+				densities[f] = max(density, densities[f])
+			}
+		}
+		if ref.id != 0 {
+			if table == nil {
+				table = apkEntry(files["resources.arsc"], 16<<20)
+			}
+			if !resourcePaths(table, ref.id, add) {
+				return Preview{}, ErrMedia
+			}
+		} else {
+			add(ref.path, 0)
+		}
+		// Try high densities first within the shared decoding budget, but
+		// compare real image dimensions and discard corrupt variants.
+		slices.SortStableFunc(icons, func(a, b *zip.File) int {
+			return int(densities[b]) - int(densities[a])
+		})
+		var best image.Image
+		bestArea := 0
+		for _, icon := range icons[:min(len(icons), attempts)] {
+			attempts--
+			data := apkEntry(icon, maxIconBytes)
+			cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+			if err != nil || format != "png" && format != "jpeg" ||
+				cfg.Width < 1 || cfg.Height < 1 || cfg.Width > maxIconSide || cfg.Height > maxIconSide ||
+				cfg.Width*cfg.Height <= bestArea {
+				continue
+			}
+			if im, _, err := image.Decode(bytes.NewReader(data)); err == nil {
+				best, bestArea = im, cfg.Width*cfg.Height
+			}
+		}
+		if best == nil {
 			continue
 		}
-		dst := resizeIcon(src, limit)
+		dst := resizeIcon(best, limit)
 		var buf bytes.Buffer
 		if jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 92}) != nil {
 			return Preview{}, ErrMedia
@@ -104,77 +163,6 @@ func apkThumbnail(r io.ReaderAt, size int64, limit int) (Preview, error) {
 		return Preview{Width: dst.Bounds().Dx(), Height: dst.Bounds().Dy(), Data: crypto.Encode(buf.Bytes())}, nil
 	}
 	return Preview{}, ErrMedia
-}
-
-func iconRank(name string) int {
-	rest, ok := strings.CutPrefix(name, "res/")
-	dir, file, found := strings.Cut(rest, "/")
-	if !ok || !found || strings.ContainsAny(file, "/\\") {
-		return 0
-	}
-	file = strings.ToLower(file)
-	ext := path.Ext(file)
-	if ext != ".png" && ext != ".jpg" && ext != ".jpeg" {
-		return 0
-	}
-	if !strings.HasPrefix(file, "ic_launcher") && !strings.HasPrefix(file, "ic_app_icon") && !strings.HasPrefix(file, "app_icon") {
-		return 0
-	}
-	// Rank complete, non-round icons above alternatives. Within a class,
-	// prefer mipmaps, then Android density, then full icons over layers.
-	rank := 1
-	switch {
-	case strings.Contains(file, "_background"), strings.Contains(file, "_monochrome"):
-	case strings.Contains(file, "_round"):
-		rank += 1000
-	default:
-		rank += 2000
-	}
-	kind, qualifiers, _ := strings.Cut(dir, "-")
-	switch kind {
-	case "mipmap":
-		rank += 100
-	case "drawable":
-	default:
-		return 0
-	}
-	for q := range strings.SplitSeq(qualifiers, "-") {
-		if density := slices.Index([]string{"ldpi", "mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"}, q); density >= 0 {
-			rank += (density + 1) * 10
-			break
-		}
-	}
-	if !strings.Contains(file, "_foreground") {
-		rank += 2
-	}
-	if ext == ".png" {
-		rank++
-	}
-	return rank
-}
-
-func decodeIcon(f *zip.File) image.Image {
-	stream, err := f.Open()
-	if err != nil {
-		return nil
-	}
-	defer stream.Close()
-	// Read through EOF to verify the ZIP checksum, even if the image
-	// decoder would stop short. Pixel dimensions are a separate limit.
-	data, err := io.ReadAll(io.LimitReader(stream, maxIconBytes+1))
-	if err != nil || len(data) > maxIconBytes {
-		return nil
-	}
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || format != "png" && format != "jpeg" ||
-		cfg.Width < 1 || cfg.Height < 1 || cfg.Width > maxIconSide || cfg.Height > maxIconSide {
-		return nil
-	}
-	im, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil
-	}
-	return im
 }
 
 func resizeIcon(src image.Image, limit int) *image.RGBA {

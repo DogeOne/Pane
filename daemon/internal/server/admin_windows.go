@@ -107,16 +107,17 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 			s.policy.Unlock()
 		}
 	case "/share/update":
-		var req admin.ShareUpdate
-		req, err = admin.Read[admin.ShareUpdate](r)
+		var req admin.ShareUpdateRequest
+		req, err = admin.Read[admin.ShareUpdateRequest](r)
 		if err == nil && req.Permissions == (files.Permissions{}) {
 			err = admin.ErrAdmin
 		}
 		if err == nil {
 			s.policy.Lock()
 			err = s.registry.UpdatePermissions(req.ID, req.Permissions, func() error {
-				_, err := s.db.UpdateSharePermissions(req.ID, req.Permissions)
-				return err
+				share, updateErr := s.db.UpdateSharePermissions(req.ID, req.Permissions)
+				result = share
+				return updateErr
 			})
 			s.policy.Unlock()
 		}

@@ -22,6 +22,12 @@ func TestUpdateSharePermissions(t *testing.T) {
 	if err = db.AddShare(share); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = db.UpdateSharePermissions(share.ID, files.Permissions{}); !errors.Is(err, files.AccessDenied) {
+		t.Fatal("accepted empty permissions", err)
+	}
+	if got, err := db.GetShare(share.ID); err != nil || got != share {
+		t.Fatal("rejected edit changed signed share", got, err)
+	}
 	v := files.FileVersion{VolumeSerial: 1 << 63, FileID: "clip", Size: 8000}
 	tag, err := db.TagTrash("phone", TrashTag{ShareID: share.ID, RelativePath: "clip.mp4", Name: "clip.mp4", Version: v})
 	if err != nil {

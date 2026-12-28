@@ -241,13 +241,21 @@ func (c *Controller) ListShares() ([]admin.Share, error) {
 	return list, err
 }
 
-func (c *Controller) AddShare(id, path string, perms files.Permissions) error {
+func validateSharePermissions(id string, perms files.Permissions) error {
 	if !crypto.ValidID(id) {
 		return errInvalidID
 	}
 	// Tagging needs a version obtained through another share operation.
-	if perms == (files.Permissions{}) || perms == (files.Permissions{Recycle: true}) {
+	perms.Recycle = false
+	if perms == (files.Permissions{}) {
 		return errPermissions
+	}
+	return nil
+}
+
+func (c *Controller) AddShare(id, path string, perms files.Permissions) error {
+	if err := validateSharePermissions(id, perms); err != nil {
+		return err
 	}
 	if !filepath.IsAbs(path) || strings.HasPrefix(path, `\\`) {
 		return errRoot
@@ -269,11 +277,8 @@ func (c *Controller) AddShare(id, path string, perms files.Permissions) error {
 }
 
 func (c *Controller) UpdateShare(id string, perms files.Permissions) error {
-	if !crypto.ValidID(id) {
-		return errInvalidID
-	}
-	if perms == (files.Permissions{}) {
-		return errPermissions
+	if err := validateSharePermissions(id, perms); err != nil {
+		return err
 	}
 	return c.call("share/update", admin.ShareUpdate{ID: id, Permissions: perms}, nil)
 }

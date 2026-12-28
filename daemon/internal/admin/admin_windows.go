@@ -36,10 +36,12 @@ type Share struct {
 	Permissions files.Permissions `json:"permissions"`
 }
 
-type ShareUpdate struct {
+type ShareUpdateRequest struct {
 	ID          string            `json:"shareId"`
 	Permissions files.Permissions `json:"permissions"`
 }
+
+type ShareUpdate = ShareUpdateRequest
 
 type ID struct {
 	ID string `json:"id"`
@@ -173,6 +175,13 @@ func Dial(dir string) (*Client, error) {
 }
 
 func (c *Client) Close() { c.http.CloseIdleConnections() }
+
+func (c *Client) UpdateShare(ctx context.Context, req ShareUpdateRequest) (store.Share, error) {
+	var share store.Share
+	err := c.Call(ctx, "share/update", req, &share)
+	return share, err
+}
+
 func (c *Client) Call(ctx context.Context, cmd string, in, out any) error {
 	if in == nil {
 		in = struct{}{}

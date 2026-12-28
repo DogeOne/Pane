@@ -65,29 +65,47 @@ func TestAPKThumbnailAndShareUpdateHTTP(t *testing.T) {
 	const path = "media/thumbnail"
 	var pngData bytes.Buffer
 	must(t, png.Encode(&pngData, image.NewRGBA(image.Rect(0, 0, 384, 192))))
-	makeArchive := func(name, icon string, data []byte, manifest bool) media.Source {
+	fixture := func(name string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join("..", "media", "testdata", "apk", name))
+		must(t, err)
+		return data
+	}
+	makeArchive := func(name string, entries map[string][]byte) media.Source {
 		t.Helper()
 		var buf bytes.Buffer
 		z := zip.NewWriter(&buf)
-		if manifest {
-			m, err := z.Create("AndroidManifest.xml")
+		for path, data := range entries {
+			f, err := z.Create(path)
 			must(t, err)
-			_, err = m.Write([]byte("<manifest/>"))
+			_, err = f.Write(data)
 			must(t, err)
 		}
-		f, err := z.Create(icon)
-		must(t, err)
-		_, err = f.Write(data)
-		must(t, err)
 		must(t, z.Close())
 		must(t, os.WriteFile(filepath.Join(x.share.Path, name), buf.Bytes(), 0600))
 		return x.p.statFile(name)
 	}
 	const launcher = "res/mipmap-xxxhdpi-v4/ic_launcher.png"
-	src := makeArchive("app.apk", launcher, pngData.Bytes(), true)
-	x.p.raw("POST", path, makeArchive("ordinary.zip", launcher, pngData.Bytes(), false), nil, 422)
-	x.p.raw("POST", path, makeArchive("vector.apk", "res/mipmap-anydpi-v26/ic_launcher.xml", []byte("<adaptive-icon/>"), true), nil, 422)
-	x.p.raw("POST", path, makeArchive("corrupt.apk", launcher, []byte("bad"), true), nil, 422)
+	manifest, table := fixture("ic_launcher.axml"), fixture("ic_launcher.arsc")
+	src := makeArchive("app.apk", map[string][]byte{
+		"AndroidManifest.xml": manifest, "resources.arsc": fixture("short.arsc"), "res/o-.png": pngData.Bytes(),
+	})
+	for name, xml := range map[string][]byte{
+		"source.zip": []byte("<manifest><application android:icon=\"@mipmap/ic_launcher\"/></manifest>"),
+		"empty.apk":  nil, "truncated.apk": manifest[:len(manifest)-1],
+	} {
+		bad := makeArchive(name, map[string][]byte{"AndroidManifest.xml": xml, "resources.arsc": table, launcher: pngData.Bytes()})
+		x.p.raw("POST", path, bad, nil, 422)
+	}
+	x.p.raw("POST", path, makeArchive("ordinary.zip", map[string][]byte{launcher: pngData.Bytes()}), nil, 422)
+	x.p.raw("POST", path, makeArchive("vector.apk", map[string][]byte{
+		"AndroidManifest.xml": fixture("ic_adaptive.axml"), "resources.arsc": table,
+		"res/mipmap-anydpi-v26/ic_adaptive.xml":   []byte("<adaptive-icon/>"),
+		"res/drawable/ic_launcher_background.png": pngData.Bytes(),
+	}), nil, 422)
+	x.p.raw("POST", path, makeArchive("corrupt.apk", map[string][]byte{
+		"AndroidManifest.xml": manifest, "resources.arsc": table, launcher: []byte("bad"),
+	}), nil, 422)
 	req := media.ThumbnailRequest{Source: src, MaxSize: 96}
 	data, err := json.Marshal(req)
 	must(t, err)
@@ -127,7 +145,14 @@ func TestAPKThumbnailAndShareUpdateHTTP(t *testing.T) {
 	if epoch.Err() != nil {
 		t.Fatal("rejected edit affected live permissions")
 	}
-	must(t, x.a.Call(t.Context(), "share/update", update, nil))
+	before, err := x.s.db.GetShare(update.ID)
+	must(t, err)
+	updated, err := x.a.UpdateShare(t.Context(), update)
+	must(t, err)
+	before.Permissions = update.Permissions
+	if updated != before {
+		t.Fatal("typed admin response did not preserve share identity", updated)
+	}
 	if epoch.Err() == nil {
 		t.Fatal("share edit did not change policy")
 	}

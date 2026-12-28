@@ -254,12 +254,13 @@
   }
   const editor = $('shareEditor'), options = $('editPermissions'), save = $('saveEdit');
   function validateEdit() {
-    save.disabled = options.disabled || !options.querySelector('input:checked');
+    const valid = options.querySelector('input:checked:not([name="recycle"])');
+    save.disabled = options.disabled || !valid;
+    set('editError', valid ? '' : t('invalidPermissions'));
   }
   function editShare(item) {
     set('editShareID', item.shareId);
     set('editPath', item.path);
-    set('editError', '');
     for (const box of options.elements) box.checked = item.permissions[box.name];
     validateEdit();
     editor.showModal();
@@ -281,7 +282,7 @@
     } catch (err) { set('editError', t(err)); }
     finally {
       options.disabled = $('cancelEdit').disabled = false;
-      validateEdit();
+      save.disabled = false;
     }
   };
   function renderList(list, items, isShares) {

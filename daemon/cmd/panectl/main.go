@@ -121,6 +121,14 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	if cmd == "pair" {
 		return pair(ctx, c, args[1:], in, out)
 	}
+	if req, ok := body.(admin.ShareUpdateRequest); ok {
+		// Keep the local grant and root identity out of command output.
+		if _, err = c.UpdateShare(ctx, req); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, "{}")
+		return err
+	}
 	var result jsontext.Value
 	if err = c.Call(ctx, cmd, body, &result); err != nil {
 		return err
