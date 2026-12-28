@@ -301,6 +301,37 @@ func TestNativeWebView(t *testing.T) {
    if (document.querySelector('#title').textContent !== 'Trash' || recycle.nextSibling.textContent !== 'Tag for trash (PC review)') return;
    const find = selector => document.querySelector(selector);
    const pause = () => new Promise(resolve => setTimeout(resolve, 100));
+   find('[data-tab="wan"]').click();
+   while (find('#wanEnabled').disabled) await pause();
+   if (find('#title').textContent !== 'Remote Access' || find('#wanEnabled').checked ||
+       !find('#wanOverlay').disabled || !find('#wanCommand').textContent.startsWith('New-NetFirewallRule ')) return;
+   find('#wanEnabled').click();
+   while (find('#wanOverlay').disabled) await pause();
+   find('#wanOverlay').click();
+   while (find('#wanEndpoint').disabled) await pause();
+   if (!find('#wanOverlay').checked) return;
+   const address = 'home.example.com:45000';
+   find('#wanEndpoint').value = address;
+   find('#wanEndpoint').dispatchEvent(new Event('input'));
+   find('#wanSave').click();
+   while (find('#wanEndpoints code')?.textContent !== address) await pause();
+   const originalCopy = document.execCommand;
+   let copied;
+   document.execCommand = command => {
+     if (command === 'copy') copied = find('.clipboard').value;
+     return true;
+   };
+   find('#wanEndpoints button').click();
+   if (copied !== address) return;
+   find('#copyCommand').click();
+   if (copied !== find('#wanCommand').textContent) return;
+   document.execCommand = originalCopy;
+   find('.langs button[lang="zh-CN"]').click();
+   if (find('#title').textContent !== '外网直连' || find('#wanEndpoints button').textContent !== '复制') return;
+   find('#wanEnabled').click();
+   while (find('#wanEnabled').disabled || find('#wanEndpoints code')) await pause();
+   if (find('#wanEnabled').checked || !find('#wanOverlay').disabled) return;
+   find('.langs button[lang="en"]').click();
    find('[data-tab="agentCenter"]').click();
    while (!find('#agentList button')) await pause();
    if (find('#orcaBadge').textContent !== 'Connected to local Orca') return;

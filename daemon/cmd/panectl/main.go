@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,10 +21,14 @@ import (
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/pairing"
+	"pane/daemon/internal/store"
 )
 
 const usage = `panectl [--data-dir DIR] status | devices | revoke DEVICE
 panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT]
+panectl [--data-dir DIR] wan status | disable
+panectl [--data-dir DIR] wan enable [--overlay] [--endpoint host:port]
+panectl [--data-dir DIR] wan set [--overlay=true|false] [--endpoint host:port]
 panectl [--data-dir DIR] share list | remove SHARE
 panectl [--data-dir DIR] share add SHARE PATH [--browse --search --stat --preview --download --upload --organize --recycle]
 panectl [--data-dir DIR] share update SHARE [--browse --search --stat --preview --download --upload --organize --recycle]
@@ -58,7 +63,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case len(args) == 1 && (cmd == "devices" || cmd == "status"):
 	case len(args) == 2 && cmd == "revoke":
 		body = admin.ID{ID: args[1]}
-	case cmd == "pair":
+	case cmd == "pair", cmd == "wan" && len(args) >= 2:
 	case cmd == "trash" && len(args) >= 2:
 		switch {
 		case len(args) == 2 && (args[1] == "list" || args[1] == "prune"):
@@ -118,6 +123,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return err
 	}
 	defer c.Close()
+	if cmd == "wan" {
+		return wan(ctx, c, args[1:], out)
+	}
 	if cmd == "pair" {
 		return pair(ctx, c, args[1:], in, out)
 	}
@@ -134,6 +142,54 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return err
 	}
 	_, err = fmt.Fprintln(out, string(result))
+	return err
+}
+
+func wan(ctx context.Context, c *admin.Client, args []string, out io.Writer) error {
+	status, err := c.WANStatus(ctx)
+	if err != nil {
+		return err
+	}
+	w := status.Settings
+	switch args[0] {
+	case "status", "disable":
+		if len(args) != 1 {
+			return errors.New(usage)
+		}
+		if args[0] == "disable" {
+			w.Enabled = false
+		}
+	case "enable", "set":
+		f := flag.NewFlagSet("wan "+args[0], flag.ContinueOnError)
+		f.SetOutput(out)
+		f.BoolVar(&w.AllowOverlay, "overlay", w.AllowOverlay, "allow private overlay connections")
+		f.StringVar(&w.CustomEndpoint, "endpoint", w.CustomEndpoint, "external host:port (empty to clear)")
+		if err := f.Parse(args[1:]); err != nil {
+			return err
+		}
+		if f.NArg() != 0 || args[0] == "set" && f.NFlag() == 0 {
+			return errors.New(usage)
+		}
+		if !store.ValidWANEndpoint(w.CustomEndpoint) {
+			return errors.New("invalid remote endpoint, expected host:port or [IPv6]:port")
+		}
+		if args[0] == "enable" {
+			w.Enabled = true
+		}
+	default:
+		return errors.New(usage)
+	}
+	if args[0] != "status" {
+		status, err = c.UpdateWAN(ctx, w)
+		if err != nil {
+			return err
+		}
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, string(data))
 	return err
 }
 

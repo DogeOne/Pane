@@ -271,6 +271,29 @@ func suggest(bind string, port uint16, lan []string) string {
 	return netip.AddrPortFrom(ip, port).String()
 }
 
+func (c *Controller) WANStatus() (admin.WANStatus, error) {
+	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+	defer cancel()
+	status, err := c.client.WANStatus(ctx)
+	if err != nil {
+		return admin.WANStatus{}, errAdmin
+	}
+	return status, nil
+}
+
+func (c *Controller) UpdateWAN(w store.WANSettings) (admin.WANStatus, error) {
+	if !store.ValidWANEndpoint(w.CustomEndpoint) {
+		return admin.WANStatus{}, errors.New("invalidEndpoint")
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+	defer cancel()
+	status, err := c.client.UpdateWAN(ctx, w)
+	if err != nil {
+		return admin.WANStatus{}, errAdmin
+	}
+	return status, nil
+}
+
 func (c *Controller) ListShares() ([]admin.Share, error) {
 	var list []admin.Share
 	err := c.call("share/list", nil, &list)

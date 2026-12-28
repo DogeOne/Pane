@@ -14,6 +14,7 @@ const (
 	LAN     = "lan"
 	IPv6    = "ipv6_direct"
 	IPv4    = "ipv4_direct"
+	Overlay = "overlay_direct"
 	Paused  = "unverified_paused"
 	Offline = "offline"
 )

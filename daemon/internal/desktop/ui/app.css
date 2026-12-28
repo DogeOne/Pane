@@ -104,6 +104,23 @@ article,.counts button,dialog { background:var(--surface); border:1px solid var(
 dl { margin:16px 0 0; display:grid; grid-template-columns:auto minmax(0,1fr); gap:12px 8px }
 dd { font-weight:550; margin:0; text-align:right; font-size:13px; white-space:pre-line; overflow-wrap:anywhere }
 .fingerprint { justify-content:center; gap:12px; padding-top:14px; flex-wrap:wrap }
+#wan { display:grid; grid-template-columns:minmax(0,1fr); gap:15px }
+#wan p:not(:empty) { margin-top:8px }
+.wan-toggle { justify-content:space-between; color:var(--ink); font-size:14px; font-weight:600; cursor:pointer }
+.wan-toggle + p { max-width:90% }
+.wan-toggle ~ .wan-toggle { border-top:1px solid var(--line); margin-top:16px; padding-top:16px }
+.wan-toggle input[type=checkbox] { flex:none; appearance:none; padding:3px; width:38px; height:22px; border:0; border-radius:16px; background:var(--muted); cursor:pointer }
+.wan-toggle input::before { content:""; display:block; width:16px; height:16px; background:white; border-radius:50% }
+.wan-toggle input:checked { background:#00806b }
+.wan-toggle input:checked::before { transform:translateX(16px) }
+.wan-toggle:has(:disabled) { opacity:.6; cursor:default }
+#wanForm { margin-top:18px }
+#wanError { color:var(--red) }
+#wanEndpoints { display:flex; flex-wrap:wrap; gap:8px; margin:13px 0 6px }
+#wanEndpoints .row { padding:5px 7px 5px 12px; border-radius:10px; background:var(--bg); min-width:0 }
+#wanEndpoints small { font-weight:600; color:var(--teal) }
+.wan-firewall { justify-content:space-between; flex-wrap:wrap }
+.command { justify-content:space-between; margin-top:10px; padding:10px 12px; border-radius:10px; background:var(--bg); font-size:13px }
 .pair-card { text-align:center; padding:clamp(24px,4vw,52px) }
 .pair-card h2 { display:block; font-size:21px }
 .large { height:64px; width:64px; color:var(--teal); background:var(--soft); padding:14px; border-radius:20px; margin-bottom:14px }

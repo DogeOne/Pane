@@ -56,6 +56,19 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	var err error
 	var result any = struct{}{}
 	switch r.URL.Path {
+	case "/wan/status":
+		if r.Method != http.MethodGet || r.ContentLength != 0 || r.URL.RawQuery != "" {
+			err = admin.ErrAdmin
+		} else {
+			result = s.wanStatus(s.wanSettings())
+		}
+	case "/wan/update":
+		var req store.WANSettings
+		if r.Method != http.MethodPost || r.URL.RawQuery != "" {
+			err = admin.ErrAdmin
+		} else if req, err = admin.Read[store.WANSettings](r); err == nil {
+			result, err = s.updateWAN(req)
+		}
 	case "/pair/invite", "/pair/wait", "/pair/decide", "/pair/cancel", "/pair/closed":
 		s.pairing.ServeHTTP(w, r)
 		return

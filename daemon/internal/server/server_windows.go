@@ -68,6 +68,9 @@ type Server struct {
 	trash            sync.RWMutex // serialize tag changes with local review and organize
 	mu               sync.Mutex
 	clients          map[net.Conn]*client
+	wanMu            sync.Mutex
+	wan              store.WANSettings
+	wanClients       map[net.Conn]*wanClient
 	feeds            map[string]*events.Ledger
 	last             atomic.Pointer[netguard.Connection]
 	playback, bulk   chan struct{}
@@ -98,7 +101,7 @@ func Start(c Config) (*Server, error) {
 		c.PairAddr = ":44772"
 	}
 	s := &Server{dir: dir, registry: files.NewRegistry(), power: lifecycle.NewPowerGuard(), failures: make(chan error, 3),
-		clients: make(map[net.Conn]*client), feeds: make(map[string]*events.Ledger),
+		clients: make(map[net.Conn]*client), wanClients: make(map[net.Conn]*wanClient), feeds: make(map[string]*events.Ledger),
 		playback: make(chan struct{}, 8), bulk: make(chan struct{}, 4),
 		thumb: make(chan struct{}, 4), filmstrip: make(chan struct{}, 2)}
 	s.shutdown = sync.OnceValue(s.close)
@@ -119,6 +122,10 @@ func Start(c Config) (*Server, error) {
 		return nil, err
 	}
 	s.db, err = store.OpenHost(filepath.Join(dir, "host.db"))
+	if err != nil {
+		return nil, err
+	}
+	s.wan, err = s.db.WANSettings()
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +194,7 @@ func Start(c Config) (*Server, error) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		if !s.direct(w, r, s.pairListener, original) {
+		if !s.directLAN(w, r, s.pairListener, original) {
 			w.WriteHeader(http.StatusForbidden)
 		}
 	}))
