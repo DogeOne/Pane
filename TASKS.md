@@ -136,7 +136,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -o ../build/paned.exe ./cmd/paned; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -o ../build/panectl.exe ./cmd/panectl"`
 
-- [ ] **T08｜Android 工程底座（Pane / `dev.pane.app`）：Keystore 身份、指纹门禁、Android 17+ 局域网权限与严格直连守卫**（对应 P1 手机端底座，落实约束 A1/A2/A5）
+- [x] **T08｜Android 工程底座（Pane / `dev.pane.app`）：Keystore 身份、指纹门禁、Android 17+ 局域网权限与严格直连守卫**（对应 P1 手机端底座，落实约束 A1/A2/A5，已合并 `1626677`；已知待办：Android 17 系统选择器首包到达前的极窄离线窗口，待真机实测）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (xhigh)`
   - **目标与交付物**：
     - 初始化 Kotlin + Jetpack Compose + Gradle Android 工程（`android/`），提供 `scripts/build-android.ps1` 自动指向本机 `JDK 17.0.4`（`D:\Program Files\Java\jdk-17.0.4`）与 `D:\Android\Sdk`（不修改系统全局环境变量）。
