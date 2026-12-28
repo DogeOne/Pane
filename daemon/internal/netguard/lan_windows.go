@@ -36,7 +36,11 @@ func physicalLAN(row *windows.MibIfRow2) bool {
 }
 
 func LANAddresses() []string {
-	const ipDadStatePreferred = 4
+	return RankLAN(activeAdapters(false))
+}
+
+func activeAdapters(forRemote bool) []LANAdapter {
+	const ipAdapterAddressTransient = 2
 	size := uint32(15000)
 	for size <= 4<<20 {
 		data := make([]byte, size)
@@ -50,7 +54,7 @@ func LANAddresses() []string {
 		}
 		var adapters []LANAdapter
 		for adapter := first; adapter != nil; adapter = adapter.Next {
-			if adapter.OperStatus != windows.IfOperStatusUp || adapter.TunnelType != 0 {
+			if adapter.OperStatus != windows.IfOperStatusUp || !forRemote && adapter.TunnelType != 0 {
 				continue
 			}
 			a := LANAdapter{
@@ -63,13 +67,18 @@ func LANAddresses() []string {
 			}
 			for u := adapter.FirstUnicastAddress; u != nil; u = u.Next {
 				ip, ok := netip.AddrFromSlice(u.Address.IP())
-				if ok && u.DadState == ipDadStatePreferred {
-					a.Addresses = append(a.Addresses, ip.Unmap())
+				if !ok || u.DadState != windows.IpDadStatePreferred {
+					continue
 				}
+				// Do not teach phones temporary IPv6 privacy addresses.
+				if forRemote && u.Flags&ipAdapterAddressTransient != 0 && globalIPv6(ip) {
+					continue
+				}
+				a.Addresses = append(a.Addresses, ip.Unmap())
 			}
 			adapters = append(adapters, a)
 		}
-		return RankLAN(adapters)
+		return adapters
 	}
 	return nil
 }

@@ -18,6 +18,7 @@
   <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5L12 2Z M8 12l3 3 5-6"/></symbol>
   <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
   <symbol id="wireless" viewBox="0 0 24 24"><path d="M2 8q10-9 20 0M5 12q7-6 14 0M8 16q4-4 8 0M12 20v-.1"/></symbol>
+  <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/></symbol>
 </svg>
 <aside>
   <div class="brand"><span class="logo"><i></i><i></i><i></i></span>Pane</div>
@@ -25,6 +26,7 @@
     <button data-tab="home"><svg><use href="#overview"/></svg><span data-t="home"></span></button>
     <button data-tab="agentCenter"><svg><use href="#monitor"/></svg><span data-t="agentCenter"></span></button>
     <button data-tab="pair"><svg><use href="#scan"/></svg><span data-t="pair"></span><i id="attention" hidden></i></button>
+    <button data-tab="wan"><svg><use href="#globe"/></svg><span data-t="wan"></span></button>
     <button data-tab="shares"><svg><use href="#folder"/></svg><span data-t="shares"></span></button>
     <button data-tab="devices"><svg><use href="#phone"/></svg><span data-t="devices"></span></button>
     <button data-tab="trash"><svg><use href="#bin"/></svg><span data-t="trash"></span><span id="trashBadge" hidden></span></button>
@@ -112,6 +114,31 @@
     </div>
     <div id="timer" hidden><span data-t="remaining"></span> <b id="countdown"></b> <button class="link" id="cancel" data-t="cancel"></button></div>
     <p id="pairResult" role="status" hidden></p>
+  </article>
+</section>
+<section id="wan" hidden>
+  <article>
+    <label class="row wan-toggle"><span data-t="wanEnable"></span><input type="checkbox" role="switch" id="wanEnabled" disabled></label>
+    <p data-t="wanSecurity"></p>
+    <label class="row wan-toggle"><span data-t="wanMesh"></span><input type="checkbox" role="switch" id="wanOverlay" disabled></label>
+    <form class="row inputs" id="wanForm">
+      <label><span data-t="wanCustom"></span><input id="wanEndpoint" class="mono" maxlength="259" placeholder="home.example.com:44771" spellcheck="false" autocomplete="off" disabled></label>
+      <button class="primary" id="wanSave" data-t="save" disabled></button>
+    </form>
+    <p id="wanError" role="alert"></p>
+  </article>
+  <article>
+    <h2><svg><use href="#globe"/></svg><span data-t="wanAddresses"></span></h2>
+    <div id="wanEndpoints"></div>
+    <p data-t="wanSync"></p>
+  </article>
+  <article>
+    <div class="row wan-firewall">
+      <h2><svg><use href="#shield"/></svg><span data-t="firewall"></span></h2>
+      <span class="badge off" id="wanFirewall" role="status"></span>
+    </div>
+    <p data-t="firewallHelp"></p>
+    <div class="row command"><code id="wanCommand"></code><button id="copyCommand" disabled><svg><use href="#copy"/></svg><span data-t="copy"></span></button></div>
   </article>
 </section>
 <section id="agentCenter" hidden>

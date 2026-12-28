@@ -60,10 +60,38 @@ func (p lanProbe) Inspect(local, remote netip.Addr) netguard.Observation {
 	return o
 }
 
+// Only the business listener can fall back to WAN. The pairing handler
+// calls directLAN exclusively, even while remote access is enabled.
+func (s *Server) direct(w http.ResponseWriter, r *http.Request, ln net.Listener, next http.Handler) bool {
+	if _, ok := mtls.Peer(r.Context()); !ok || ln != s.businessListener {
+		return false
+	}
+	if s.directLAN(w, r, ln, next) {
+		return true
+	}
+	return s.directWAN(w, r, ln, next, netguard.InspectWAN)
+}
+
+func (s *Server) directWAN(w http.ResponseWriter, r *http.Request, ln net.Listener, next http.Handler, inspect wanProbe) bool {
+	client := s.admitWAN(r, ln, inspect)
+	if client == nil {
+		return false
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	detach := context.AfterFunc(client.permit, cancel)
+	defer detach()
+	if client.permit.Err() != nil || ctx.Err() != nil {
+		return false
+	}
+	next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, pathKey{}, client.path)))
+	return true
+}
+
 // The client supplies its independently observed TCP tuple and path checks
 // inside TLS. A local forwarder changes that tuple. Matching it is only one
 // input: require the Windows adapter, route, proxy and WFP checks as well.
-func (s *Server) direct(w http.ResponseWriter, r *http.Request, ln net.Listener, next http.Handler) bool {
+func (s *Server) directLAN(w http.ResponseWriter, r *http.Request, ln net.Listener, next http.Handler) bool {
 	var conn net.Conn
 	if c, ok := r.Context().Value(socketKey{}).(net.Conn); ok {
 		conn = c.(*tls.Conn).NetConn()
@@ -122,4 +150,103 @@ func (s *Server) direct(w http.ResponseWriter, r *http.Request, ln net.Listener,
 	}
 	next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, pathKey{}, path)))
 	return true
+}
+
+func wanEvidence(h http.Header, overlay bool) bool {
+	values := h.Values("Pane-Direct-Evidence")
+	if len(values) != 1 {
+		return false
+	}
+	switch values[0] {
+	case "interfaces,routes,no-proxy,no-redirect", "wan,no-captive-portal":
+		return true
+	case "overlay,no-captive-portal":
+		return overlay
+	}
+	return false
+}
+
+// IPv4 address/port translation changes the peer's view of either end of
+// the flow. For native IPv6, cross-check any supplied reverse endpoints.
+func wanTuple(h http.Header, mode string, local, remote netip.AddrPort) bool {
+	for name, want := range map[string]netip.AddrPort{"Pane-Client-Endpoint": remote, "Pane-Server-Endpoint": local} {
+		values := h.Values(name)
+		if len(values) == 0 {
+			continue
+		}
+		reported, err := netip.ParseAddrPort(values[0])
+		if len(values) != 1 || err != nil || reported.Port() == 0 || reported.Addr().Zone() != "" ||
+			!reported.Addr().Unmap().IsGlobalUnicast() || mode == netguard.IPv6 && endpoint(reported) != want {
+			return false
+		}
+	}
+	return true
+}
+
+type wanProbe func(local, remote netip.Addr, allowOverlay bool) string
+
+func (s *Server) admitWAN(r *http.Request, ln net.Listener, inspect wanProbe) *wanClient {
+	peer, ok := mtls.Peer(r.Context())
+	if !ok || !peer.MutualVerification || r.TLS == nil || r.TLS.Version != tls.VersionTLS13 ||
+		len(r.TLS.PeerCertificates) == 0 || peer.PeerCertificateKeyFingerprint != peer.PairedIdentityFingerprint {
+		return nil
+	}
+	s.wanMu.Lock()
+	defer s.wanMu.Unlock()
+	if !s.wan.Enabled || !wanEvidence(r.Header, s.wan.AllowOverlay) {
+		return nil
+	}
+	device, err := s.db.PeerBySPKI(r.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
+	if err != nil || device.ID != peer.DeviceID || device.Fingerprint != peer.PairedIdentityFingerprint {
+		return nil
+	}
+	conn, life := mtls.Link(r.Context())
+	local := endpoint(conn.LocalAddr().(*net.TCPAddr).AddrPort())
+	remote := endpoint(conn.RemoteAddr().(*net.TCPAddr).AddrPort())
+	if local.Port() != ln.Addr().(*net.TCPAddr).AddrPort().Port() || !socketMatches(conn, local, remote) {
+		return nil
+	}
+
+	// The tuple is immutable for this TCP socket. Subscribe before inspecting
+	// it, and retain the watcher between requests and while HTTP/2 is idle.
+	client := s.wanClients[conn]
+	if client == nil {
+		valid, changed := context.WithCancel(life)
+		stop, err := netguard.WatchWindows(changed)
+		if err != nil {
+			changed()
+			return nil
+		}
+		mode := inspect(local.Addr(), remote.Addr(), s.wan.AllowOverlay)
+		if !allowedWANMode(mode, s.wan.AllowOverlay) || !wanTuple(r.Header, mode, local, remote) ||
+			valid.Err() != nil || r.Context().Err() != nil {
+			stop()
+			changed()
+			return nil
+		}
+		client = &wanClient{
+			permit: valid, revoke: changed,
+			path: netguard.Connection{
+				Kind: "connection", State: mode, LANPermission: "not_required", TransmissionAllowed: true,
+				Evidence: &netguard.Evidence{InterfacesVerified: true, RoutesVerified: true, ProxyRiskExcluded: true, RedirectRiskExcluded: true},
+			},
+		}
+		s.wanClients[conn] = client
+		context.AfterFunc(valid, func() {
+			_ = conn.Close()
+			stop()
+			s.wanMu.Lock()
+			delete(s.wanClients, conn)
+			s.last.CompareAndSwap(&client.path, nil)
+			s.wanMu.Unlock()
+		})
+	} else if client.permit.Err() != nil || !allowedWANMode(client.path.State, s.wan.AllowOverlay) || !wanTuple(r.Header, client.path.State, local, remote) {
+		return nil
+	}
+	s.last.Store(&client.path)
+	return client
+}
+
+func allowedWANMode(mode string, overlay bool) bool {
+	return mode == netguard.IPv4 || mode == netguard.IPv6 || mode == netguard.Overlay && overlay
 }

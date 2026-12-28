@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"pane/daemon/internal/files"
+	"pane/daemon/internal/store"
 )
 
 //go:embed ui/index.html
@@ -27,16 +28,17 @@ func page(key string, chinese bool) string {
 }
 
 type request struct {
-	Key         string            `json:"key"`
-	ID          uint32            `json:"id"`
-	Method      string            `json:"method"`
-	Chinese     bool              `json:"chinese"`
-	Hint        string            `json:"hint"`
-	Digest      string            `json:"digest"`
-	Target      string            `json:"target"`
-	IDs         []string          `json:"ids"`
-	Path        string            `json:"path"`
-	Permissions files.Permissions `json:"permissions"`
+	Key         string             `json:"key"`
+	ID          uint32             `json:"id"`
+	Method      string             `json:"method"`
+	Chinese     bool               `json:"chinese"`
+	Hint        string             `json:"hint"`
+	Digest      string             `json:"digest"`
+	Target      string             `json:"target"`
+	IDs         []string           `json:"ids"`
+	Path        string             `json:"path"`
+	Permissions files.Permissions  `json:"permissions"`
+	WAN         *store.WANSettings `json:"wan"`
 }
 type reply struct {
 	ID    uint32 `json:"id"`
@@ -71,6 +73,13 @@ func (c *Controller) handle(r request) (any, error) {
 		return c.DecideAgent(r.Target, strings.TrimPrefix(r.Method, "agents."))
 	case "status":
 		return c.Status()
+	case "wan.status":
+		return c.WANStatus()
+	case "wan.update":
+		if r.WAN == nil {
+			return nil, errAdmin
+		}
+		return c.UpdateWAN(*r.WAN)
 	case "shares":
 		return c.ListShares()
 	case "add":

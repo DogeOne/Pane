@@ -1,0 +1,42 @@
+package desktop
+
+import (
+	"strings"
+	"testing"
+
+	"pane/daemon/internal/admin"
+	"pane/daemon/internal/store"
+)
+
+func TestWANPanel(t *testing.T) {
+	for _, label := range []string{"外网直连", "Remote Access", "已配对设备 mTLS", "paired devices only", "Tailscale / WireGuard",
+		"自定义外网地址", "Custom remote address", "未检测到放行规则", "No allow rule detected", "wan.update", "wan.status", "copyCommand", "wanEndpoints"} {
+		if !strings.Contains(page("test", true), label) {
+			t.Errorf("missing %q", label)
+		}
+	}
+	c := launch(t, t.TempDir())
+	raw := `{"key":"test","id":1,"method":"wan.update","wan":{"enabled":true,"allowOverlay":false,"customEndpoint":"example.net:4343"}}`
+	r, ok := parseRequest(raw, "test")
+	if !ok {
+		t.Fatal("bridge rejected valid request")
+	}
+	if _, ok = parseRequest(raw, "other"); ok {
+		t.Fatal("accepted invalid bridge key")
+	}
+	got, err := c.handle(r)
+	check(t, err)
+	if got.(admin.WANStatus).Settings != *r.WAN {
+		t.Fatal(got)
+	}
+	for _, invalid := range []request{{Method: "wan.update"}, {Method: "wan.update", WAN: &store.WANSettings{CustomEndpoint: "invalid"}}} {
+		if _, err = c.handle(invalid); err == nil {
+			t.Fatal("invalid update accepted")
+		}
+	}
+	got, err = c.handle(request{Method: "wan.status"})
+	check(t, err)
+	if got.(admin.WANStatus).Settings != *r.WAN {
+		t.Fatal("invalid edit changed state")
+	}
+}

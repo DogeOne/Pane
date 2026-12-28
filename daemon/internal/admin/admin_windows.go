@@ -21,6 +21,7 @@ import (
 
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/files"
+	"pane/daemon/internal/netguard"
 	"pane/daemon/internal/store"
 )
 
@@ -42,6 +43,13 @@ type ShareUpdateRequest struct {
 }
 
 type ShareUpdate = ShareUpdateRequest
+
+type WANStatus struct {
+	Settings  store.WANSettings         `json:"settings"`
+	Port      uint16                    `json:"port"`
+	Endpoints []netguard.RemoteEndpoint `json:"endpoints"`
+	Firewall  netguard.FirewallInfo     `json:"firewall"`
+}
 
 type ID struct {
 	ID string `json:"id"`
@@ -121,7 +129,11 @@ func Listen(dir, addr string, handler http.Handler) (*Server, error) {
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert() }},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
-			if r.TLS == nil || r.Method != "POST" || !loopback(r.RemoteAddr) || r.Host != record.Address ||
+			method := http.MethodPost
+			if r.URL.Path == "/wan/status" {
+				method = http.MethodGet
+			}
+			if r.TLS == nil || r.Method != method || !loopback(r.RemoteAddr) || r.Host != record.Address ||
 				subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+record.Token)) != 1 {
 				w.WriteHeader(http.StatusForbidden)
 				return
@@ -182,6 +194,18 @@ func (c *Client) UpdateShare(ctx context.Context, req ShareUpdateRequest) (store
 	return share, err
 }
 
+func (c *Client) WANStatus(ctx context.Context) (WANStatus, error) {
+	var status WANStatus
+	err := c.request(ctx, http.MethodGet, "wan/status", nil, &status)
+	return status, err
+}
+
+func (c *Client) UpdateWAN(ctx context.Context, req store.WANSettings) (WANStatus, error) {
+	var status WANStatus
+	err := c.Call(ctx, "wan/update", req, &status)
+	return status, err
+}
+
 func (c *Client) Call(ctx context.Context, cmd string, in, out any) error {
 	if in == nil {
 		in = struct{}{}
@@ -190,7 +214,11 @@ func (c *Client) Call(ctx context.Context, cmd string, in, out any) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://"+c.ep.Address+"/"+cmd, bytes.NewReader(b))
+	return c.request(ctx, http.MethodPost, cmd, bytes.NewReader(b), out)
+}
+
+func (c *Client) request(ctx context.Context, method, cmd string, body io.Reader, out any) error {
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+c.ep.Address+"/"+cmd, body)
 	if err != nil {
 		return ErrAdmin
 	}

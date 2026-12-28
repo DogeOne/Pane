@@ -114,6 +114,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		status["capabilities"] = c.server.matrix
+		status["remoteAccess"] = c.server.remoteAccess()
 		send(w, 200, status)
 		return
 	}

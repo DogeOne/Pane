@@ -27,6 +27,18 @@
   });
 
   const labels = {
+    wan:['外网直连','Remote Access'],
+    wanEnable:['开启外网直连 (仅已配对设备 mTLS)','Enable remote direct access (paired devices only)'],
+    wanSecurity:['配对仍需连接同一局域网。关闭后会立即断开所有外网连接。','Pairing still requires the same LAN. Turning this off disconnects all remote devices immediately.'],
+    wanMesh:['允许私有组网直连 (Tailscale / WireGuard)','Allow private overlay mesh (Tailscale / WireGuard)'],
+    wanCustom:['自定义外网地址 / DDNS (可选)','Custom remote address or DDNS (optional)'],
+    wanAddresses:['外网地址','Remote addresses'], wanSaved:['已保存外网直连设置','Remote access settings saved'],
+    wanSync:['手机在局域网连上一次后会自动记住这些地址。','Phone learns these addresses automatically on next LAN sync.'],
+    wanDisabled:['外网直连已关闭','Remote access is off'], wanEmpty:['未检测到外网地址。可填写公网 IPv4 或 DDNS 和端口。','No remote addresses detected. Enter a public IPv4 address or DDNS name with a port.'],
+    custom:['自定义','Custom'], overlay:['私有组网','Overlay'],
+    invalidEndpoint:['请输入域名或 IP 地址和端口，例如 home.example.com:44771 或 [240e::1]:44771。','Enter a host and port, such as home.example.com:44771 or [240e::1]:44771.'],
+    firewall:['Windows 防火墙','Windows Firewall'], allowed:['已放行','Allowed'], ruleMissing:['未检测到放行规则','No allow rule detected'],
+    firewallHelp:['Pane 仅读取本机规则。如需放行，可复制以下命令并在管理员 PowerShell 中运行。','Pane only reads local rules. To add an allow rule, copy this command and run it in PowerShell as administrator.'],
     agentCenter:['智能体中心','Agent Center'], agentSessions:['活跃会话','Active sessions'], approvals:['待审批','Pending approvals'],
     orcaConnected:['已连接本机 Orca','Connected to local Orca'], orcaOffline:['未检测到 Orca','Orca not detected'],
     sessionList:['会话','Sessions'], noSessions:['暂无会话','No sessions yet'], noMessages:['暂无消息','No messages yet'],
@@ -152,6 +164,7 @@
     all('.langs button').forEach(b => b.setAttribute('aria-pressed', b.lang === lang));
     set('title', t(tab));
     renderStatus();
+    renderWAN();
     renderPair();
     renderLists();
     renderAgents();
@@ -191,6 +204,64 @@
   $('copyAddress').onclick = () => copy(status?.lanHint);
   $('copyPin').onclick = () => copy(status?.hostKeyFingerprint);
   $('copyInvite').onclick = () => copy(invite?.inviteUri);
+
+  let wan, wanBusy = false, endpointEdited = false;
+  const endpoint = $('wanEndpoint');
+  function wanControls() {
+    $('wanEnabled').disabled = endpoint.disabled = !wan || wanBusy;
+    $('wanOverlay').disabled = !wan?.settings.enabled || wanBusy;
+    $('wanSave').disabled = !wan || wanBusy || endpoint.value === wan.settings.customEndpoint;
+  }
+  function renderWAN() {
+    if (!wan) { set('wanFirewall', t('checking')); return; }
+    const {settings, endpoints, firewall, port} = wan;
+    $('wanEnabled').checked = settings.enabled;
+    $('wanOverlay').checked = settings.allowOverlay;
+    if (!endpointEdited) endpoint.value = settings.customEndpoint;
+    wanControls();
+    const list = $('wanEndpoints');
+    list.replaceChildren();
+    if (!endpoints.length) list.append(node('small', t(settings.enabled ? 'wanEmpty' : 'wanDisabled')));
+    for (const {label, address} of endpoints) {
+      const chip = node('div', null, 'row'), button = node('button', t('copy'), 'link');
+      button.onclick = () => copy(address);
+      button.setAttribute('aria-label', t('copy') + ' ' + address);
+      const source = label === 'Custom' ? t('custom') : label === 'Overlay' ? t('overlay') : label;
+      chip.append(node('small', source), node('code', address), button);
+      list.append(chip);
+    }
+    set('wanFirewall', 'TCP ' + port + ' · ' + t(!firewall.checked ? 'unavailable' : firewall.allowed ? 'allowed' : 'ruleMissing'));
+    $('wanFirewall').classList.toggle('off', !firewall.allowed);
+    set('wanCommand', firewall.suggestedCommand);
+    $('copyCommand').disabled = !firewall.suggestedCommand;
+  }
+  async function updateWAN(change) {
+    if (!wan || wanBusy) return;
+    wanBusy = true;
+    wanControls();
+    try {
+      // Another local control (panectl) may have disabled access since the last poll.
+      const current = await call('wan.status');
+      wan = await call('wan.update', {wan:{...current.settings, ...change}});
+      if ('customEndpoint' in change) endpointEdited = false;
+      set('wanError', '');
+      notice('wanSaved');
+      refresh();
+    } catch (err) { set('wanError', t(err)); }
+    finally { wanBusy = false; renderWAN(); }
+  }
+  $('wanEnabled').onchange = event => updateWAN({enabled:event.target.checked});
+  $('wanOverlay').onchange = event => updateWAN({allowOverlay:event.target.checked});
+  endpoint.oninput = () => {
+    endpointEdited = endpoint.value !== wan.settings.customEndpoint;
+    set('wanError', '');
+    wanControls();
+  };
+  $('wanForm').onsubmit = event => {
+    event.preventDefault();
+    if (!$('wanSave').disabled) updateWAN({customEndpoint:endpoint.value});
+  };
+  $('copyCommand').onclick = () => copy(wan?.firewall.suggestedCommand);
 
   function renderPair() {
     const scan = state.state === 'waiting_scan' && !!invite, verify = state.state === 'confirm_sas';
@@ -531,7 +602,13 @@
     try {
       status = await call('status');
       connected = true;
-      if (tab === 'agentCenter') {
+      if (tab === 'wan' && !wanBusy) {
+        const next = await call('wan.status');
+        if (!wanBusy && JSON.stringify(wan) !== JSON.stringify(next)) {
+          wan = next;
+          renderWAN();
+        }
+      } else if (tab === 'agentCenter') {
         const next = await call('agents.overview');
         if (JSON.stringify(dashboard) !== JSON.stringify(next)) {
           dashboard = next;
