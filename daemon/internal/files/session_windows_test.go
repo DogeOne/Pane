@@ -283,6 +283,38 @@ func TestRangeGrantPoolEviction(t *testing.T) {
 	must(t, os.WriteFile(name, []byte("later"), 0600))
 }
 
+func TestPreviewSnapshotLifetime(t *testing.T) {
+	r, root := fixture(t)
+	path := filepath.Join(root, "item")
+	must(t, os.WriteFile(path, []byte("start"), 0600))
+	entry, err := r.Stat(device, Path("main", "item"))
+	must(t, err)
+	checkRange(t, r, entry, "start")
+	player := pinned(t, r, entry.FileID)
+	open := func() *VerifiedReader {
+		reader, err := r.OpenVerifiedReader(t.Context(), device, SnapshotID(entry.FileID), Preview, &entry.Version)
+		must(t, err)
+		return reader
+	}
+	first, second := open(), open()
+	must(t, first.Close())
+	if _, err := second.ReadAt(nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	checkRange(t, r, entry, "start")
+	if pinned(t, r, entry.FileID) != player {
+		t.Fatal("snapshot replaced playback pin")
+	}
+	must(t, r.Release(device, entry.FileID))
+	select {
+	case <-second.Done():
+	default:
+		t.Fatal("released grant left snapshot alive")
+	}
+	must(t, os.WriteFile(path, []byte("later"), 0600))
+	must(t, second.Close())
+}
+
 func TestConcurrentRangesShareOnePin(t *testing.T) {
 	r, dir := fixture(t)
 	name := filepath.Join(dir, "item")

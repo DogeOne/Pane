@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"net/url"
 	"strconv"
 
 	"pane/daemon/internal/crypto"
@@ -40,9 +41,38 @@ func parse(data []byte, dst any) error {
 	return nil
 }
 
+func browseOrder(raw string) (files.BrowseOrder, error) {
+	q, err := url.ParseQuery(raw)
+	var order files.BrowseOrder
+	if err != nil {
+		return order, crypto.ErrWire
+	}
+	for k, values := range q {
+		if len(values) != 1 {
+			return order, crypto.ErrWire
+		}
+		v := values[0]
+		switch k {
+		case "sortBy":
+			if v != "name" && v != "modified" && v != "size" && v != "type" {
+				return order, crypto.ErrWire
+			}
+			order.By = v
+		case "sortOrder":
+			if v != "asc" && v != "desc" {
+				return order, crypto.ErrWire
+			}
+			order.Desc = v == "desc"
+		default:
+			return order, crypto.ErrWire
+		}
+	}
+	return order, nil
+}
+
 // All payloads have already passed the embedded v1 schema, including
 // required fields, disjoint target alternatives and operation direction.
-func (c *client) file(ctx context.Context, op string, data []byte) (any, error) {
+func (c *client) file(ctx context.Context, op string, data []byte, order files.BrowseOrder) (any, error) {
 	reg, device := c.server.registry, c.device
 	switch op {
 	case "files/browse", "files/search", "files/stat":
@@ -69,14 +99,12 @@ func (c *client) file(ctx context.Context, op string, data []byte) (any, error) 
 			skip = n
 		}
 		epoch := reg.PolicyFor(device)
-		entries, err := reg.ListPage(ctx, device, t, req.Query, int(skip), size+1)
+		entries, more, err := reg.ListPageOrdered(ctx, device, t, req.Query, int(skip), size, order)
 		if err != nil {
 			return nil, err
 		}
 		result := page{Kind: "page"}
-		if len(entries) > size {
-			_ = reg.Release(device, entries[size].FileID)
-			entries = entries[:size]
+		if more {
 			result.Next = strconv.FormatUint(skip+size, 10)
 		}
 		if op == "files/search" {

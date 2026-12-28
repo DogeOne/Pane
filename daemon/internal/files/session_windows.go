@@ -2,6 +2,7 @@ package files
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ type readSession struct {
 	registry       *Registry
 	target         *node
 	device, fileID string // fileID is empty for a path-only stream
+	snapshot       bool   // independent, never owns the underlying grant
 	sequence       uint64
 	expires        time.Time
 	timer          *time.Timer
@@ -50,19 +52,26 @@ func (r *Registry) Release(device, fileID string) error {
 		r.mu.Unlock()
 		return FileIDExpired
 	}
-	return r.dropLocked(fileID, t)
+	return r.dropLocked(fileID)
 }
 
-// Called with r.mu held. Always unlocks before draining an active read.
-func (r *Registry) dropLocked(fileID string, t token) error {
-	if t.session == nil {
-		delete(r.tokens, fileID)
-		r.mu.Unlock()
-		return nil
+// Explicit release also drains independent preview snapshots. The reader
+// set is bounded. Always unlock before waiting for any in-flight I/O.
+func (r *Registry) dropLocked(fileID string) error {
+	delete(r.tokens, fileID)
+	var closing []*readSession
+	for s := range r.readers {
+		if s.fileID == fileID {
+			s.retireLocked()
+			closing = append(closing, s)
+		}
 	}
-	t.session.retireLocked()
 	r.mu.Unlock()
-	return t.session.closeHandle()
+	var err error
+	for _, s := range closing {
+		err = errors.Join(err, s.closeHandle())
+	}
+	return err
 }
 
 // Cancellation and token invalidation are atomic with respect to acquiring
@@ -72,7 +81,7 @@ func (s *readSession) retireLocked() {
 	if s.timer != nil {
 		s.timer.Stop()
 	}
-	if s.fileID != "" {
+	if s.fileID != "" && !s.snapshot {
 		delete(s.registry.tokens, s.fileID)
 	}
 	s.cancel()
@@ -131,12 +140,12 @@ func (v *view) acquire(ctx context.Context, t Target, op operation, expected *Fi
 		return nil, err
 	}
 	if ctx.Err() != nil {
-		if tok != nil {
+		if tok != nil && !t.snapshot {
 			v.registry.Release(v.device, t.FileID)
 		}
 		return nil, AccessDenied
 	}
-	if tok != nil && tok.session != nil {
+	if tok != nil && tok.session != nil && !t.snapshot {
 		s := tok.session
 		if err := v.checkParent(owner, tok, op); err != nil {
 			s.close()
@@ -157,18 +166,19 @@ func (v *view) acquire(ctx context.Context, t Target, op operation, expected *Fi
 	if expected != nil && o.version != *expected {
 		return nil, VersionMismatch
 	}
-	return v.pin(ctx, t.FileID, o.node)
+	return v.pin(ctx, t, o.node)
 }
 
 // Concurrent first reads may finish validation together. Install exactly one
 // pin under the policy lock and let the losing request close its own handle.
-func (v *view) pin(ctx context.Context, id string, n *node) (*readSession, error) {
+func (v *view) pin(ctx context.Context, target Target, n *node) (*readSession, error) {
+	id := target.FileID
 	r := v.registry
 	for {
 		r.mu.Lock()
 		if v.policy.Err() != nil || ctx.Err() != nil {
 			r.mu.Unlock()
-			if id != "" && ctx.Err() != nil {
+			if id != "" && !target.snapshot && ctx.Err() != nil {
 				r.Release(v.device, id)
 			}
 			return nil, AccessDenied
@@ -181,19 +191,28 @@ func (v *view) pin(ctx context.Context, id string, n *node) (*readSession, error
 				return nil, FileIDExpired
 			}
 			if !now.Before(t.expires) {
-				r.dropLocked(id, t)
+				r.dropLocked(id)
 				return nil, FileIDExpired
 			}
-			if t.session != nil {
+			if t.session != nil && !target.snapshot {
 				r.mu.Unlock()
 				return t.session, nil
 			}
 		}
-		// Evict the oldest grant before installing another one. Draining
+		// Evict a snapshot before the oldest continuous grant. Draining
 		// happens outside the lock, so recheck policy and ID on return.
 		if len(r.readers) >= maxReadSessions {
+			if target.snapshot {
+				// Background previews must never evict a playback grant.
+				r.mu.Unlock()
+				return nil, AccessDenied
+			}
 			var oldest *readSession
 			for s := range r.readers {
+				if s.snapshot {
+					oldest = s
+					break
+				}
 				if oldest == nil || s.sequence < oldest.sequence {
 					oldest = s
 				}
@@ -205,13 +224,15 @@ func (v *view) pin(ctx context.Context, id string, n *node) (*readSession, error
 		}
 		r.nextSession++
 		lifetime, cancel := context.WithCancel(context.Background())
-		s := &readSession{registry: r, target: n, device: v.device, fileID: id,
+		s := &readSession{registry: r, target: n, device: v.device, fileID: id, snapshot: target.snapshot,
 			sequence: r.nextSession, ctx: lifetime, cancel: cancel}
 		v.detach(n)
 		r.readers[s] = struct{}{}
 		if id != "" {
-			t.session = s
-			r.tokens[id] = t
+			if !target.snapshot {
+				t.session = s
+				r.tokens[id] = t
+			}
 			s.expires = t.expires
 			s.timer = time.AfterFunc(t.expires.Sub(now), func() { s.close() })
 		}

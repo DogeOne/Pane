@@ -30,7 +30,7 @@ type token struct {
 	version                    FileVersion
 	changeTime                 int64
 	expires                    time.Time
-	session                    *readSession // attached once, on the first authorized read
+	session                    *readSession // attached once, on the first continuous read
 }
 
 type devicePolicy struct {
@@ -362,7 +362,7 @@ func (v *view) resolve(t Target, op operation) (*share, string, *token, error) {
 		r.mu.Lock()
 		tok, ok := r.tokens[t.FileID]
 		if ok && !r.now().Before(tok.expires) {
-			r.dropLocked(t.FileID, tok)
+			r.dropLocked(t.FileID)
 			return nil, "", nil, FileIDExpired
 		}
 		r.mu.Unlock()
@@ -514,7 +514,7 @@ func (v *view) openTarget(s *share, rel string, tok *token, op operation, access
 
 const tokenTTL = 2 * time.Minute
 
-func (v *view) entry(s *share, n *node) (Entry, error) {
+func (v *view) entry(s *share, n state) (Entry, error) {
 	r := v.registry
 	id := rand.Text()
 	_, name := split(n.path)
@@ -551,5 +551,5 @@ func (r *Registry) Stat(device string, t Target) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	return v.entry(o.owner, o.node)
+	return v.entry(o.owner, o.state)
 }

@@ -12,7 +12,8 @@ import (
 )
 
 func (r *Registry) Browse(ctx context.Context, device string, t Target) ([]Entry, error) {
-	return r.enumerate(ctx, device, t, "", nil, 0, 0)
+	entries, _, err := r.enumerate(ctx, device, t, "", nil, 0, 0, BrowseOrder{})
+	return entries, err
 }
 
 // Search is a live traversal. An index can use SearchHit to recheck cached
@@ -21,7 +22,8 @@ func (r *Registry) Search(ctx context.Context, device string, t Target, query st
 	if query == "" {
 		return nil, InvalidPath
 	}
-	return r.enumerate(ctx, device, t, strings.ToLower(query), nil, 0, 0)
+	entries, _, err := r.enumerate(ctx, device, t, strings.ToLower(query), nil, 0, 0, BrowseOrder{})
+	return entries, err
 }
 
 func (r *Registry) SearchHit(device string, t Target) (Entry, error) {
@@ -31,7 +33,7 @@ func (r *Registry) SearchHit(device string, t Target) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	return v.entry(o.owner, o.node)
+	return v.entry(o.owner, o.state)
 }
 
 // WalkSearch visits authorized share-relative names without issuing a grant
@@ -40,20 +42,27 @@ func (r *Registry) WalkSearch(ctx context.Context, device string, t Target, acce
 	if accept == nil {
 		return InvalidPath
 	}
-	_, err := r.enumerate(ctx, device, t, "", accept, 0, 0)
+	_, _, err := r.enumerate(ctx, device, t, "", accept, 0, 0, BrowseOrder{})
 	return err
 }
 
 // ListPage traverses live permissions on every call. A cursor skips matches
 // only, and cannot confer any access. Issue no grants for skipped objects.
 func (r *Registry) ListPage(ctx context.Context, device string, t Target, query string, skip, limit int) ([]Entry, error) {
-	if skip < 0 || limit <= 0 {
-		return nil, InvalidPath
-	}
-	return r.enumerate(ctx, device, t, strings.ToLower(query), nil, skip, limit)
+	entries, _, err := r.ListPageOrdered(ctx, device, t, query, skip, limit, BrowseOrder{})
+	return entries, err
 }
 
-func (r *Registry) enumerate(ctx context.Context, device string, t Target, query string, accept func(string) error, skip, limit int) ([]Entry, error) {
+// ListPageOrdered reports whether another page exists without granting an
+// extra ID. Only single-directory browsing orders the full set of children.
+func (r *Registry) ListPageOrdered(ctx context.Context, device string, t Target, query string, skip, limit int, order BrowseOrder) ([]Entry, bool, error) {
+	if skip < 0 || limit <= 0 {
+		return nil, false, InvalidPath
+	}
+	return r.enumerate(ctx, device, t, strings.ToLower(query), nil, skip, limit, order)
+}
+
+func (r *Registry) enumerate(ctx context.Context, device string, t Target, query string, accept func(string) error, skip, limit int, order BrowseOrder) ([]Entry, bool, error) {
 	v := r.begin(device)
 	defer v.close()
 	op := browse
@@ -63,27 +72,29 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 	if accept != nil && t.RelativePath != "" {
 		o, err := v.target(t, search, 0, shareAll)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		rel := strings.ReplaceAll(strings.TrimPrefix(o.path, o.owner.root.path+"\\"), "\\", "/")
 		if !v.current() || rel != t.RelativePath {
-			return nil, AccessDenied
+			return nil, false, AccessDenied
 		}
 		if err := accept(rel); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !o.dir() {
-			return nil, nil
+			return nil, false, nil
 		}
 	}
 	o, err := v.target(t, op, list, shareRW)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !o.dir() {
-		return nil, AccessDenied
+		return nil, false, AccessDenied
 	}
+	var children []browseChild
 	var out []Entry
+	var more bool
 	var visit func(*node) error
 	visit = func(d *node) error {
 		for {
@@ -98,7 +109,7 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 				return AccessDenied
 			}
 			for _, name := range names {
-				if limit > 0 && len(out) >= limit {
+				if more {
 					return nil
 				}
 				if ctx.Err() != nil || !v.current() {
@@ -114,17 +125,23 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 					child.Close()
 					continue
 				}
-				if accept != nil {
+				if op == browse {
+					children = append(children, order.child(child.state, actual))
+				} else if accept != nil {
 					rel := strings.ReplaceAll(strings.TrimPrefix(child.path, o.owner.root.path+"\\"), "\\", "/")
 					if err := accept(rel); err != nil {
 						child.Close()
 						return err
 					}
-				} else if query == "" || strings.Contains(strings.ToLower(actual), query) {
+				} else if strings.Contains(strings.ToLower(actual), query) {
 					if skip > 0 {
 						skip--
+					} else if limit > 0 && len(out) == limit {
+						child.Close()
+						more = true
+						return nil
 					} else {
-						entry, err := v.entry(o.owner, child)
+						entry, err := v.entry(o.owner, child.state)
 						if err != nil {
 							child.Close()
 							return err
@@ -149,13 +166,26 @@ func (r *Registry) enumerate(ctx context.Context, device string, t Target, query
 			}
 		}
 	}
-	if err := visit(o.node); err != nil || !v.current() || ctx.Err() != nil {
-		if err != nil {
-			return nil, err
-		}
-		return nil, AccessDenied
+	if err := visit(o.node); err != nil {
+		return nil, false, err
 	}
-	return out, nil
+	if op == browse {
+		children, more = order.page(children, skip, limit)
+		for _, child := range children {
+			if ctx.Err() != nil {
+				return nil, false, AccessDenied
+			}
+			entry, err := v.entry(o.owner, child.state)
+			if err != nil {
+				return nil, false, err
+			}
+			out = append(out, entry)
+		}
+	}
+	if !v.current() || ctx.Err() != nil {
+		return nil, false, AccessDenied
+	}
+	return out, more, nil
 }
 
 type ReadMode uint8
@@ -166,7 +196,7 @@ const (
 )
 
 // VerifiedReader exposes neither a pathname nor a raw handle. Each stream
-// has its own offset. Streams and ranges for one ID share a single pin.
+// has its own offset. Continuous streams and ranges for one ID share a pin.
 type VerifiedReader struct {
 	*readSession
 	caller  context.Context
@@ -236,16 +266,27 @@ func (r *Registry) openReader(ctx context.Context, device string, t Target, mode
 	return s, nil
 }
 
-func (r *VerifiedReader) Version() FileVersion  { return r.target.version }
+func (r *VerifiedReader) Version() FileVersion { return r.target.version }
+
+// ChangeTime also invalidates local caches when a writer restores LastWriteTime.
+func (r *VerifiedReader) ChangeTime() int64     { return r.target.changeTime }
 func (r *VerifiedReader) Done() <-chan struct{} { return r.done }
 
-// Close ends the whole ID grant for OpenVerifiedReader. Shared readers
-// give up only their own reference.
+// Close ends the whole ID grant for OpenVerifiedReader except SnapshotID.
+// Shared readers give up only their own reference.
 func (r *VerifiedReader) Close() error { return r.release() }
 
 func (s *readSession) check(ctx context.Context) error {
 	if s.ctx.Err() != nil || ctx.Err() != nil {
 		return AccessDenied
+	}
+	if s.snapshot {
+		s.registry.mu.Lock()
+		_, live := s.registry.tokens[s.fileID]
+		s.registry.mu.Unlock()
+		if !live {
+			return FileIDExpired
+		}
 	}
 	state, err := inspect(s.target.File)
 	if err != nil {

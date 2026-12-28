@@ -78,12 +78,17 @@ type Share struct {
 // with Path or ID. FileVersion.FileID is an identity, never a capability.
 type Target struct {
 	ShareID, RelativePath, FileID string
+	snapshot                      bool
 }
 
 func Path(shareID, relativePath string) Target {
 	return Target{ShareID: shareID, RelativePath: relativePath}
 }
 func ID(fileID string) Target { return Target{FileID: fileID} }
+
+// SnapshotID asks OpenVerifiedReader for a request-local pin. A thumbnail
+// must neither consume a listing ID nor cancel a player using that same ID.
+func SnapshotID(fileID string) Target { return Target{FileID: fileID, snapshot: true} }
 
 type FileVersion struct {
 	VolumeSerial  uint64 `json:"volumeSerial,string"`

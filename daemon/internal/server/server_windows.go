@@ -56,12 +56,13 @@ type Server struct {
 	handlers                       sync.RWMutex
 	shutdown                       func() error
 
-	policy         sync.RWMutex
-	mu             sync.Mutex
-	clients        map[net.Conn]*client
-	feeds          map[string]*events.Ledger
-	last           atomic.Pointer[netguard.Connection]
-	playback, bulk chan struct{}
+	policy           sync.RWMutex
+	mu               sync.Mutex
+	clients          map[net.Conn]*client
+	feeds            map[string]*events.Ledger
+	last             atomic.Pointer[netguard.Connection]
+	playback, bulk   chan struct{}
+	thumb, filmstrip chan struct{}
 }
 
 func Start(c Config) (*Server, error) {
@@ -89,7 +90,8 @@ func Start(c Config) (*Server, error) {
 	}
 	s := &Server{dir: dir, registry: files.NewRegistry(), power: lifecycle.NewPowerGuard(), failures: make(chan error, 3),
 		clients: make(map[net.Conn]*client), feeds: make(map[string]*events.Ledger),
-		playback: make(chan struct{}, 8), bulk: make(chan struct{}, 4)}
+		playback: make(chan struct{}, 8), bulk: make(chan struct{}, 4),
+		thumb: make(chan struct{}, 4), filmstrip: make(chan struct{}, 2)}
 	s.shutdown = sync.OnceValue(s.close)
 	ok := false
 	defer func() {
