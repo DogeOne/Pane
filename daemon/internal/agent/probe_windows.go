@@ -8,9 +8,12 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"pane/daemon/internal/idempotency"
+	"pane/daemon/internal/winjob"
 )
 
 const (
@@ -95,10 +98,21 @@ func runProbe(ctx context.Context, exe string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	out := &probeOutput{cancel: cancel}
-	cmd := exec.CommandContext(ctx, exe, args...)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	cmd := exec.Command(exe, args...)
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = time.Second
-	err := cmd.Run()
+	job, err := winjob.Start(cmd)
+	if err != nil {
+		return nil, err
+	}
+	terminate := sync.OnceFunc(func() { winjob.Terminate(job); _ = windows.CloseHandle(job) })
+	stop := context.AfterFunc(ctx, terminate)
+	err = cmd.Wait()
+	stop()
+	terminate()
 	if out.overflow {
 		return nil, errProbeOverflow
 	}

@@ -1,4 +1,4 @@
-package desktop
+package netguard
 
 import (
 	"cmp"
@@ -10,23 +10,24 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-type lanAdapter struct {
-	row                    windows.MibIfRow2
-	gateway                bool
-	ipv4Metric, ipv6Metric uint32
-	addresses              []netip.Addr
+type LANAdapter struct {
+	Row                    windows.MibIfRow2
+	Gateway                bool
+	IPv4Metric, IPv6Metric uint32
+	Addresses              []netip.Addr
 }
 
 // Ethernet type alone also matches virtual switches and VPN drivers.
-// Apply the same hardware and tunnel checks as netguard before ranking.
 func physicalLAN(row *windows.MibIfRow2) bool {
-	const hardwareInterface = 1
-	if row.OperStatus != windows.IfOperStatusUp || row.InterfaceAndOperStatusFlags&hardwareInterface == 0 ||
-		row.TunnelType != 0 || (row.Type != windows.IF_TYPE_ETHERNET_CSMACD && row.Type != windows.IF_TYPE_IEEE80211) {
+	if !adapterIsHardwareLAN(row.InterfaceAndOperStatusFlags, row.OperStatus, row.Type) {
 		return false
 	}
-	name := strings.ToLower(windows.UTF16ToString(row.Alias[:]) + " " + windows.UTF16ToString(row.Description[:]))
-	for _, marker := range []string{"virtual", "vethernet", "hyper-v", "wsl", "tun", "tap-", "clash", "vpn", "wireguard", "tailscale", "zerotier", "sing-box", "mihomo", "proxy", "windivert"} {
+	alias, desc := windows.UTF16ToString(row.Alias[:]), windows.UTF16ToString(row.Description[:])
+	if adapterIsVirtual(alias, desc, row.Type, row.TunnelType) {
+		return false
+	}
+	name := strings.ToLower(alias + " " + desc)
+	for _, marker := range []string{"virtual", "vethernet", "hyper-v", "wsl"} {
 		if strings.Contains(name, marker) {
 			return false
 		}
@@ -34,7 +35,7 @@ func physicalLAN(row *windows.MibIfRow2) bool {
 	return true
 }
 
-func lanAddresses() []string {
+func LANAddresses() []string {
 	const ipDadStatePreferred = 4
 	size := uint32(15000)
 	for size <= 4<<20 {
@@ -47,35 +48,35 @@ func lanAddresses() []string {
 		if err != nil {
 			return nil
 		}
-		var adapters []lanAdapter
+		var adapters []LANAdapter
 		for adapter := first; adapter != nil; adapter = adapter.Next {
 			if adapter.OperStatus != windows.IfOperStatusUp || adapter.TunnelType != 0 {
 				continue
 			}
-			a := lanAdapter{
-				row:        windows.MibIfRow2{InterfaceLuid: adapter.Luid, InterfaceIndex: adapter.IfIndex},
-				gateway:    adapter.FirstGatewayAddress != nil,
-				ipv4Metric: adapter.Ipv4Metric, ipv6Metric: adapter.Ipv6Metric,
+			a := LANAdapter{
+				Row:        windows.MibIfRow2{InterfaceLuid: adapter.Luid, InterfaceIndex: adapter.IfIndex},
+				Gateway:    adapter.FirstGatewayAddress != nil,
+				IPv4Metric: adapter.Ipv4Metric, IPv6Metric: adapter.Ipv6Metric,
 			}
-			if windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &a.row) != nil {
+			if windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &a.Row) != nil {
 				continue
 			}
 			for u := adapter.FirstUnicastAddress; u != nil; u = u.Next {
 				ip, ok := netip.AddrFromSlice(u.Address.IP())
 				if ok && u.DadState == ipDadStatePreferred {
-					a.addresses = append(a.addresses, ip.Unmap())
+					a.Addresses = append(a.Addresses, ip.Unmap())
 				}
 			}
 			adapters = append(adapters, a)
 		}
-		return rankLAN(adapters)
+		return RankLAN(adapters)
 	}
 	return nil
 }
 
 // Prefer a connected physical LAN with a gateway and a low interface
-// metric. This is only a QR hint. The daemon still verifies every socket.
-func rankLAN(adapters []lanAdapter) []string {
+// metric. This is a display hint. The daemon still verifies every socket.
+func RankLAN(adapters []LANAdapter) []string {
 	type candidate struct {
 		ip       netip.Addr
 		priority int
@@ -84,20 +85,20 @@ func rankLAN(adapters []lanAdapter) []string {
 	var list []candidate
 	for i := range adapters {
 		a := &adapters[i]
-		if !physicalLAN(&a.row) {
+		if !physicalLAN(&a.Row) {
 			continue
 		}
-		for _, ip := range a.addresses {
+		for _, ip := range a.Addresses {
 			if !ip.IsPrivate() {
 				continue
 			}
-			item := candidate{ip: ip, metric: a.ipv4Metric}
-			if !a.gateway {
+			item := candidate{ip: ip, metric: a.IPv4Metric}
+			if !a.Gateway {
 				item.priority += 2
 			}
 			if ip.Is6() {
 				item.priority++
-				item.metric = a.ipv6Metric
+				item.metric = a.IPv6Metric
 			}
 			list = append(list, item)
 		}

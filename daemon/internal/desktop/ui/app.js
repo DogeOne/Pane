@@ -27,6 +27,7 @@
   });
 
   const labels = {
+    agentCenter:['智能体中心','Agent Center'], agentSessions:['活跃会话','Active sessions'], approvals:['待审批','Pending approvals'],
     home:['概览','Overview'], pair:['扫码配对','Pair Phone'], shares:['共享目录','Shared Folders'], devices:['已配对设备','Paired Devices'],
     local:['本机管理','Local controls'], tray:['关闭窗口后，Pane 会继续在系统托盘中运行。','Closing this window keeps Pane running in the system tray.'],
     checking:['正在检查','Checking'], online:['服务运行中','Host running'], unavailable:['暂时不可用','Unavailable'],
@@ -159,6 +160,9 @@
     set('ips', s.lan.join('\n') || t('noLAN'));
     set('ports', s.mtlsPort + ' / ' + s.pairPort);
     set('connections', s.activeConnections);
+    set('activeAgentSessions', s.activeAgentSessions);
+    set('pendingApprovals', s.pendingApprovals);
+    set('sunshineRunning', t(s.sunshineRunning ? 'on' : 'off'));
     set('mdns', t(s.mdns ? 'on' : 'off'));
     set('netguard', t(s.direct ? 'direct' : s.netguard === 'loopback' ? 'loopback' : s.netguard === 'offline' ? 'idle' : 'paused'));
     set('desktop', t(s.lifecycle.desktopOperable ? 'operable' : 'locked'));
