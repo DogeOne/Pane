@@ -39,13 +39,14 @@ type Config struct {
 
 // Use one engine per daemon. All authenticated connections share its limit.
 type Engine struct {
-	registry *files.Registry
-	config   Config
-	slots    chan struct{}
-	probing  chan struct{}
-	hardware *Encoders
-	pinsMu   sync.Mutex
-	pins     map[grantKey]*source
+	registry               *files.Registry
+	config                 Config
+	slots                  chan struct{}
+	probing                chan struct{}
+	hardware               *Encoders
+	pinsMu                 sync.Mutex
+	pins                   map[grantKey]*source
+	thumbnails, filmstrips *previewCache
 	// Test observers only see resource identities, never URLs or command lines.
 	observeProcess  func(string, uint32)
 	observeListener func(string)
@@ -62,6 +63,7 @@ func New(r *files.Registry, c Config) *Engine {
 		c.IdleTimeout = 30 * time.Second
 	}
 	return &Engine{registry: r, config: c, pins: make(map[grantKey]*source),
+		thumbnails: newPreviewCache(512, 64<<20), filmstrips: newPreviewCache(16, 32<<20),
 		slots: make(chan struct{}, c.MaxConcurrent), probing: make(chan struct{}, 1)}
 }
 

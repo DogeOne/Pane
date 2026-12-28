@@ -52,6 +52,10 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasPrefix(op, "files/download/") || strings.HasPrefix(op, "files/upload/") || op == "files/organize":
 		slots = c.server.bulk
+	case op == "media/thumbnail":
+		slots = c.server.thumb
+	case op == "media/filmstrip":
+		slots = c.server.filmstrip
 	case strings.HasPrefix(op, "media/") && op != "media/stop" && op != "media/cancel" && op != "media/position":
 		slots = c.server.playback
 	}
@@ -77,7 +81,14 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	if op != "playback/progress" && r.URL.RawQuery != "" {
+	var order files.BrowseOrder
+	if op == "files/browse" && r.Method == http.MethodPost {
+		order, err = browseOrder(r.URL.RawQuery)
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+	} else if op != "playback/progress" && r.URL.RawQuery != "" {
 		w.WriteHeader(400)
 		return
 	}
@@ -132,9 +143,13 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
-	if _, known := kinds[op]; !known && op != "media/probe" && op != "media/stop" && op != "media/hls-playlist" {
-		w.WriteHeader(404)
-		return
+	if _, known := kinds[op]; !known {
+		switch op {
+		case "media/probe", "media/thumbnail", "media/filmstrip", "media/stop", "media/hls-playlist":
+		default:
+			w.WriteHeader(404)
+			return
+		}
 	}
 	var m scheduler.Message
 	if kinds[op] != "" {
@@ -185,6 +200,20 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	switch op {
 	case "files/download/chunk", "files/download/finish":
 		result, finish, err = c.download(ctx, op, m.Payload, interrupt)
+	case "media/thumbnail":
+		req, e := crypto.DecodeWire[media.ThumbnailRequest](raw)
+		if e != nil {
+			w.WriteHeader(400)
+			return
+		}
+		result, err = c.media.Thumbnail(ctx, req)
+	case "media/filmstrip":
+		req, e := crypto.DecodeWire[media.FilmstripRequest](raw)
+		if e != nil {
+			w.WriteHeader(400)
+			return
+		}
+		result, err = c.media.Filmstrip(ctx, req)
 	case "media/probe":
 		src, e := crypto.DecodeWire[media.Source](raw)
 		if e != nil || !crypto.ValidID(src.FileID) {
@@ -218,7 +247,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(op, "media/") {
 			result, finish, err = c.media.HandleForDelivery(ctx, player, m)
 		} else {
-			result, err = c.file(ctx, op, m.Payload)
+			result, err = c.file(ctx, op, m.Payload, order)
 		}
 	}
 	delivered := false
@@ -229,6 +258,10 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if output != nil {
 		if a := c.beginWrite(output); a != nil {
+			if op == "media/thumbnail" || op == "media/filmstrip" {
+				failure(w, "", files.VersionMismatch)
+				return
+			}
 			reply(w, 200, m.RequestID, *a)
 			return
 		}
