@@ -5,7 +5,7 @@ import dev.pane.app.api.*
 internal enum class ViewMode { LIST, GRID }
 internal data class ScrollPosition(val firstVisibleItemIndex: Int = 0, val firstVisibleItemScrollOffset: Int = 0)
 
-// Each refresh owns a fresh object. Disposal of the old lazy layout can only update its old positions.
+// A folder keeps both anchors across refreshes. Navigation and new sorts own separate memories.
 internal class ScrollMemory {
     private val positions = mutableMapOf<ViewMode, ScrollPosition>()
     operator fun get(mode: ViewMode) = positions[mode] ?: ScrollPosition()
@@ -15,14 +15,16 @@ internal class ScrollMemory {
 internal data class FolderKey(val shareId: String?, val path: String = "")
 internal data class FolderSnapshot(
     val entries: List<Entry>, val nextCursor: String?, val sortBy: SortBy, val sortOrder: SortOrder,
-    val scroll: ScrollMemory, val shares: List<Share>, val viewMode: ViewMode
+    val scroll: ScrollMemory, val shares: List<Share>, val viewMode: ViewMode, val pages: Int,
+    val cursorStale: Boolean, val invalidated: Boolean = false
 ) {
     constructor(state: LanState) : this(state.entries, state.nextCursor, state.sortBy, state.sortOrder,
-        state.scroll, state.shares, state.viewMode)
+        state.scroll, state.shares, state.viewMode, state.pages, state.cursorStale)
 
     fun restore(state: LanState, share: Share?, path: String) = state.copy(
         screen = if (share == null) Screen.SHARES else Screen.FOLDER,
         share = share, path = path, entries = entries, nextCursor = nextCursor, shares = shares,
+        query = null, pages = pages, selection = null, cursorStale = cursorStale,
         sortBy = sortBy, sortOrder = sortOrder, scroll = scroll, viewMode = viewMode, message = null, image = null
     )
 }
@@ -35,12 +37,19 @@ internal class FolderHistory(private val maxInactive: Int = 16) {
     operator fun contains(key: FolderKey) = snapshots.containsKey(key)
 
     fun save(state: LanState) {
+        if (state.query != null) return
         val active = FolderKey(state.share?.id, state.path)
         snapshots[active] = FolderSnapshot(state)
         trim(active)
     }
 
     fun visit(key: FolderKey): FolderSnapshot? = snapshots[key]?.also { trim(key) }
+
+    fun invalidate(directory: SharePath) {
+        val key = FolderKey(directory.shareId, directory.relativePath)
+        val previous = snapshots[key] ?: return
+        snapshots[key] = previous.copy(entries = emptyList(), nextCursor = null, invalidated = true)
+    }
 
     private fun trim(active: FolderKey) {
         if (snapshots.size <= maxInactive) return

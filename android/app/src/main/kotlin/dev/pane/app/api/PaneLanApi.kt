@@ -3,13 +3,19 @@ package dev.pane.app.api
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
+import dev.pane.app.auth.AuthGate
+import dev.pane.app.auth.OperationAuthToken
+import dev.pane.app.data.LedgerState
 import dev.pane.app.protocol.*
 import dev.pane.app.transport.BusinessClient
 import dev.pane.app.transport.InvalidResponse
 import dev.pane.app.transport.MediaCall
 import dev.pane.app.transport.Reply
+import dev.pane.app.transport.withCall
 import kotlinx.coroutines.*
 import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
 import java.time.Instant
 import java.util.UUID
 
@@ -38,17 +44,32 @@ private fun source(fileId: String, version: FileVersion) = JsonObject().apply {
 }
 private fun session(id: String) = JsonObject().apply { addProperty("sessionId", id) }
 private fun target(share: String, path: String) = JsonObject().apply {
-    add("target", JsonObject().apply {
-        addProperty("shareId", share)
-        addProperty("relativePath", path)
-    })
+    add("target", SharePath(share, path).json())
 }
 private fun JsonObject.entry(): Entry {
     exactly("kind", "fileId", "fileVersion", "expiresAt", "name", "isDirectory")
     require(string("kind") == "entry")
     val name = string("name")
-    require(name.isNotBlank() && name != "." && name != ".." && name.none { it.isISOControl() || it in "/\\:" })
+    require(validName(name))
     return Entry(id("fileId"), version(), name, flag("isDirectory"), utc("expiresAt"))
+}
+
+private fun JsonObject.page(): Page {
+    if (has("nextCursor")) exactly("kind", "entries", "nextCursor") else exactly("kind", "entries")
+    require(string("kind") == "page")
+    return Page(getAsJsonArray("entries").map { it.asJsonObject.entry() }, if (has("nextCursor")) id("nextCursor") else null)
+}
+
+private fun trashRequest(path: SharePath, version: FileVersion) = path.json().apply {
+    require(path.relativePath.isNotEmpty())
+    add("fileVersion", version.json())
+}
+
+private fun JsonObject.trashItem(): TrashItem {
+    exactly("id", "shareId", "relativePath", "name", "isDirectory", "fileVersion", "taggedByDevice", "taggedAt")
+    val path = SharePath(id("shareId"), string("relativePath"))
+    require(validName(string("name")) && string("name") == path.relativePath.substringAfterLast('/'))
+    return TrashItem(id("id"), path, string("name"), flag("isDirectory"), version(), id("taggedByDevice"), utc("taggedAt"))
 }
 
 private fun JsonObject.payload(request: String, lane: String): JsonObject {
@@ -124,7 +145,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
                 exactly("kind", "shareId", "overlapPolicy", "browse", "search", "stat", "preview",
                     "upload", "download", "organize", "recycle")
                 require(string("kind") == "permissions" && string("overlapPolicy") == "strictest_wins")
-                Share(id("shareId"), flag("browse"), flag("stat"), flag("preview"))
+                Share(id("shareId"), flag("browse"), flag("stat"), flag("preview"), flag("search"),
+                    flag("upload"), flag("download"), flag("organize"), flag("recycle"))
             }
         }
     }
@@ -135,11 +157,197 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         val query = if (sortBy == SortBy.NAME && sortOrder == SortOrder.ASC) emptyMap() else
             mapOf("sortBy" to sortBy.name.lowercase(), "sortOrder" to sortOrder.name.lowercase())
         val request = target(shareId, relativePath).apply { cursor?.let { addProperty("cursor", it) } }
-        with(send("files/browse", "browse", request, call, lane = "control", query = query)) {
-            if (has("nextCursor")) exactly("kind", "entries", "nextCursor") else exactly("kind", "entries")
-            require(string("kind") == "page")
-            Page(getAsJsonArray("entries").map { it.asJsonObject.entry() }, if (has("nextCursor")) id("nextCursor") else null)
+        send("files/browse", "browse", request, call, lane = "control", query = query).page()
+    }
+
+    fun search(shareId: String, relativePath: String, query: String, cursor: String? = null,
+               call: MediaCall = MediaCall()) = decode {
+        val fields = target(shareId, relativePath).apply {
+            require(query.isNotBlank())
+            addProperty("query", query)
+            cursor?.let { addProperty("cursor", it) }
         }
+        send("files/search", "search", fields, call, lane = "control").page()
+    }
+
+    fun trashTarget(path: SharePath, version: FileVersion) = client.trashTarget(trashRequest(path, version))
+
+    fun tagTrash(path: SharePath, version: FileVersion, gate: AuthGate, token: OperationAuthToken): TrashItem {
+        val reply = client.post("trash/tag", trashRequest(path, version), gate = gate, token = token)
+        return decode {
+            reply.checked()!!.asJsonObject.trashItem().also { require(it.path == path && it.version == version) }
+        }
+    }
+
+    fun listTrash() = decode {
+        client.listTrash().checked()!!.asJsonArray.map { it.asJsonObject.trashItem() }
+    }
+
+    fun restoreTrash(id: String) {
+        require(id.matches(deviceIdFormat))
+        client.post("trash/restore", JsonObject().apply { addProperty("id", id) }).checked(204)
+    }
+
+    fun organize(operation: Organize, destination: SharePath, source: SharePath? = null, sourceId: String? = null) {
+        require(source == null || (sourceId == null && source.relativePath.isNotEmpty()))
+        val ref = source?.json() ?: sourceId?.let {
+            require(it.matches(deviceIdFormat))
+            JsonObject().apply { addProperty("fileId", it) }
+        }
+        require((operation == Organize.MKDIR) == (ref == null))
+        val args = JsonObject().apply { ref?.let { add("source", it) } }
+        val fields = args.deepCopy().apply { add("destination", destination.json()) }
+        mutate("files/organize", "organize", operation.name.lowercase(), destination, args, fields, MediaCall())
+    }
+
+    // v1 calls the SHA-256 field payloadDigest. The ledger hashes the effective target and arguments,
+    // including upload size and collision policy even though they are absent from the commit request.
+    private fun mutate(route: String, kind: String, op: String, destination: SharePath, args: JsonObject,
+                       fields: JsonObject, call: MediaCall) {
+        require(destination.relativePath.isNotEmpty())
+        val repository = checkNotNull(client.repository)
+        val entry = repository.reserveFile(client.hostId, op, destination.json(), args)
+        val binding = JsonObject().apply {
+            addProperty("idempotencyKey", entry.idempotencyKey)
+            addProperty("deviceId", repository.identity.id)
+            addProperty("opType", op)
+            addProperty("payloadDigest", entry.payloadDigestSha256)
+            addProperty("issuedAt", Instant.ofEpochSecond(entry.issuedAtUtc).toString())
+            addProperty("ttlSeconds", entry.expiresAtUtc - entry.issuedAtUtc)
+        }
+        fields.add("binding", binding)
+        var outcome = LedgerState.UNCERTAIN
+        try {
+            outcome = decode {
+                with(send(route, kind, fields, call, lane = "control")) {
+                    if (string("kind") == "receipt" && !has("binding")) exactly("kind", "state")
+                    else {
+                        exactly("kind", "binding", "state")
+                        require(string("kind") in setOf("record", "receipt") && get("binding") == binding)
+                    }
+                    when (string("state")) {
+                        "succeeded" -> LedgerState.SUCCEEDED
+                        "failed" -> LedgerState.FAILED
+                        "uncertain", "pending" -> LedgerState.UNCERTAIN
+                        else -> error("Invalid receipt")
+                    }
+                }
+            }
+        } finally {
+            repository.settle(entry, outcome)
+        }
+        if (outcome != LedgerState.SUCCEEDED) throw MutationFailure(outcome == LedgerState.UNCERTAIN)
+    }
+
+    /** Reopen the document after hashing. Never cache the full document or trust provider-reported lengths. */
+    suspend fun uploadFile(destination: SharePath, open: () -> InputStream,
+                           progress: (Long, Long) -> Unit = { _, _ -> }) = withContext(Dispatchers.IO) {
+        require(destination.relativePath.isNotEmpty())
+        val (size, sum) = open().use { it.hashFile { count, _ -> progress(count, -1) } }
+        val spec = JsonObject().apply {
+            add("destination", destination.json())
+            addProperty("size", size.toString())
+            addProperty("sha256", sum)
+            addProperty("collision", "keep_both")
+        }
+        fun ready(route: String, kind: String, body: JsonObject, offset: Long, call: MediaCall) = decode {
+            with(send(route, kind, body, call, lane = "transfer")) {
+                exactly("kind", "uploadId", "verifiedBytes")
+                require(string("kind") == "upload_ready" && string("verifiedBytes") == offset.toString())
+                id("uploadId")
+            }
+        }
+        progress(0, size)
+        val upload = withCall { ready("files/upload/start", "upload", spec, 0, it) }
+        open().use { input ->
+            val second = input.hashFile { count, bytes ->
+                if (count > size) throw DigestMismatch()
+                val chunk = JsonObject().apply {
+                    addProperty("uploadId", upload)
+                    addProperty("offset", (count - bytes.size).toString())
+                    addProperty("dataBase64Url", bytes.base64Url())
+                    addProperty("sha256", bytes.sha256().hex())
+                }
+                val ack = withCall { ready("files/upload/chunk", "upload_chunk", chunk, count, it) }
+                if (ack != upload) throw InvalidResponse("Wrong upload")
+                progress(count, size)
+            }
+            if (second != (size to sum)) throw DigestMismatch()
+        }
+        val fields = JsonObject().apply {
+            addProperty("uploadId", upload)
+            addProperty("sha256", sum)
+        }
+        val args = fields.deepCopy().apply {
+            add("size", spec["size"])
+            add("collision", spec["collision"])
+        }
+        withCall { mutate("files/upload/commit", "upload_commit", "upload_commit", destination, args, fields, it) }
+    }
+
+    /** Both streams refer to the same unpublished staging item. Verify the bytes read back after close. */
+    suspend fun downloadFile(entry: Entry, write: () -> OutputStream, read: () -> InputStream,
+                             progress: (Long, Long) -> Unit = { _, _ -> }) = withContext(Dispatchers.IO) {
+        require(!entry.directory)
+        val size = entry.version.size
+        fun JsonObject.verifySource() {
+            if (id("fileId") != entry.fileId || version() != entry.version) throw MediaVersionMismatchException()
+        }
+        var offset = 0L
+        progress(offset, size)
+        write().use { output ->
+            while (offset < size) {
+                val fields = source(entry.fileId, entry.version).apply {
+                    addProperty("offset", offset.toString())
+                    addProperty("length", CHUNK)
+                }
+                val bytes = withCall { call -> decode {
+                    with(send("files/download/chunk", "download", fields, call, lane = "transfer")) {
+                        exactly("kind", "fileId", "fileVersion", "offset", "dataBase64Url", "sha256")
+                        require(string("kind") == "download_chunk" && string("offset") == offset.toString())
+                        verifySource()
+                        string("dataBase64Url").decodeUrl(minOf(size - offset, CHUNK.toLong()).toInt()).also {
+                            if (it.sha256().hex() != string("sha256")) throw DigestMismatch()
+                        }
+                    }
+                } }
+                output.write(bytes)
+                offset += bytes.size
+                progress(offset, size)
+            }
+        }
+        val sum = withCall { call -> decode {
+            with(send("files/download/finish", "finish_download", source(entry.fileId, entry.version), call, lane = "transfer")) {
+                exactly("kind", "fileId", "fileVersion", "wholeFileSha256")
+                require(string("kind") == "download_complete")
+                verifySource()
+                string("wholeFileSha256")
+            }
+        } }
+        if (read().use { it.hashFile() } != (size to sum)) throw DigestMismatch()
+        ensureActive()
+        requireActive()
+    }
+
+    private suspend fun InputStream.hashFile(chunk: suspend (Long, ByteArray) -> Unit = { _, _ -> }): Pair<Long, String> {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var count = 0L
+        val buffer = ByteArray(CHUNK)
+        while (true) {
+            var used = 0
+            while (used < buffer.size) {
+                currentCoroutineContext().ensureActive()
+                val n = read(buffer, used, buffer.size - used)
+                if (n < 0) break
+                if (n == 0) throw java.io.IOException("No progress reading document")
+                used += n
+            }
+            if (used == 0) break
+            digest.update(buffer, 0, used)
+            count = Math.addExact(count, used.toLong())
+            chunk(count, if (used == buffer.size) buffer else buffer.copyOf(used))
+        }
+        return count to digest.digest().hex()
     }
 
     fun stat(shareId: String, relativePath: String, call: MediaCall = MediaCall()) = decode {
@@ -336,6 +544,7 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     }
 
     companion object {
+        private const val CHUNK = 512 * 1024
         internal fun playlist(value: JsonObject) = with(value) {
             exactly("kind", "sessionId", "timeline", "segments")
             require(string("kind") == "hls_playlist")

@@ -15,8 +15,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.nio.ByteBuffer
 import java.time.Instant
-import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.resume
+import dev.pane.app.transport.withCall
 
 internal data class ThumbnailKey(val hostId: String, val version: FileVersion, val maxSize: Int = 320)
 internal data class Preview(val bitmap: ImageBitmap, val durationMs: Long?)
@@ -39,18 +38,7 @@ internal class ThumbnailStore(bytes: Int = 24 shl 20) {
     fun clear() = cache.evictAll()
 }
 
-// The continuation cancels the actual OkHttp stream even while the IO thread is blocked in execute().
-internal suspend fun <T> request(block: (MediaCall) -> T): T = withContext(Dispatchers.IO) {
-    suspendCancellableCoroutine { continuation ->
-        val call = MediaCall()
-        continuation.invokeOnCancellation { call.cancel() }
-        try {
-            continuation.resume(block(call))
-        } catch (e: Exception) {
-            continuation.resumeWithException(e)
-        }
-    }
-}
+internal suspend fun <T> request(block: (MediaCall) -> T): T = withCall(block)
 
 private suspend fun PaneLanApi.fresh(share: String, path: String, expected: FileVersion): Entry {
     val entry = request { stat(share, path, it) }

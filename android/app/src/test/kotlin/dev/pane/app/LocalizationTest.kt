@@ -39,6 +39,10 @@ class LocalizationTest {
             R.string.nearby_pc -> context.getString(id, 1, "abcd12")
             R.string.brightness -> context.getString(id, 75)
             R.string.volume -> context.getString(id, 3, 10)
+            R.string.trash_details -> context.getString(id, "10 MB", "12/28")
+            R.string.hashing, R.string.committing, R.string.verifying -> context.getString(id, "2 MB")
+            R.string.transfer_progress -> context.getString(id, 20, "2 MB", "10 MB")
+            R.string.batch_progress -> context.getString(id, 2, 3, "test.txt")
             else -> UiMessage(id).resolve(context)
         }
         val name = context.resources.getResourceEntryName(id)
@@ -118,5 +122,20 @@ class LocalizationTest {
         assertEquals("电脑无法完成此请求（HTTP 503）。", error.resolve(zh))
         assertEquals(listOf("original", "1080p", "720p", "480p"), Quality.entries.map { it.label })
         assertEquals(listOf("原画", "1080p", "720p", "480p"), Quality.entries.map { zh.getString(it.labelRes) })
+    }
+
+    @Test fun fileActionsAndTransfersAreLocalized() {
+        val en = localized(Locale.US)
+        for (tag in listOf("zh", "zh-CN", "zh-Hans-CN")) {
+            val zh = localized(Locale.forLanguageTag(tag))
+            assertEquals(listOf("共享目录", "收藏", "回收站"), HostTab.entries.map { zh.getString(it.label) })
+            assertEquals("下载到手机", zh.getString(R.string.download_file))
+            assertEquals("确认移入回收站", zh.getString(OperationType.DELETE_FILE.promptTitle))
+            assertTrue(zh.getString(R.string.trash_notice).contains("Pane Desktop"))
+            assertEquals("20% · 已传输 2 MB，共 10 MB", zh.getString(R.string.transfer_progress, 20, "2 MB", "10 MB"))
+        }
+        assertEquals("20% · 2 MB of 10 MB", en.getString(R.string.transfer_progress, 20, "2 MB", "10 MB"))
+        assertEquals("Move to Trash", en.getString(R.string.move_trash))
+        assertTrue(en.getString(R.string.trash_notice).contains("Pane Desktop"))
     }
 }

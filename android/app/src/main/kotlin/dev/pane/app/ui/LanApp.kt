@@ -26,12 +26,13 @@ import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import dev.pane.app.MainActivity
 import dev.pane.app.R
+import dev.pane.app.auth.AuthGate
 import dev.pane.app.lan.*
 import java.text.DateFormat
 import java.time.Instant
 import java.util.Date
 
-@Composable internal fun LanApp(vm: LanViewModel, activity: MainActivity, pip: Boolean) {
+@Composable internal fun LanApp(vm: LanViewModel, activity: MainActivity, pip: Boolean, gate: AuthGate) {
     val state = vm.state
     BackHandler(state.screen != Screen.COMPUTERS) { vm.back() }
     if (state.screen == Screen.PLAYER) {
@@ -58,11 +59,12 @@ import java.util.Date
             horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (state.screen != Screen.COMPUTERS) GlyphButton(Glyph.Back, R.string.back, click = vm::back)
-                Text(stringResource(state.screen.title), style = MaterialTheme.typography.headlineMedium)
+                Text(if (state.screen == Screen.SHARES) vm.computerName ?: stringResource(state.screen.title)
+                    else stringResource(state.screen.title), style = MaterialTheme.typography.headlineMedium, maxLines = 1)
             }
             ConnectionBadge(state, Modifier.align(Alignment.CenterVertically))
         }
-        if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (state.busy && state.transfer == null) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (!folder) {
             val lastSync = state.lastSyncUtc?.let {
                 DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, LocalConfiguration.current.locales[0])
@@ -79,7 +81,7 @@ import java.util.Date
         when (state.screen) {
             Screen.COMPUTERS -> Computers(vm, activity)
             Screen.PAIR -> PairComputer(vm, activity)
-            else -> Browser(vm)
+            else -> Browser(vm, gate, activity::pickDocument)
         }
     }
 }

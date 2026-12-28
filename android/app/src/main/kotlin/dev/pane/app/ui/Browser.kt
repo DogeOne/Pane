@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pane.app.R
 import dev.pane.app.api.*
+import dev.pane.app.auth.AuthGate
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.abs
@@ -46,7 +47,7 @@ private val SortBy.labelRes get() = when (this) {
     SortBy.TYPE -> R.string.sort_type
 }
 
-@Composable internal fun Browser(vm: LanViewModel) {
+@Composable internal fun Browser(vm: LanViewModel, gate: AuthGate, pickDocument: (Boolean) -> Unit) {
     val state = vm.state
     if (!state.available) {
         Text(stringResource(R.string.browser_paused), Modifier.padding(vertical = 20.dp))
@@ -55,16 +56,38 @@ private val SortBy.labelRes get() = when (this) {
     }
     val grid = state.viewMode == ViewMode.GRID
     val count = if (state.share == null) state.shares.size else state.entries.size
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        if (state.share != null) SortMenu(state, vm)
-        Spacer(Modifier.weight(1f))
-        Text(pluralStringResource(if (state.nextCursor != null) R.plurals.loaded_items else R.plurals.item_count, count, count),
-            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        GlyphButton(if (grid) Glyph.List else Glyph.Grid, if (grid) R.string.list_view else R.string.grid_view,
-            click = vm::toggleView)
+    if (state.share == null) {
+        HostTabs(vm)
+        if (state.tab != HostTab.SHARES) {
+            SavedItems(vm)
+            return
+        }
     }
-    PullToRefreshBox(isRefreshing = state.busy, onRefresh = vm::refresh, modifier = Modifier.fillMaxSize()) {
-        if (state.empty) Text(stringResource(if (state.share == null) R.string.no_shares else R.string.empty_folder),
+    state.transfer?.let { TransferBanner(it, vm::cancelTransfer) }
+    var search by remember(state.share, state.path, state.query) { mutableStateOf(state.query != null) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (state.share != null && state.query == null) SortMenu(state, vm)
+        Text(pluralStringResource(if (state.nextCursor != null) R.plurals.loaded_items else R.plurals.item_count, count, count),
+            modifier = Modifier.padding(start = 8.dp).weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (state.share?.search == true) GlyphButton(if (search) Glyph.Close else Glyph.Search,
+            if (search) R.string.close_search else R.string.file_search, enabled = !state.busy) {
+            search = !search
+            if (!search && state.query != null) vm.back()
+        }
+        if (state.query == null && state.share?.let { it.upload || it.organize } == true)
+            AddMenu(vm, pickDocument)
+        GlyphButton(if (grid) Glyph.List else Glyph.Grid, if (grid) R.string.list_view else R.string.grid_view,
+            enabled = !state.busy, click = vm::toggleView)
+    }
+    if (search) FileSearch(vm)
+    state.selection?.let { FileActions(vm, gate, it) }
+    PullToRefreshBox(isRefreshing = state.busy && state.transfer == null, onRefresh = vm::refreshVisible, modifier = Modifier.fillMaxSize()) {
+        if (state.empty) Text(stringResource(when {
+            state.query != null -> R.string.no_matches
+            state.share == null -> R.string.no_shares
+            else -> R.string.empty_folder
+        }),
             Modifier.align(Alignment.Center).padding(16.dp))
         key(state.scroll, state.viewMode) {
             val mode = state.viewMode
@@ -153,7 +176,7 @@ private val SortBy.labelRes get() = when (this) {
 }
 
 @Composable private fun More(vm: LanViewModel, state: LanState) {
-    OutlinedButton({ vm.open(checkNotNull(state.share), state.path, state.nextCursor) },
+    OutlinedButton(vm::more,
         modifier = Modifier.fillMaxWidth(), enabled = !state.busy) { Text(stringResource(R.string.load_more)) }
 }
 
@@ -162,11 +185,7 @@ private val SortBy.labelRes get() = when (this) {
     val share = if (entry == null) state.shares[index] else null
     val title = entry?.name ?: checkNotNull(share).id
     val detail = when {
-        share != null -> stringResource(when {
-            !share.browse -> R.string.browse_denied
-            !share.preview || !share.stat -> R.string.browse_only
-            else -> R.string.browse_play
-        })
+        share != null -> permissionSummary(share)
         entry == null || entry.directory -> stringResource(R.string.folder)
         grid -> ""
         else -> {
@@ -186,8 +205,11 @@ private val SortBy.labelRes get() = when (this) {
         if (grid) {
             Column(Modifier.padding(7.dp)) {
                 Artwork(vm, entry, true, preview)
-                Text(title, Modifier.padding(5.dp, 7.dp, 5.dp, 4.dp), minLines = 2, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, Modifier.weight(1f).padding(5.dp, 7.dp, 5.dp, 4.dp), minLines = 2, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                    if (entry != null) GlyphButton(Glyph.More, R.string.item_actions, enabled = !state.busy) { vm.actions(entry) }
+                }
                 if (share != null) Text(detail, Modifier.padding(horizontal = 5.dp), style = MaterialTheme.typography.labelSmall)
             }
         } else {
@@ -198,7 +220,8 @@ private val SortBy.labelRes get() = when (this) {
                     Text(detail, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (entry == null || entry.directory) Icon(Glyph.Next.image, null, Modifier.size(18.dp))
+                if (entry == null) Icon(Glyph.Next.image, null, Modifier.size(18.dp))
+                else GlyphButton(Glyph.More, R.string.item_actions, enabled = !state.busy) { vm.actions(entry) }
             }
         }
     }

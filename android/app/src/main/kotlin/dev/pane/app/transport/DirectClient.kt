@@ -6,6 +6,11 @@ import dev.pane.app.netguard.DirectPathGuard
 import dev.pane.app.netguard.VerifiedPath
 import dev.pane.app.protocol.Wire
 import dev.pane.app.security.DeviceIdentity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -21,6 +26,19 @@ import javax.net.ssl.SSLPeerUnverifiedException
 import java.security.cert.X509Certificate
 
 internal class InvalidResponse(message: String) : IOException(message)
+
+/** Cancel the actual HTTP/2 stream even while the IO thread is blocked in execute(). */
+internal suspend fun <T> withCall(block: (MediaCall) -> T): T = withContext(Dispatchers.IO) {
+    suspendCancellableCoroutine { continuation ->
+        val call = MediaCall()
+        continuation.invokeOnCancellation { call.cancel() }
+        try {
+            continuation.resume(block(call))
+        } catch (e: Exception) {
+            continuation.resumeWithException(e)
+        }
+    }
+}
 
 class Reply internal constructor(val status: Int, val body: JsonElement?, val headers: Headers, val epoch: Long?)
 
@@ -178,6 +196,7 @@ internal class DirectClient(
                 val limit = when {
                     path == "/v1/media/thumbnail" -> 3L shl 20
                     path == "/v1/media/filmstrip" -> 7L shl 20
+                    path == "/v1/trash/list" -> 8L shl 20
                     path.startsWith("/v1/media/") || path == "/v1/files/download/chunk" -> 32L shl 20
                     else -> 2L shl 20
                 }

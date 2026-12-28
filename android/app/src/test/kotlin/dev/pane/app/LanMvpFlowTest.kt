@@ -11,7 +11,12 @@ import kotlinx.coroutines.runBlocking
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import android.content.ComponentName
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Intent
+import android.database.MatrixCursor
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.Build
 import android.os.Looper
 import androidx.lifecycle.viewModelScope
@@ -21,6 +26,10 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.room.Room
 import dev.pane.app.api.*
+import dev.pane.app.auth.AuthGate
+import dev.pane.app.auth.OperationType
+import dev.pane.app.auth.Policy
+import dev.pane.app.auth.Prompt
 import dev.pane.app.data.PaneDatabase
 import dev.pane.app.data.PaneRepository
 import dev.pane.app.lan.*
@@ -42,6 +51,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.Implementation
@@ -145,6 +155,176 @@ class LanMvpFlowTest {
             store.clear()
             server.close()
             db.close()
+        }
+    }
+
+    @Test fun selectedDocumentsWaitForUnlockAndUploadInOrderWithoutResettingScroll() = Fixture().use {
+        with(it) {
+            val provider = object : ContentProvider() {
+                override fun onCreate() = true
+                override fun getType(uri: Uri) = "application/octet-stream"
+                override fun insert(uri: Uri, values: ContentValues?) = error("Read only")
+                override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?) = 0
+                override fun delete(uri: Uri, selection: String?, args: Array<out String>?) = 0
+                override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
+                                   args: Array<out String>?, order: String?) =
+                    MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply { addRow(arrayOf(uri.lastPathSegment)) }
+            }
+            ShadowContentResolver.registerProviderInternal("documents", provider)
+            val documents = listOf("first.bin", "second.bin").map { name ->
+                Uri.parse("content://documents/$name").also {
+                    shadowOf(app.contentResolver).registerInputStreamSupplier(it) { name.byteInputStream() }
+                }
+            }
+            server.serveMovie()
+            val normal = server.dispatcher
+            val destinations = mutableListOf<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target == "/v1/shares") return MockResponse.Builder().body(
+                        """[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":true,"preview":false,"upload":true,"download":false,"organize":false,"recycle":false}]"""
+                    ).build()
+                    if (!request.target.startsWith("/v1/files/upload/")) return normal.dispatch(request)
+                    val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                    val payload = envelope.getAsJsonObject("payload")
+                    val result = when (payload.string("kind")) {
+                        "upload" -> {
+                            destinations.add(payload.getAsJsonObject("destination").string("relativePath"))
+                            """{"kind":"upload_ready","uploadId":"u${destinations.size}","verifiedBytes":"0"}"""
+                        }
+                        "upload_chunk" -> {
+                            val count = payload.string("dataBase64Url").decodeUrl().size
+                            """{"kind":"upload_ready","uploadId":"u${destinations.size}","verifiedBytes":"$count"}"""
+                        }
+                        else -> """{"kind":"record","binding":${payload["binding"]},"state":"succeeded"}"""
+                    }
+                    envelope.add("payload", Wire.parse(result.toByteArray()))
+                    return MockResponse.Builder().body(envelope.toString()).build()
+                }
+            }
+            launch()
+            vm.connect(saved, "")
+            await { watching }
+            main.idleFor(Duration.ofMillis(400))
+            await { !vm.state.busy }
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            val scroll = vm.state.scroll
+            scroll[ViewMode.GRID] = ScrollPosition(22, 31)
+            val before = server.requestCount
+            assertTrue(vm.prepareUpload())
+            vm.background()
+            vm.documentsPicked(documents)
+            main.idle()
+            assertEquals(before, server.requestCount)
+            vm.foreground()
+            await { !vm.state.busy }
+            assertEquals(vm.state.message?.resolve(app), UiMessage(R.string.uploaded), vm.state.message)
+            assertEquals(listOf("first.bin", "second.bin"), destinations)
+            assertSame(scroll, vm.state.scroll)
+            assertNull(vm.state.transfer)
+        }
+    }
+
+    @Test fun softTrashRequiresStrongApprovalPreservesBothScrollAnchorsAndRestores() = Fixture().use {
+        with(it) {
+            server.serveMovie()
+            val normal = server.dispatcher
+            val permissions = """[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":true,"stat":true,"preview":true,"upload":true,"download":true,"organize":true,"recycle":true}]"""
+            val tagged = """{"id":"trash-1","shareId":"videos","relativePath":"film.mp4","name":"film.mp4","isDirectory":false,"fileVersion":${fileVersion().canonical},"taggedByDevice":"${repo.identity.id}","taggedAt":"2026-12-28T01:02:03Z"}"""
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.target) {
+                    "/v1/shares" -> MockResponse.Builder().body(permissions).build()
+                    "/v1/trash/tag" -> MockResponse.Builder().body(tagged).build()
+                    "/v1/trash/list" -> MockResponse.Builder().body("[$tagged]").build()
+                    "/v1/trash/restore" -> MockResponse.Builder().code(204).build()
+                    else -> normal.dispatch(request)
+                }
+            }
+            launch()
+            vm.connect(saved, "")
+            await { watching }
+            main.idleFor(Duration.ofMillis(400))
+            await { !vm.state.busy }
+            val share = vm.state.shares.single()
+            assertEquals(Share("videos", true, true, true, true, true, true, true, true), share)
+            vm.open(share)
+            await { !vm.state.busy }
+            val scroll = vm.state.scroll
+            scroll[ViewMode.LIST] = ScrollPosition(13, 28)
+            scroll[ViewMode.GRID] = ScrollPosition(8, 35)
+            vm.refreshVisible()
+            await { !vm.state.busy }
+            assertSame(scroll, vm.state.scroll)
+            val file = vm.state.entries.single()
+            vm.actions(file)
+            vm.toggleFavorite(checkNotNull(vm.state.selection))
+            await { !vm.state.busy }
+            assertTrue(repo.isFavorite(saved.id, "videos", file.name))
+            val before = server.requestCount
+            var answer: ((Boolean) -> Unit)? = null
+            val gate = AuthGate(Prompt { target, policy, done ->
+                if (target == null) done(true) else {
+                    assertEquals(Policy.STRONG, policy)
+                    assertEquals(OperationType.DELETE_FILE, target.operationType)
+                    assertTrue(target.targetId.contains(file.name))
+                    answer = done
+                }
+            }, { 10L }, openPolicy = Policy.STRONG_OR_CREDENTIAL)
+            gate.unlock { assertTrue(it) }
+            for (confirm in listOf(false, true)) {
+                vm.actions(file)
+                vm.tagTrash(checkNotNull(vm.state.selection), gate)
+                assertEquals(before, server.requestCount)
+                checkNotNull(answer)(confirm)
+                answer = null
+                await { !vm.state.busy }
+                if (!confirm) {
+                    assertEquals(listOf(file), vm.state.entries)
+                    assertEquals(UiMessage(R.string.trash_auth_failed), vm.state.message)
+                }
+            }
+            assertEquals(before + 1, server.requestCount)
+            assertEquals(UiMessage(R.string.trashed), vm.state.message)
+            assertTrue(vm.state.cursorStale)
+            assertTrue(vm.state.entries.isEmpty())
+            assertEquals(ScrollPosition(13, 28), vm.state.scroll[ViewMode.LIST])
+            assertEquals(ScrollPosition(8, 35), vm.state.scroll[ViewMode.GRID])
+            vm.back()
+            vm.open(share)
+            assertSame(scroll, vm.state.scroll)
+            assertTrue(vm.state.entries.isEmpty())
+            vm.back()
+            vm.selectTab(HostTab.TRASH)
+            await { !vm.state.busy }
+            val item = vm.state.trash.single()
+            assertEquals(Instant.parse("2026-12-28T01:02:03Z"), item.taggedAt)
+            assertEquals(file.version, item.version)
+            vm.restoreTrash(item)
+            await { !vm.state.busy }
+            assertTrue(vm.state.trash.isEmpty())
+            assertEquals(UiMessage(R.string.restored), vm.state.message)
+            val requests = List(server.requestCount) { checkNotNull(server.takeRequest(3, TimeUnit.SECONDS)) }.drop(before)
+            assertEquals(listOf("/v1/trash/tag", "/v1/trash/list", "/v1/trash/restore"), requests.map { it.target })
+            assertEquals(listOf("POST", "GET", "POST"), requests.map { it.method })
+            val tag = Wire.parse(requests.first().body!!.toByteArray()).asJsonObject
+            tag.exactly("shareId", "relativePath", "fileVersion")
+            assertEquals("videos", tag.string("shareId"))
+            assertEquals("film.mp4", tag.string("relativePath"))
+            assertEquals(file.version.json(), tag["fileVersion"])
+            assertEquals("""{"id":"trash-1"}""", requests.last().body!!.toByteArray().decodeToString())
+            vm.selectTab(HostTab.SHARES)
+            vm.open(share)
+            await { !vm.state.busy }
+            assertSame(scroll, vm.state.scroll)
+            assertFalse(vm.state.cursorStale)
+            assertEquals(file, vm.state.entries.single())
+            vm.back()
+            vm.selectTab(HostTab.FAVORITES)
+            await { !vm.state.busy }
+            vm.unfavorite(vm.state.favorites.single())
+            await { !vm.state.busy }
+            assertTrue(vm.state.favorites.isEmpty())
         }
     }
 

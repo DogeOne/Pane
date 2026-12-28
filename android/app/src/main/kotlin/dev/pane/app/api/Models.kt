@@ -1,12 +1,43 @@
 package dev.pane.app.api
 
+import com.google.gson.JsonObject
 import dev.pane.app.protocol.FileVersion
+import dev.pane.app.protocol.deviceIdFormat
 import dev.pane.app.transport.MediaCall
 import java.io.IOException
 import java.time.Instant
 
 data class Diagnostics(val activeShares: Int, val mdns: Boolean)
-data class Share(val id: String, val browse: Boolean, val stat: Boolean, val preview: Boolean)
+data class Share(val id: String, val browse: Boolean, val stat: Boolean, val preview: Boolean,
+                 val search: Boolean = false, val upload: Boolean = false, val download: Boolean = false,
+                 val organize: Boolean = false, val recycle: Boolean = false)
+enum class Organize { MKDIR, RENAME, COPY, MOVE }
+
+private val reserved = Regex("CON|PRN|AUX|NUL|CONIN\\$|CONOUT\\$|(?:COM|LPT)[1-9¹²³]", RegexOption.IGNORE_CASE)
+fun validName(name: String) = name.length in 1..255 && name.last() !in ". " &&
+    name.none { it.isISOControl() || it in "/\\:*?\"<>|" } &&
+    !reserved.matches(name.substringBefore('.').trimEnd())
+
+data class SharePath(val shareId: String, val relativePath: String = "") {
+    init {
+        require(shareId.matches(deviceIdFormat))
+        require(relativePath.isEmpty() || relativePath.split('/').all(::validName))
+    }
+    fun child(name: String): SharePath {
+        require(validName(name))
+        return copy(relativePath = if (relativePath.isEmpty()) name else "$relativePath/$name")
+    }
+    val parent get() = copy(relativePath = relativePath.substringBeforeLast('/', ""))
+    internal fun json() = JsonObject().apply {
+        addProperty("shareId", shareId)
+        addProperty("relativePath", relativePath)
+    }
+}
+
+data class TrashItem(val id: String, val path: SharePath, val name: String, val directory: Boolean,
+                     val version: FileVersion, val taggedByDevice: String, val taggedAt: Instant)
+class DigestMismatch : IOException()
+class MutationFailure(val uncertain: Boolean) : IOException()
 data class Entry(val fileId: String, val version: FileVersion, val name: String,
                  val directory: Boolean, val expiresAt: Instant)
 data class Page(val entries: List<Entry>, val nextCursor: String?)

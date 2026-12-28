@@ -3,6 +3,7 @@ package dev.pane.app.data
 import android.content.Context
 import androidx.room.Room
 import com.google.gson.JsonObject
+import dev.pane.app.api.SharePath
 import dev.pane.app.auth.*
 import dev.pane.app.protocol.*
 import dev.pane.app.security.*
@@ -168,8 +169,28 @@ class PaneRepository internal constructor(
         time
     }
     @Synchronized fun save(value: FavoriteEntity) = active(value.hostId) { _, _ -> dao.save(value) }
-    fun favorites(host: String) = dao.favorites(host)
+    fun favorites(hostId: String) = dao.favorites(hostId)
+    fun isFavorite(hostId: String, shareId: String, relativePath: String) =
+        dao.isFavorite(hostId, shareId, relativePath)
+    @Synchronized fun toggleFavorite(hostId: String, shareId: String, relativePath: String, displayName: String) =
+        active(hostId) { _, _ ->
+            transaction {
+                val add = !isFavorite(hostId, shareId, relativePath)
+                if (add) dao.save(FavoriteEntity(hostId, shareId, relativePath, displayName, now()))
+                else dao.removeFavorites(hostId, shareId, relativePath)
+                add
+            }
+        }
     fun unfavorite(host: String, share: String, path: String) = dao.removeFavorites(host, share, path)
+    @Synchronized internal fun relocateFavorite(host: String, from: SharePath, to: SharePath) =
+        active(host) { _, _ ->
+            transaction {
+                if (isFavorite(host, from.shareId, from.relativePath)) {
+                    unfavorite(host, from.shareId, from.relativePath)
+                    dao.save(FavoriteEntity(host, to.shareId, to.relativePath, to.relativePath.substringAfterLast('/'), now()))
+                }
+            }
+        }
     @Synchronized fun save(value: PlaybackProgressEntity) = active(value.hostId) { _, _ ->
         require(value.positionMs in 0..value.durationMs)
         dao.save(value)
@@ -182,6 +203,11 @@ class PaneRepository internal constructor(
     fun cursor(host: String) = dao.cursor(host)
 
     data class Reservation(val entry: IdempotencyLedgerEntity, val first: Boolean)
+
+    internal fun reserveFile(host: String, op: String, target: JsonObject, arguments: JsonObject) =
+        reserve(host, java.util.UUID.randomUUID().toString(), op, target, arguments, now(), 300).also {
+            check(it.first)
+        }.entry
 
     /** Keep expired bindings as tombstones. A retry never claims a second execution. */
     @Synchronized fun reserve(host: String, key: String, op: String, target: JsonObject, arguments: JsonObject,
