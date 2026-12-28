@@ -319,6 +319,17 @@
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/netguard/... ./internal/store/... ./internal/server/... ./internal/admin/... ./internal/desktop/... ./cmd/panectl/..."`
 
 - [x] **T25｜手机端外网直连与双通道无缝切换（自动学习 PC 外网地址、LAN→WAN 自动回退、5G/外网 Wi-Fi 直连守卫、自定义 DDNS 与路径诊断标识）**（已合并 `6a26895`）
+
+- [ ] **T26｜手机端首页 UI 精修与实用安全策略（默认允许截屏、免每次启动指纹锁、设置底栏与现代卡片式首页）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 重构手机端首页（`Computers` / 入口页）视觉与信息层级：精简顶栏（`Pane` 标识 + 紧凑通道徽章 + 右上角「配对 `+`」与「设置 `⚙`」按钮，去掉顶部冗余同步时间与大段技术提示）；已配对电脑卡片置顶为核心首屏（电脑图标、状态/外网就绪徽章、一键连接主按钮、`⋮` 溢出菜单收纳外网地址与撤权），已连接时置顶显示快捷「进入文件与影音」卡片；「查找局域网电脑 / 手动输入地址」折叠收纳在电脑列表下方，空态提供居中欢迎引导卡片。
+    - 优化手机端安全策略默认体验并在「设置」`ModalBottomSheet` 中提供直观开关：
+      - **默认允许截屏**（移除启动强制 `FLAG_SECURE`），提供「防截屏保护」开关按需实时切换；
+      - **默认关闭启动应用锁**（打开或切回前台直进首页，不再每次强弹指纹；同时在设置中可选 `关闭 / 5 分钟 / 30 分钟 / 每次离开` 应用锁，并美化开启后的居中锁屏页），保留业务 mTLS 公钥固定与敏感操作验证能力；
+      - 将「自动连接」与「轮换本机密钥」收纳进设置底栏。双语资源全覆盖，零新增外部依赖与 Room 架构变更。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 保持配对与 mDNS 严格仅局域网（`Endpoint.parse` 不变）；新增 `RemoteEndpoint`（支持 `[IPv6]:port`、`IPv4:port`、`域名/DDNS:port`）与按设备 `SharedPreferences` 持久化的外网地址缓存（在家连上电脑时自动从 `/v1/diagnostics` 同步保存 PC 最新的公网 IPv6、自定义 DDNS 和组网地址，也支持在手机端手动编辑外网地址）。
