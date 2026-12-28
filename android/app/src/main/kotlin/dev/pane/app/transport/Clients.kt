@@ -85,6 +85,15 @@ class BusinessClient internal constructor(
     fun diagnostics() = client.execute("GET", "/v1/diagnostics", null)
     fun shares() = client.execute("GET", "/v1/shares", null)
     fun listTrash() = client.execute("GET", "/v1/trash/list", null)
+    fun agentsOverview(call: MediaCall? = null) =
+        client.execute("GET", "/v1/agents/overview", null, mediaCall = call)
+
+    fun agentSession(sessionId: String, call: MediaCall? = null): Reply {
+        require(sessionId.matches(deviceIdFormat))
+        return client.execute("GET", "/v1/agents/session", null,
+            query = mapOf("sessionId" to sessionId), mediaCall = call)
+    }
+
     val mediaRevision get() = client.mediaRevision
     fun requireActive() = client.requireActive()
 
@@ -110,13 +119,36 @@ class BusinessClient internal constructor(
             "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/download/chunk",
             "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
             "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
-            "media/thumbnail", "media/filmstrip", "media/subtitle", "events/catch-up", "trash/tag", "trash/restore"))
+            "media/thumbnail", "media/filmstrip", "media/subtitle", "events/catch-up", "trash/tag", "trash/restore",
+            "agents/session/create", "agents/session/send", "agents/session/interrupt", "agents/approval/decide"))
+        if (route == "agents/approval/decide") {
+            // Enforce consent even for callers of the raw route. Send exactly the snapshot we checked.
+            val snapshot = value.deepCopy()
+            snapshot.exactly("approvalId", "decision", "idempotencyKey")
+            val target = approvalTarget(snapshot.string("approvalId"))
+            when (snapshot.string("decision")) {
+                "approve" -> check(gate != null && token != null && gate.consume(token, target))
+                "reject" -> Unit
+                else -> throw IllegalArgumentException()
+            }
+            return client.execute("POST", "/v1/$route", snapshot, mediaCall = call)
+        }
         if (route == "trash/tag") {
             val snapshot = value.deepCopy()
             check(gate != null && token != null && gate.consume(token, trashTarget(snapshot)))
             return client.execute("POST", "/v1/trash/tag", snapshot, mediaCall = call)
         }
         return client.execute("POST", "/v1/$route", value, query = query, mediaCall = call)
+    }
+
+    internal fun approvalTarget(approvalId: String): Target {
+        require(approvalId.matches(deviceIdFormat))
+        val binding = JsonObject().apply {
+            addProperty("hostId", hostId)
+            addProperty("approvalId", approvalId)
+            addProperty("decision", "approve")
+        }
+        return Target(OperationType.AGENT_APPROVAL, approvalId, Wire.canonical(binding).sha256().hex())
     }
 
     internal fun trashTarget(value: JsonObject): Target {

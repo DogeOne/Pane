@@ -40,6 +40,7 @@ class LocalizationTest {
             R.string.nearby_pc -> context.getString(id, 1, "abcd12")
             R.string.brightness -> context.getString(id, 75)
             R.string.volume -> context.getString(id, 3, 10)
+            R.string.agent_expires -> context.getString(id, 3, 5)
             R.string.trash_details -> context.getString(id, "10 MB", "12/28")
             R.string.hashing, R.string.committing, R.string.verifying -> context.getString(id, "2 MB")
             R.string.transfer_progress -> context.getString(id, 20, "2 MB", "10 MB")
@@ -130,7 +131,7 @@ class LocalizationTest {
         val en = localized(Locale.US)
         for (tag in listOf("zh", "zh-CN", "zh-Hans-CN")) {
             val zh = localized(Locale.forLanguageTag(tag))
-            assertEquals(listOf("共享目录", "收藏", "回收站"), HostTab.entries.map { zh.getString(it.label) })
+            assertEquals(listOf("共享目录", "收藏", "回收站", "智能体"), HostTab.entries.map { zh.getString(it.label) })
             assertEquals("下载到手机", zh.getString(R.string.download_file))
             assertEquals("确认移入回收站", zh.getString(OperationType.DELETE_FILE.promptTitle))
             assertTrue(zh.getString(R.string.trash_notice).contains("Pane Desktop"))
@@ -139,5 +140,22 @@ class LocalizationTest {
         assertEquals("20% · 2 MB of 10 MB", en.getString(R.string.transfer_progress, 20, "2 MB", "10 MB"))
         assertEquals("Move to Trash", en.getString(R.string.move_trash))
         assertTrue(en.getString(R.string.trash_notice).contains("Pane Desktop"))
+    }
+
+    @Test fun agentCenterUsesTheActiveLocaleForActionsStatusAndCountdown() {
+        val en = localized(Locale.US)
+        assertEquals("Agents", en.getString(HostTab.AGENTS.label))
+        assertEquals("Expires in 3:05", en.getString(R.string.agent_expires, 3, 5))
+        assertEquals("Read-only · Desktop", en.getString(R.string.agent_desktop))
+        assertEquals("Open Moonlight", en.getString(R.string.remote_open))
+        for (tag in listOf("zh", "zh-CN", "zh-Hans-CN")) {
+            val zh = localized(Locale.forLanguageTag(tag))
+            assertEquals("3:05 后过期", zh.getString(R.string.agent_expires, 3, 5))
+            assertEquals("只读 · 桌面会话", zh.getString(R.string.agent_desktop))
+            assertEquals("批准", zh.getString(R.string.agent_approve))
+            assertEquals("拒绝", zh.getString(R.string.agent_reject))
+            assertEquals("最近通知", zh.getString(R.string.agent_alerts))
+            assertEquals("打开 Moonlight", zh.getString(R.string.remote_open))
+        }
     }
 }

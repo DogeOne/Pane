@@ -38,13 +38,11 @@ import java.util.Date
 ).joinToString(" · ")
 
 @Composable internal fun HostTabs(vm: LanViewModel) {
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-        HostTab.entries.forEachIndexed { index, tab ->
-            SegmentedButton(vm.state.tab == tab, { vm.selectTab(tab) },
-                shape = SegmentedButtonDefaults.itemShape(index, HostTab.entries.size),
-                enabled = !vm.state.busy, icon = {}) {
-                Text(stringResource(tab.label), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+    PrimaryScrollableTabRow(selectedTabIndex = vm.state.tab.ordinal, edgePadding = 0.dp,
+        minTabWidth = 68.dp, containerColor = MaterialTheme.colorScheme.background) {
+        HostTab.entries.forEach { tab ->
+            Tab(selected = vm.state.tab == tab, onClick = { vm.selectTab(tab) }, enabled = !vm.state.busy,
+                text = { Text(stringResource(tab.label), maxLines = 1) })
         }
     }
 }

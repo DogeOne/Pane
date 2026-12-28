@@ -58,6 +58,10 @@ private val SortBy.labelRes get() = when (this) {
     val count = if (state.share == null) state.shares.size else state.entries.size
     if (state.share == null) {
         HostTabs(vm)
+        if (state.tab == HostTab.AGENTS) {
+            AgentCenter(vm, gate)
+            return
+        }
         if (state.tab != HostTab.SHARES) {
             SavedItems(vm)
             return

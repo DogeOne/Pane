@@ -12,16 +12,22 @@ import androidx.lifecycle.viewModelScope
 import dev.pane.app.R
 import dev.pane.app.api.*
 import dev.pane.app.auth.AuthGate
+import dev.pane.app.auth.OperationAuthToken
+import dev.pane.app.auth.OperationType
+import dev.pane.app.auth.Target
 import dev.pane.app.data.*
 import dev.pane.app.lan.*
 import dev.pane.app.netguard.AndroidPathMonitor
 import dev.pane.app.netguard.DirectPathState
 import dev.pane.app.netguard.MonitoredPath
 import dev.pane.app.player.*
+import dev.pane.app.protocol.hex
+import dev.pane.app.protocol.sha256
 import dev.pane.app.transport.*
 import kotlinx.coroutines.*
 import java.io.IOException
 import java.time.Instant
+import kotlin.coroutines.resume
 
 internal class LanViewModel @JvmOverloads constructor(
     private val app: Application,
@@ -75,6 +81,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private var api: PaneLanApi? = null
     private var pairing: PairingClient? = null
     private var action: Job? = null
+    private var agentPoll: Job? = null
     private var bound = false
     private var ready: PlaybackRequest? = null
     private var routeGeneration = 0L
@@ -114,6 +121,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private fun run(block: suspend (PaneRepository) -> Unit) {
         if (state.busy) return
+        agentPoll?.cancel()
         state = state.copy(busy = true, message = null)
         action = viewModelScope.launch {
             try {
@@ -124,42 +132,51 @@ internal class LanViewModel @JvmOverloads constructor(
                 throw e
             } catch (e: Exception) {
                 if (!isActive) return@launch
-                val route = monitor?.guard?.state
-                when {
-                    e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
-                    e is ExpiredInvite -> note(UiMessage(R.string.invite_expired))
-                    e is PairingDeniedException -> note(UiMessage(R.string.pairing_denied))
-                    e is MediaVersionMismatchException || (e is LanFailure && e.fileIdExpired) ->
-                        note(UiMessage(R.string.source_changed))
-                    e is MutationFailure -> note(UiMessage(if (e.uncertain) R.string.operation_uncertain else R.string.operation_failed))
-                    e is DigestMismatch || (e is LanFailure && e.code == "digest_mismatch") ->
-                        note(UiMessage(R.string.digest_mismatch))
-                    e is DocumentFailure -> note(UiMessage(R.string.document_unavailable))
-                    e is IllegalArgumentException && state.available && state.share != null -> note(UiMessage(R.string.invalid_name))
-                    e is IllegalArgumentException -> note(UiMessage(R.string.invalid_invite))
-                    e is LanFailure && e.denied -> {
-                        clearPreviews()
-                        folders.clear()
-                        mediaOrigin = null
-                        state = state.denied()
-                    }
-                    e is LanFailure && (e.status == 401 || e.status == 403) ->
-                        disconnect(Connection.UNVERIFIED, UiMessage(R.string.direct_unverified))
-                    route != null && route != DirectPathState.VERIFIED_LAN ->
-                        disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
-                    e is LanFailure -> note(UiMessage(R.string.request_failed, e.status))
-                    state.transfer != null -> note(UiMessage(R.string.transfer_failed))
-                    e is InvalidResponse -> note(UiMessage(R.string.operation_failed))
-                    else -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
-                }
+                handleFailure(e)
             } finally {
-                if (isActive) state = state.copy(busy = false, sas = null, transfer = null)
+                if (isActive) {
+                    state = state.copy(busy = false, sas = null, transfer = null)
+                    pollAgentSession()
+                }
             }
+        }
+    }
+
+    private fun handleFailure(e: Exception) {
+        val route = monitor?.guard?.state
+        when {
+            e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
+            e is ExpiredInvite -> note(UiMessage(R.string.invite_expired))
+            e is PairingDeniedException -> note(UiMessage(R.string.pairing_denied))
+            e is MediaVersionMismatchException || (e is LanFailure && e.fileIdExpired) ->
+                note(UiMessage(R.string.source_changed))
+            e is MutationFailure -> note(UiMessage(if (e.uncertain) R.string.operation_uncertain else R.string.operation_failed))
+            e is DigestMismatch || (e is LanFailure && e.code == "digest_mismatch") ->
+                note(UiMessage(R.string.digest_mismatch))
+            e is DocumentFailure -> note(UiMessage(R.string.document_unavailable))
+            e is IllegalArgumentException && state.available && state.share != null -> note(UiMessage(R.string.invalid_name))
+            e is IllegalArgumentException -> note(UiMessage(R.string.invalid_invite))
+            e is LanFailure && e.denied -> {
+                clearPreviews()
+                folders.clear()
+                mediaOrigin = null
+                state = state.denied()
+            }
+            e is LanFailure && (e.status == 401 || e.status == 403) ->
+                disconnect(Connection.UNVERIFIED, UiMessage(R.string.direct_unverified))
+            route != null && route != DirectPathState.VERIFIED_LAN ->
+                disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
+            e is LanFailure -> note(UiMessage(R.string.request_failed, e.status))
+            state.transfer != null -> note(UiMessage(R.string.transfer_failed))
+            e is InvalidResponse -> note(UiMessage(if (state.tab == HostTab.AGENTS)
+                R.string.agent_load_failed else R.string.operation_failed))
+            else -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
         }
     }
 
     private fun disconnect(reason: Connection, message: UiMessage?) {
         action?.cancel()
+        agentPoll?.cancel()
         routeGeneration++
         clearPreviews()
         folders.clear()
@@ -283,6 +300,7 @@ internal class LanViewModel @JvmOverloads constructor(
             scroll = if (state.screen == Screen.SHARES) state.scroll else ScrollMemory(),
             sortBy = preferredSort, sortOrder = preferredOrder, viewMode = preferredView)
         folders.save(state)
+        syncAlerts(client, repository)
     }
 
     fun showShares() {
@@ -296,11 +314,156 @@ internal class LanViewModel @JvmOverloads constructor(
         state = state.copy(tab = tab, message = null, trash = emptyList())
         when (tab) {
             HostTab.SHARES -> Unit
+            HostTab.AGENTS -> run { loadAgents(checkNotNull(api), it) }
             HostTab.FAVORITES -> run { reloadFavorites(it) }
             HostTab.TRASH -> run {
                 val client = checkNotNull(api)
                 val items = withContext(Dispatchers.IO) { client.listTrash() }
                 state = state.copy(trash = items)
+            }
+        }
+    }
+
+    private suspend fun syncAlerts(client: PaneLanApi, repository: PaneRepository) {
+        val alerts = try {
+            state.alerts.pull(client, repository, checkNotNull(host))
+        } catch (e: LanFailure) {
+            if (e.status == 401 || e.status == 403) throw e
+            state.alerts.copy(unavailable = true)
+        } catch (_: InvalidResponse) {
+            state.alerts.copy(unavailable = true)
+        }
+        state = state.copy(alerts = alerts)
+    }
+
+    private suspend fun loadAgents(client: PaneLanApi, repository: PaneRepository) {
+        syncAlerts(client, repository)
+        val overview = request { client.agentsOverview(it) }
+        state = state.copy(agents = overview, alerts = state.alerts.reconcile(overview.pendingApprovals))
+    }
+
+    private suspend fun loadAgentSession(client: PaneLanApi, id: String) {
+        val detail = request { client.agentSession(id, it) }
+        state = state.copy(screen = Screen.AGENT_SESSION, agentDetail = detail,
+            alerts = state.alerts.reconcile(detail.pendingApprovals, id))
+    }
+
+    fun openAgentSession(id: String) {
+        val client = api ?: return
+        if (!foreground || !state.agentsVisible) return
+        run { loadAgentSession(client, id) }
+    }
+
+    private fun refreshAgentSession() {
+        val client = api ?: return
+        val session = state.agentDetail?.session ?: return
+        run { loadAgentSession(client, session.sessionId) }
+    }
+
+    // Polls do not take the busy lock. User actions cancel even an in-flight HTTP/2 stream
+    // and only resume polling after their own authoritative detail refresh has completed.
+    private fun pollAgentSession() {
+        val client = api ?: return
+        val session = state.agentDetail?.session ?: return
+        if (!foreground || state.screen != Screen.AGENT_SESSION || !session.active) return
+        agentPoll = viewModelScope.launch {
+            while (state.agentDetail?.session?.active == true) {
+                delay(2_500)
+                try {
+                    loadAgentSession(client, session.sessionId)
+                } catch (e: Exception) {
+                    ensureActive()
+                    handleFailure(e)
+                    break
+                }
+            }
+        }
+    }
+
+    fun createAgentSession(provider: String, title: String, cwd: String, prompt: String) {
+        val client = api ?: return
+        if (!foreground || !state.agentsVisible || provider !in agentProviders || prompt.isBlank()) return
+        run {
+            val session = request { client.createAgentSession(provider, title.trim(), cwd.trim(), prompt, it) }
+            state = state.copy(screen = Screen.AGENT_SESSION, agentDetail = AgentDetail(session, emptyList(), emptyList()))
+            loadAgentSession(client, session.sessionId)
+        }
+    }
+
+    fun sendAgentMessage(message: String, sent: () -> Unit = {}) {
+        if (message.isBlank() || state.agentDetail?.session?.canSend != true) return
+        updateAgentSession { client, id ->
+            request { client.sendAgentMessage(id, message, it) }.also { sent() }
+        }
+    }
+
+    fun interruptAgentSession() {
+        if (state.agentDetail?.session?.status != "running") return
+        updateAgentSession { client, id -> request { client.interruptAgentSession(id, it) } }
+    }
+
+    private fun updateAgentSession(change: suspend (PaneLanApi, String) -> AgentSession) {
+        val client = api ?: return
+        val detail = state.agentDetail ?: return
+        if (!foreground || state.screen != Screen.AGENT_SESSION || !detail.session.writable) return
+        val id = detail.session.sessionId
+        run {
+            try {
+                val updated = change(client, id)
+                state = state.copy(agentDetail = detail.copy(session = updated))
+            } catch (e: LanFailure) {
+                if (e.status != 409) throw e
+                note(UiMessage(R.string.agent_session_changed))
+            }
+            loadAgentSession(client, id)
+        }
+    }
+
+    fun decideAgentApproval(item: AgentApproval, approve: Boolean, gate: AuthGate) {
+        val client = api ?: return
+        if (!foreground || item !in state.approvals || item.expiresAt <= Instant.now()) return
+        run { repository ->
+            val token = if (approve) {
+                suspendCancellableCoroutine<OperationAuthToken?> { result ->
+                    gate.authorize(client.approvalTarget(item.approvalId)) { result.resume(it) }
+                } ?: return@run note(UiMessage(R.string.verification_stopped))
+            } else null
+            if (!foreground || api !== client || item !in state.approvals) return@run
+            var closed = item.expiresAt <= Instant.now()
+            if (!closed) try {
+                request { client.decideAgentApproval(item.approvalId, if (approve) "approve" else "reject", gate, token, it) }
+            } catch (e: LanFailure) {
+                if (e.status != 409) throw e
+                closed = true
+            } catch (_: IllegalStateException) {
+                return@run note(UiMessage(R.string.verification_stopped))
+            }
+            // Remove the settled action immediately even if the follow-up read fails.
+            val remaining = state.approvals - item
+            state = state.copy(
+                agents = state.agents?.let { it.copy(pendingApprovals = it.pendingApprovals - item) },
+                agentDetail = state.agentDetail?.copy(pendingApprovals = remaining),
+                alerts = state.alerts.reconcile(remaining, item.sessionId))
+            if (state.agentsVisible) loadAgents(client, repository) else loadAgentSession(client, item.sessionId)
+            if (closed) note(UiMessage(R.string.agent_approval_closed))
+        }
+    }
+
+    fun openRemote(gate: AuthGate, launch: (RemoteDesktop) -> Unit) {
+        val client = api ?: return
+        val snapshot = state
+        val desktop = snapshot.agents?.remoteDesktop ?: return
+        if (!foreground || !snapshot.agentsVisible || snapshot.busy || !desktop.canLaunch) return
+        val binding = checkNotNull(host) + "/" + desktop.moonlightUri
+        val target = Target(OperationType.REMOTE_CONTROL, desktop.hostAddress, binding.encodeToByteArray().sha256().hex())
+        gate.authorize(target) { token ->
+            if (!foreground || api !== client || state !== snapshot) return@authorize
+            if (token == null || !gate.consume(token, target)) return@authorize note(UiMessage(R.string.verification_stopped))
+            try {
+                client.requireActive()
+                launch(desktop)
+            } catch (e: IOException) {
+                handleFailure(e)
             }
         }
     }
@@ -459,6 +622,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun refreshVisible() {
         when {
+            state.screen == Screen.AGENT_SESSION -> refreshAgentSession()
             state.share != null -> run { reloadFolder(it) }
             state.tab != HostTab.SHARES -> selectTab(state.tab)
             else -> refresh()
@@ -848,12 +1012,17 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun back() {
         ready = null
+        agentPoll?.cancel()
         if (state.transfer != null) return cancelTransfer()
         if (state.busy && state.screen != Screen.PAIR) {
             action?.cancel()
             state = state.copy(busy = false)
         }
         when (state.screen) {
+            Screen.AGENT_SESSION -> {
+                state = state.copy(screen = Screen.SHARES, agentDetail = null)
+                selectTab(HostTab.AGENTS)
+            }
             Screen.PLAYER -> playback?.finish()
             Screen.IMAGE -> returnFromMedia()
             Screen.FOLDER -> if (state.query != null) {
@@ -871,16 +1040,20 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun foreground() {
         foreground = true
+        if (state.screen == Screen.AGENT_SESSION) refreshAgentSession()
+        else if (state.agentsVisible) selectTab(HostTab.AGENTS)
         picked?.let(::documentsPicked)
     }
 
     fun background() {
         foreground = false
+        agentPoll?.cancel()
         clearPreviews()
         ready = null
         if (state.transfer != null) cancelTransfer()
         // A pending stat/probe must not start a new movie after the gate has closed.
-        if ((state.screen == Screen.FOLDER || state.screen == Screen.SHARES) && state.busy) {
+        if ((state.screen == Screen.FOLDER || state.screen == Screen.SHARES ||
+                state.screen == Screen.AGENT_SESSION) && state.busy) {
             action?.cancel()
             state = state.copy(busy = false)
         }

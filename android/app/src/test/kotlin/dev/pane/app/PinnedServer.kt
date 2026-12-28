@@ -109,6 +109,8 @@ internal fun MockWebServer.serveMovie(version: FileVersion = fileVersion(), stat
             val result = MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", "1")
             return when (request.target.substringBefore('?')) {
                 "/v1/diagnostics" -> result.body("""{"activeShares":1,"mdns":true}""").build()
+                "/v1/events/catch-up" -> result.code(204).addHeader("Pane-Latest-Seq", "0")
+                    .addHeader("Pane-History-Incomplete", "false").build()
                 "/v1/playback/progress" -> result.code(if (request.method == "PUT") 204 else 404).build()
                 "/v1/shares" -> result.body("""[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":$stat,"preview":true,"download":false,"upload":false,"organize":false,"recycle":false}]""").build()
                 "/v1/media/probe" -> result.body("""{"durationMs":1234,"bitrate":321,"container":"mov","tracks":[{"index":0,"codec_type":"video","codec_name":"h264"}]}""").build()

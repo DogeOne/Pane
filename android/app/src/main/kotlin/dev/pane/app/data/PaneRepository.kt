@@ -201,6 +201,8 @@ class PaneRepository internal constructor(
         dao.save(value)
     }
     fun cursor(host: String) = dao.cursor(host)
+    fun acknowledgeEvents(host: String, lastAckSeq: Long, historyIncomplete: Boolean) =
+        save(SyncCursorEntity(host, lastAckSeq, now(), historyIncomplete))
 
     data class Reservation(val entry: IdempotencyLedgerEntity, val first: Boolean)
 

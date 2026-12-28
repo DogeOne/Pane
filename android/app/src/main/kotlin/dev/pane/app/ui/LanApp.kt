@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
@@ -49,7 +50,15 @@ import java.util.Date
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
         val folder = state.screen == Screen.FOLDER && state.share != null && state.available
-        if (folder) {
+        val session = state.screen == Screen.AGENT_SESSION
+        if (session) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                GlyphButton(Glyph.Back, R.string.back, click = vm::back)
+                Text(state.agentDetail?.session?.title ?: stringResource(state.screen.title), Modifier.weight(1f),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleLarge)
+                ConnectionBadge(state)
+            }
+        } else if (folder) {
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 GlyphButton(Glyph.Back, R.string.back, click = vm::back)
                 Box(Modifier.weight(1f)) { Breadcrumbs(state, vm) }
@@ -65,7 +74,7 @@ import java.util.Date
             ConnectionBadge(state, Modifier.align(Alignment.CenterVertically))
         }
         if (state.busy && state.transfer == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (!folder) {
+        if (!folder && !session && !state.agentsVisible) {
             val lastSync = state.lastSyncUtc?.let {
                 DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, LocalConfiguration.current.locales[0])
                     .format(Date.from(Instant.ofEpochSecond(it)))
@@ -81,6 +90,7 @@ import java.util.Date
         when (state.screen) {
             Screen.COMPUTERS -> Computers(vm, activity)
             Screen.PAIR -> PairComputer(vm, activity)
+            Screen.AGENT_SESSION -> AgentSessionScreen(vm, gate)
             else -> Browser(vm, gate, activity::pickDocument)
         }
     }
