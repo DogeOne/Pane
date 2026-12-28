@@ -34,11 +34,12 @@ internal data class Evidence(
     val lanInterface: Boolean = false,
     val local: List<Prefix> = emptyList(),
     val routes: List<Route> = emptyList(),
+    val networkHandle: Long? = null,
     // null means no independent observation was possible.
     val proxy: Boolean? = null, val vpn: Boolean? = null, val redirect: Boolean? = null
 )
 
-internal class VerifiedPath(val peer: Endpoint, val local: InetAddress, val grant: LanGrant) {
+internal class VerifiedPath(val peer: Endpoint, val local: InetAddress, val grant: LanGrant, val networkHandle: Long?) {
     val evidence = "interfaces,routes,no-proxy,no-redirect"
 }
 
@@ -88,7 +89,8 @@ class DirectPathGuard internal constructor(
     }
 
     private fun evaluate(ticket: Long, facts: Evidence) {
-        val grant = permission.grant(peer) ?: return finish(ticket, DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
+        val grant = permission.grantForPath(peer, facts.networkHandle)
+            ?: return finish(ticket, DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
         if (!facts.online) return finish(ticket, DirectPathState.OFFLINE)
         val risks = listOf(facts.proxy, facts.vpn, facts.redirect)
         if (true in risks) return finish(ticket, DirectPathState.PAUSED_PROXY_OR_REDIRECT_RISK)
@@ -105,13 +107,14 @@ class DirectPathGuard internal constructor(
             source == null || matching.any { !it.onLink }) {
             return finish(ticket, DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE)
         }
-        finish(ticket, DirectPathState.VERIFIED_LAN, VerifiedPath(peer, source.address, grant))
+        finish(ticket, DirectPathState.VERIFIED_LAN, VerifiedPath(peer, source.address, grant, facts.networkHandle))
     }
 
     internal fun requirePath(expected: VerifiedPath? = null): VerifiedPath {
         val observed = path
         if (observed == null || (expected != null && expected !== observed) ||
-            permission.grant(peer) != observed.grant || state != DirectPathState.VERIFIED_LAN || observed !== path) {
+            permission.grantForPath(peer, observed.networkHandle) != observed.grant ||
+            state != DirectPathState.VERIFIED_LAN || observed !== path) {
             throw IOException("Direct LAN paused")
         }
         return observed

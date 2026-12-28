@@ -87,7 +87,7 @@ class AndroidDiscovery(
     }
 
     private fun failure(code: Int) {
-        stop()
+        endRegistration()
         if (code == NsdManager.FAILURE_PERMISSION_DENIED) permission.revoked()
         failed()
     }
@@ -99,39 +99,56 @@ class AndroidDiscovery(
             runCatching { DiscoveryHint.parse(service.serviceType, it, service.port, service.attributes) }.getOrNull()
         }
         if (hint != null) {
-            if (picker) permission.picked(hint)
+            if (picker && Build.VERSION.SDK_INT >= 34) permission.picked(hint, service.network?.networkHandle)
             found(hint)
         } else if (picker) failure(-1)
     }
 
     @RequiresApi(37)
     fun pick() {
+        val callback = beginPicker()
+        try {
+            val request = DiscoveryRequest.Builder(PANE_NSD.trimEnd('.')).setFlags(DiscoveryRequest.FLAG_SHOW_PICKER).build()
+            manager.registerServiceInfoCallback(request, main, callback)
+        } catch (_: SecurityException) { failure(NsdManager.FAILURE_PERMISSION_DENIED) }
+        catch (_: RuntimeException) { failure(-1) }
+    }
+
+    @RequiresApi(34)
+    internal fun beginPicker(): NsdManager.ServiceInfoCallback {
         stop()
         picking = true
         val ticket = generation
         val callback = object : NsdManager.ServiceInfoCallback {
             override fun onServiceUpdated(service: NsdServiceInfo) {
-                if (generation == ticket) deliver(service, true)
+                if (generation == ticket && picking) deliver(service, true)
             }
             override fun onServiceLost() { if (generation == ticket) stop() }
             override fun onServiceLost(service: NsdServiceInfo) = onServiceLost()
             override fun onServiceInfoCallbackRegistrationFailed(code: Int) { if (generation == ticket) failure(code) }
-            override fun onServiceInfoCallbackUnregistered() { if (generation == ticket) stop() }
+            override fun onServiceInfoCallbackUnregistered() {
+                if (generation != ticket) return
+                // FLAG_SHOW_PICKER completes registration after returning a service. The grant
+                // outlives that registration and remains scoped to the selected network.
+                stopRegistration = null
+                picking = false
+            }
         }
         stopRegistration = { manager.unregisterServiceInfoCallback(callback) }
-        try {
-            val request = DiscoveryRequest.Builder(PANE_NSD.trimEnd('.')).setFlags(DiscoveryRequest.FLAG_SHOW_PICKER).build()
-            manager.registerServiceInfoCallback(request, main, callback)
-        } catch (_: RuntimeException) { failure(-1) }
+        return callback
     }
 
-    fun stop() {
+    private fun endRegistration() {
         generation++
         val unregister = stopRegistration
         stopRegistration = null
         picking = false
-        if (permission.state == LanPermission.SYSTEM_PICKER_GRANTED) permission.revoked()
         runCatching { unregister?.invoke() }
+    }
+
+    fun stop() {
+        endRegistration()
+        if (permission.state == LanPermission.SYSTEM_PICKER_GRANTED) permission.revoked()
     }
 
     override fun close() {

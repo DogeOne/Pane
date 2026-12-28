@@ -54,27 +54,35 @@ internal class PairingExchange(
         invite["lanHints"]?.asJsonArray?.let { hints ->
             require(hints.size() > 0 && hints.all { it is JsonPrimitive && it.isString && it.asString.isNotBlank() })
         }
-        checkExpiry(this.invite)
+        checkExpiry(this.invite, now())
     }
 
-    private fun checkExpiry(value: JsonObject) {
+    private fun checkExpiry(value: JsonObject, at: Instant): Instant {
         val text = value.string("expiresAt")
-        require(text.endsWith('Z') && now() < Instant.parse(text))
+        require(text.endsWith('Z'))
+        val expiry = Instant.parse(text)
+        // paned MaxLifetime (five minutes) plus the 30-second clock allowance.
+        require(expiry > at && expiry <= at.plusSeconds(330))
+        return expiry
     }
 
     fun respond(value: JsonObject, signature: String): JsonObject {
         check(challenge == null)
-        checkExpiry(invite)
+        val at = now()
+        val inviteExpiry = checkExpiry(invite, at)
         value.exactly("kind", "hostDeviceId", "phoneDeviceId", "hostIdentityKey", "phoneIdentityKey",
             "inviteDigest", "hostNonce", "phoneNonce", "expiresAt")
-        checkExpiry(value)
+        require(checkExpiry(value, at) <= inviteExpiry)
         require(value.string("kind") == "challenge" && value.string("hostDeviceId").matches(deviceIdFormat))
+        require(value.string("hostDeviceId") != phone.id)
         require(value.string("phoneDeviceId") == phone.id && value.string("phoneIdentityKey") == phone.spki.base64Url())
         require(value.string("phoneNonce") == phoneNonce)
         require(value.string("inviteDigest") == Wire.canonical(invite).sha256().hex())
         val hostKey = value.string("hostIdentityKey").decodeUrl()
         require(hostKey.sha256().hex() == pin)
-        value.string("hostNonce").decodeUrl(32)
+        val hostNonce = value.string("hostNonce")
+        require(hostNonce != phoneNonce)
+        hostNonce.decodeUrl(32)
         DeviceIdentity.verify(hostKey, Pairing.proof("host", value), signature.decodeUrl(64))
         val response = JsonObject().apply {
             addProperty("kind", "response")
@@ -93,7 +101,9 @@ internal class PairingExchange(
         val verified = checkNotNull(challenge)
         check(!finished)
         finished = true
-        checkExpiry(verified)
+        val at = now()
+        val inviteExpiry = checkExpiry(invite, at)
+        require(checkExpiry(verified, at) <= inviteExpiry)
         confirmation.exactly("kind", "transcriptDigest", "sas", "sasMatched", "hostConfirmed")
         require(confirmation.string("kind") == "sas_confirmation" && confirmation.string("sas") == sas)
         require(confirmation.string("transcriptDigest") == digest.hex())

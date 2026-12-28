@@ -209,6 +209,27 @@ class TransportTest {
         }
     }
 
+    @Test fun errorStatusSurvivesEmptyOrNonJsonBodies() {
+        start()
+        client().use { client ->
+            for ((status, text) in listOf(400 to "", 403 to "Forbidden\n", 413 to "", 429 to "Busy", 204 to "")) {
+                server.enqueue(MockResponse.Builder().code(status).body(text).build())
+                val reply = client.fetch()
+                assertEquals(status, reply.status)
+                assertNull(reply.body)
+            }
+            server.enqueue(MockResponse.Builder().code(409).body("""{"code":"idempotency_conflict"}""").build())
+            val conflict = client.fetch()
+            assertEquals(409, conflict.status)
+            assertEquals("idempotency_conflict", conflict.body!!.asJsonObject.string("code"))
+            for (bad in listOf("", "Forbidden", """{"code":1,"code":2}""")) {
+                server.enqueue(MockResponse.Builder().code(200).body(bad).build())
+                val error = assertThrows(IOException::class.java) { client.fetch() }
+                assertEquals("Invalid response JSON", error.message)
+            }
+        }
+    }
+
     @Test fun cancellationClosesActiveStreamsAndPreventsReuse() {
         start()
         val pool = Executors.newSingleThreadExecutor()

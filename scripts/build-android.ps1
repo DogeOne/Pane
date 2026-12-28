@@ -18,7 +18,7 @@ foreach ($file in @(
 $previous = @{}
 Push-Location $project
 try {
-    foreach ($name in 'JAVA_HOME','PATH','ANDROID_HOME','ANDROID_SDK_ROOT','GRADLE_USER_HOME','ANDROID_USER_HOME','JAVA_TOOL_OPTIONS','TEMP','TMP') {
+    foreach ($name in 'JAVA_HOME','PATH','ANDROID_HOME','ANDROID_SDK_ROOT','GRADLE_USER_HOME','ANDROID_USER_HOME','JAVA_TOOL_OPTIONS','GRADLE_OPTS','TEMP','TMP') {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
     }
     $env:JAVA_HOME = $jdk
@@ -32,9 +32,20 @@ try {
         New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
     }
     $env:TMP = $env:TEMP
-    $env:JAVA_TOOL_OPTIONS = $env:JAVA_TOOL_OPTIONS + ' "-Djava.io.tmpdir=' + $env:TEMP + '"'
-    & .\gradlew.bat --no-daemon @tasks
+    # Keep other JVM flags. Pass one temp override to the wrapper, and let child JVMs inherit TEMP/TMP.
+    $tempOption = '(?<!\S)(?:"-Djava\.io\.tmpdir=[^"]*"|-Djava\.io\.tmpdir=(?:"[^"]*"|\S*))(?=\s|$)'
+    $env:JAVA_TOOL_OPTIONS = ($env:JAVA_TOOL_OPTIONS -creplace $tempOption, '').Trim()
+    $env:GRADLE_OPTS = ($env:GRADLE_OPTS -creplace $tempOption, '').Trim() + ' "-Djava.io.tmpdir=' + $env:TEMP + '"'
+
+    # Windows PowerShell represents redirected JVM stderr (including startup notices) as ErrorRecords.
+    # Forward the text and use the actual native exit status for success/failure.
+    $ErrorActionPreference = 'Continue'
+    & .\gradlew.bat --no-daemon @tasks 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message }
+        else { $_ }
+    }
     $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
 } finally {
     Pop-Location
     foreach ($name in $previous.Keys) {

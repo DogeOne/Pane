@@ -1,10 +1,18 @@
 package dev.pane.app
 
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import dev.pane.app.lan.*
 import dev.pane.app.netguard.*
 import dev.pane.app.netguard.DirectPathState.*
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+import org.robolectric.shadows.ShadowNetwork
 import java.io.IOException
 import java.net.InetAddress
 
@@ -14,6 +22,9 @@ internal fun verifiedEvidence(local: String = "192.168.4.7", bits: Int = 24): Ev
         proxy = false, vpn = false, redirect = false)
 }
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], manifest = Config.NONE)
+@ConscryptMode(ConscryptMode.Mode.OFF)
 class LanTest {
     private val text = "192.168.4.8:44771"
     private val peer = Endpoint.parse(text)
@@ -76,6 +87,79 @@ class LanTest {
         for (bad in listOf("example.com:1", "1.2.3.4:80", "127.0.0.1:8", "10.0.0.2:65536",
             "10.0.0.2:0", "10.0.0.09:1", "0.0.0.0:80", "[::1]:4", "10.1.1.1:8/path")) {
             assertThrows(Exception::class.java) { Endpoint.parse(bad) }
+        }
+    }
+
+    @Test fun acceptsAndroidResolvedAndAdvertisedPaneTypes() {
+        for (type in listOf("._pane._tcp", "_pane._tcp.", "_pane._tcp.local.")) {
+            assertEquals(peer, DiscoveryHint.parse(type, peer.address, peer.port, validTxt).business)
+        }
+        for (type in listOf("._other._tcp", "_pane._udp.", "_pane._tcp.example.")) {
+            assertThrows(IllegalArgumentException::class.java) { DiscoveryHint.parse(type, peer.address, peer.port, validTxt) }
+        }
+    }
+
+    private fun pickerService() = NsdServiceInfo().apply {
+        serviceType = "._pane._tcp"
+        hostAddresses = listOf(peer.address)
+        port = peer.port
+        network = ShadowNetwork.newInstance(42)
+        validTxt.forEach { (k, v) -> setAttribute(k, v.decodeToString()) }
+    }
+
+    @Test fun pickerUnregisterRetainsGrantUntilServiceLoss() {
+        val service = pickerService()
+        val network = checkNotNull(service.network)
+        val found = mutableListOf<DiscoveryHint>()
+        AndroidDiscovery(RuntimeEnvironment.getApplication(), permission, { found.add(it) }, { fail() }).use { nsd ->
+            val callback = nsd.beginPicker()
+            callback.onServiceUpdated(service)
+            callback.onServiceInfoCallbackUnregistered()
+            assertEquals(LanPermission.SYSTEM_PICKER_GRANTED, permission.state)
+            assertEquals(LanGrant.PICKER, permission.grantForPath(found.single().pairing, network.networkHandle))
+            assertEquals(LanGrant.PICKER, permission.grantForPath(peer, network.networkHandle))
+            assertNull(permission.grantForPath(peer, ShadowNetwork.newInstance(43).networkHandle))
+            callback.onServiceLost()
+            assertEquals(LanPermission.REVOKED_AT_RUNTIME, permission.state)
+            assertNull(permission.grant(peer))
+        }
+    }
+
+    @Test fun onlyPermissionDenialRevokesASelectionOnRegistrationFailure() {
+        var failures = 0
+        AndroidDiscovery(RuntimeEnvironment.getApplication(), permission, {}, { failures++ }).use { nsd ->
+            val callback = nsd.beginPicker()
+            callback.onServiceUpdated(pickerService())
+            callback.onServiceInfoCallbackRegistrationFailed(NsdManager.FAILURE_INTERNAL_ERROR)
+            assertEquals(LanPermission.SYSTEM_PICKER_GRANTED, permission.state)
+            nsd.stop()
+            assertNull(permission.grant(peer))
+            val next = nsd.beginPicker()
+            next.onServiceUpdated(pickerService())
+            next.onServiceInfoCallbackRegistrationFailed(NsdManager.FAILURE_PERMISSION_DENIED)
+            assertEquals(LanPermission.REVOKED_AT_RUNTIME, permission.state)
+            assertEquals(2, failures)
+        }
+    }
+
+    @Test fun sameSubnetCannotTransferPickerGrantToAnotherNetwork() {
+        val hint = DiscoveryHint.parse("_pane._tcp.", peer.address, peer.port, validTxt)
+        permission.picked(hint, 42L)
+        DirectPathGuard(peer, permission).use { guard ->
+            val first = verifiedEvidence().copy(networkHandle = 42L)
+            guard.changed { first }
+            assertEquals(LanGrant.PICKER, guard.requirePath().grant)
+            guard.changed { first.copy(networkHandle = 43L) }
+            assertEquals(PAUSED_LAN_PERMISSION_MISSING, guard.state)
+            assertThrows(IOException::class.java) { guard.requirePath() }
+            guard.changed { first.copy(networkHandle = null) }
+            assertThrows(IOException::class.java) { guard.requirePath() }
+            permission.networkLost(43L)
+            guard.changed { first }
+            assertEquals(VERIFIED_LAN, guard.state)
+            permission.networkLost(42L)
+            assertEquals(LanPermission.REVOKED_AT_RUNTIME, permission.state)
+            assertThrows(IOException::class.java) { guard.requirePath() }
         }
     }
 

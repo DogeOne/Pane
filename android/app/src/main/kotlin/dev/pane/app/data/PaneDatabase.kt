@@ -50,7 +50,7 @@ data class SyncCursorEntity(
 @Dao
 internal interface StateDao {
     @Query("SELECT * FROM IdentityEntity WHERE slot=1") fun identity(): IdentityEntity?
-    @Insert fun insert(value: IdentityEntity)
+    @Upsert fun save(value: IdentityEntity)
     @Query("SELECT * FROM PairedHostEntity WHERE hostId=:host") fun host(host: String): PairedHostEntity?
     @Query("SELECT * FROM PairedHostEntity ORDER BY displayName") fun hosts(): List<PairedHostEntity>
     @Upsert fun save(value: PairedHostEntity)

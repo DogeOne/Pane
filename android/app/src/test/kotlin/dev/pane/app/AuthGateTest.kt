@@ -1,10 +1,27 @@
 package dev.pane.app
 
+import android.hardware.biometrics.BiometricManager
+import android.os.Looper
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import dev.pane.app.auth.*
 import dev.pane.app.auth.Target
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+import org.robolectric.annotation.LooperMode
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowBiometricManager
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], manifest = Config.NONE)
+@ConscryptMode(ConscryptMode.Mode.OFF)
+@LooperMode(LooperMode.Mode.PAUSED)
 class AuthGateTest {
     private var now = 1000L
     private var accepted = true
@@ -72,5 +89,48 @@ class AuthGateTest {
         replies[2](false)
         replies[2](true)
         assertEquals(listOf(Policy.STRONG_OR_CREDENTIAL, Policy.STRONG_OR_CREDENTIAL, Policy.STRONG), policies)
+    }
+
+    @Test fun queuedAndroidSuccessCannotFulfillAnotherTargetAfterCancel() {
+        Robolectric.buildActivity(FragmentActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            Shadow.extract<ShadowBiometricManager>(activity.getSystemService(BiometricManager::class.java)).apply {
+                setCanAuthenticate(true)
+                setAuthenticatorType(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            }
+            val android = AndroidPrompt(activity)
+            val gate = AuthGate(Prompt { value, policy, result ->
+                if (value == null) result(true) else android.authenticate(value, policy, result)
+            }, { now })
+            gate.unlock { assertTrue(it) }
+
+            // Exercise AndroidX's actual executor, leaving its success runnable on the main looper.
+            fun queueSuccess() {
+                val manager = activity.supportFragmentManager
+                manager.executePendingTransactions()
+                val fragment = manager.fragments.single { it.javaClass.simpleName == "BiometricFragment" }
+                val type = BiometricPrompt.AuthenticationResult::class.java
+                val result = type.declaredConstructors.single().apply { isAccessible = true }
+                    .newInstance(null, BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC)
+                fragment.javaClass.getDeclaredMethod("onAuthenticationSucceeded", type)
+                    .apply { isAccessible = true }.invoke(fragment, result)
+            }
+
+            val replies = mutableListOf<OperationAuthToken?>()
+            val other = target.copy(targetId = "other")
+            gate.authorize(target) { replies.add(it) }
+            queueSuccess()
+            assertTrue(replies.isEmpty())
+            android.cancel()
+            gate.authorize(other) { replies.add(it) }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(null, null), replies)
+
+            // Only a fresh user action after the old prompt drains can authorize B.
+            gate.authorize(other) { replies.add(it) }
+            queueSuccess()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(gate.consume(checkNotNull(replies.last()), other))
+        }
     }
 }

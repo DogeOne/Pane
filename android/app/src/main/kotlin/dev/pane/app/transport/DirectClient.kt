@@ -148,9 +148,13 @@ internal class DirectClient(
                 val limit = if (path.startsWith("/v1/media/") || path == "/v1/files/download/chunk") 32L shl 20 else 2L shl 20
                 val source = response.body.source()
                 if (response.body.contentLength() > limit || source.request(limit + 1)) throw IOException("Response too large")
-                val value = if (response.code == 204) null else {
+                val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
                     try { Wire.parse(source.readByteArray()) }
-                    catch (_: IllegalArgumentException) { throw IOException("Invalid response JSON") }
+                    catch (_: IllegalArgumentException) {
+                        if (response.isSuccessful) throw IOException("Invalid response JSON")
+                        // paned may send only a status or a plain-text denial. Never expose its text.
+                        null
+                    }
                 }
                 checkPath(verified)
                 val received = epoch(response.headers)

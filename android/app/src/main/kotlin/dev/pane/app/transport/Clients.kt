@@ -17,13 +17,15 @@ class PairingClient internal constructor(
     private val phone: DeviceIdentity,
     private val guard: DirectPathGuard,
     invite: JsonObject,
+    repository: PaneRepository? = null,
     private val save: (String, String, String, String, ByteArray) -> Unit
 ) : Closeable {
     constructor(repository: PaneRepository, guard: DirectPathGuard, invite: JsonObject) :
-        this(repository.identity, guard, invite, repository.enrollment())
+        this(repository.identity, guard, invite, repository, repository.enrollment())
 
     private val exchange = PairingExchange(invite, phone)
     private val client = DirectClient(guard, phone, exchange.pin)
+    private val registration = repository?.trackPairing(phone, client)
     private var started = false
 
     @Synchronized fun pair(displayName: String, displaySas: (String) -> Unit) {
@@ -59,7 +61,10 @@ class PairingClient internal constructor(
         return message.getAsJsonObject("payload") to reply.headers
     }
 
-    override fun close() = client.close()
+    override fun close() {
+        client.close()
+        registration?.close()
+    }
 }
 
 class BusinessClient private constructor(

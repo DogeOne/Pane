@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** Observe both the default route and other networks, including VPNs and offline Wi-Fi. */
 class AndroidPathMonitor(
-    private val context: Context, peer: Endpoint, permission: LocalNetworkPermissionController,
+    private val context: Context, peer: Endpoint, private val permission: LocalNetworkPermissionController,
     private val report: (DirectPathState) -> Unit = {}
 ) : Closeable {
     val guard = DirectPathGuard(peer, permission)
@@ -34,6 +34,7 @@ class AndroidPathMonitor(
         override fun onAvailable(network: Network) = changed()
         override fun onLost(network: Network) {
             blockedNetworks.remove(network)
+            permission.networkLost(network.networkHandle)
             changed()
         }
         override fun onLosing(network: Network, maxMsToLive: Int) = changed()
@@ -110,6 +111,7 @@ class AndroidPathMonitor(
                 caps.hasCapability(NET_CAPABILITY_NOT_VPN) && !caps.hasTransport(TRANSPORT_CELLULAR),
             local = link.linkAddresses.filter { it.address in localAddresses }.map { Prefix(it.address, it.prefixLength) },
             routes = routes,
+            networkHandle = active.networkHandle,
             proxy = proxy,
             vpn = snapshots.values.any { it.first.hasTransport(TRANSPORT_VPN) },
             redirect = snapshots.values.any { (c, l) ->

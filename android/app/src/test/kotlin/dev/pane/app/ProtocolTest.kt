@@ -83,11 +83,12 @@ class ProtocolTest {
             Pairing.derive(ByteArray(32) { it.toByte() }, digest).hex())
     }
 
-    @Test fun signedChallengeBindsQrRolesBothIdentitiesAndNonces() {
+    private class Transcript {
         val host = DeviceIdentity.generate()
         val phone = DeviceIdentity.generate()
-        val qr = invite(host)
-        val exchange = PairingExchange(qr, phone)
+        var now = Instant.parse("2026-12-28T00:00:00Z")
+        val qr = invite(host).apply { addProperty("expiresAt", now.plusSeconds(90).toString()) }
+        val exchange = PairingExchange(qr, phone) { now }
         val ephemeral = X25519PrivateKeyParameters(SecureRandom())
         val challenge = JsonObject().apply {
             addProperty("kind", "challenge")
@@ -100,6 +101,47 @@ class ProtocolTest {
             addProperty("phoneNonce", exchange.phoneNonce)
             add("expiresAt", qr["expiresAt"])
         }
+        fun respond(value: JsonObject = challenge): JsonObject =
+            exchange.respond(value, host.sign(Pairing.proof("host", value)).base64Url())
+
+        fun confirmation(digest: ByteArray) = JsonObject().apply {
+            addProperty("kind", "sas_confirmation")
+            addProperty("transcriptDigest", digest.hex())
+            addProperty("sas", Pairing.sas(digest))
+            addProperty("sasMatched", true)
+            addProperty("hostConfirmed", true)
+        }
+    }
+
+    @Test fun rejectsReflectedIdentitiesAndNoncesEvenWithValidProof() = with(Transcript()) {
+        for ((field, reflected) in listOf("hostDeviceId" to phone.id, "hostNonce" to exchange.phoneNonce)) {
+            val bad = challenge.deepCopy().apply { addProperty(field, reflected) }
+            assertThrows(IllegalArgumentException::class.java) { respond(bad) }
+        }
+    }
+
+    @Test fun boundsInviteAndChallengeLifetime() = with(Transcript()) {
+        val limit = now.plusSeconds(330)
+        val extended = qr.deepCopy().apply { addProperty("expiresAt", limit.toString()) }
+        PairingExchange(extended, phone) { now }
+        extended.addProperty("expiresAt", limit.plusNanos(1).toString())
+        assertThrows(IllegalArgumentException::class.java) { PairingExchange(extended, phone) { now } }
+        for (seconds in listOf(0L, 91L, 331L)) {
+            val bad = challenge.deepCopy().apply { addProperty("expiresAt", now.plusSeconds(seconds).toString()) }
+            assertThrows(IllegalArgumentException::class.java) { respond(bad) }
+        }
+    }
+
+    @Test fun expiryWhileWaitingForPcConfirmationNeverStoresKey() {
+        for (lifetime in listOf(45L, 90L)) with(Transcript()) {
+            challenge.addProperty("expiresAt", now.plusSeconds(lifetime).toString())
+            val approved = confirmation(Wire.canonical(respond()).sha256())
+            now = now.plusSeconds(lifetime)
+            assertThrows(IllegalArgumentException::class.java) { exchange.finish(approved) { _, _ -> fail() } }
+        }
+    }
+
+    @Test fun signedChallengeBindsQrRolesBothIdentitiesAndNonces(): Unit = with(Transcript()) {
         val proof = host.sign(Pairing.proof("host", challenge)).base64Url()
         assertThrows(Exception::class.java) { exchange.respond(challenge, host.sign(Pairing.proof("phone", challenge)).base64Url()) }
         for (field in listOf("phoneNonce", "inviteDigest", "phoneDeviceId", "hostIdentityKey", "unexpected")) {
@@ -112,13 +154,7 @@ class ProtocolTest {
         val digest = Wire.canonical(response).sha256()
         val shared = ByteArray(32)
         ephemeral.generateSecret(X25519PublicKeyParameters(exchange.phoneNonce.decodeUrl(), 0), shared, 0)
-        val confirmation = JsonObject().apply {
-            addProperty("kind", "sas_confirmation")
-            addProperty("transcriptDigest", digest.hex())
-            addProperty("sas", Pairing.sas(digest))
-            addProperty("sasMatched", true)
-            addProperty("hostConfirmed", true)
-        }
+        val confirmation = confirmation(digest)
         var stored = false
         exchange.finish(confirmation) { id, key ->
             assertEquals(host.id, id)
@@ -127,6 +163,6 @@ class ProtocolTest {
         }
         assertTrue(stored)
         assertThrows(IllegalStateException::class.java) { exchange.finish(confirmation) { _, _ -> fail() } }
-        assertThrows(IllegalArgumentException::class.java) { PairingExchange(qr, phone) { Instant.now().plusSeconds(100) } }
+        assertThrows(IllegalArgumentException::class.java) { PairingExchange(qr, phone) { now.plusSeconds(100) } }
     }
 }

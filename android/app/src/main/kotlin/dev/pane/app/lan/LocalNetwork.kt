@@ -55,7 +55,7 @@ class DiscoveryHint private constructor(
 
     companion object {
         fun parse(type: String, ip: InetAddress, port: Int, txt: Map<String, ByteArray>): DiscoveryHint {
-            require(type.trimEnd('.') in setOf("_pane._tcp", "_pane._tcp.local") && ip.isLanHint())
+            require(type.trim('.') in setOf("_pane._tcp", "_pane._tcp.local") && ip.isLanHint())
             fun field(key: String) = txt.getValue(key).decodeToString(throwOnInvalidSequence = true)
             require(field("v") == "1" && deviceIdFormat.matches(field("id")))
             require(field("fp").matches(Regex("[0-9a-f]{16}")))
@@ -86,14 +86,15 @@ class LocalNetworkPermissionController(
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     @Volatile var state = if (legacy) LanPermission.NOT_REQUIRED else LanPermission.UNKNOWN
         private set
-    @Volatile private var selection: Set<Endpoint> = emptySet()
+    private data class Selection(val endpoints: Set<Endpoint>, val networkHandle: Long?)
+    @Volatile private var selection: Selection? = null
 
     fun observe(listener: () -> Unit): AutoCloseable {
         listeners.add(listener)
         return AutoCloseable { listeners.remove(listener) }
     }
 
-    @Synchronized private fun transition(next: LanPermission, scope: Set<Endpoint> = emptySet()) {
+    @Synchronized private fun transition(next: LanPermission, scope: Selection? = null) {
         if (legacy || (state == next && scope == selection)) return
         selection = scope
         state = next
@@ -113,18 +114,31 @@ class LocalNetworkPermissionController(
         else -> LanPermission.PERMANENTLY_DENIED
     })
 
-    internal fun picked(hint: DiscoveryHint) {
-        if (!legacy && !hasPermission()) transition(LanPermission.SYSTEM_PICKER_GRANTED, setOf(hint.business, hint.pairing))
+    internal fun picked(hint: DiscoveryHint, networkHandle: Long? = null) {
+        if (!legacy && !hasPermission()) {
+            transition(LanPermission.SYSTEM_PICKER_GRANTED, Selection(setOf(hint.business, hint.pairing), networkHandle))
+        }
     }
 
     fun revoked() = transition(LanPermission.REVOKED_AT_RUNTIME)
+
+    @Synchronized internal fun networkLost(handle: Long) {
+        if (selection?.networkHandle == handle) revoked()
+    }
+
+    /** Endpoint lookup is sufficient for discovery. A socket also needs the selected network. */
+    @Synchronized internal fun grantForPath(peer: Endpoint, networkHandle: Long?): LanGrant? {
+        val grant = grant(peer)
+        if (grant == LanGrant.PICKER && (networkHandle == null || networkHandle != selection?.networkHandle)) return null
+        return grant
+    }
 
     fun grant(peer: Endpoint? = null): LanGrant? {
         if (state == LanPermission.GRANTED && !hasPermission()) revoked()
         return when (state) {
             LanPermission.NOT_REQUIRED -> LanGrant.LEGACY
             LanPermission.GRANTED -> LanGrant.BROAD
-            LanPermission.SYSTEM_PICKER_GRANTED -> if (peer != null && peer in selection) LanGrant.PICKER else null
+            LanPermission.SYSTEM_PICKER_GRANTED -> if (peer != null && selection?.endpoints?.contains(peer) == true) LanGrant.PICKER else null
             else -> null
         }
     }

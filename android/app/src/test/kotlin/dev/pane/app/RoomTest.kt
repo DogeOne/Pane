@@ -7,6 +7,7 @@ import dev.pane.app.data.*
 import dev.pane.app.lan.Endpoint
 import dev.pane.app.lan.LocalNetworkPermissionController
 import dev.pane.app.netguard.DirectPathGuard
+import dev.pane.app.security.DeviceIdentity
 import dev.pane.app.transport.BusinessClient
 import dev.pane.app.protocol.*
 import org.junit.*
@@ -52,26 +53,28 @@ class RoomTest {
         context.deleteDatabase("pane.db")
     }
 
-    @Test fun databaseAndWalNeverContainPlaintext() {
-        val identity = repo.identity
+    private fun scan(identity: DeviceIdentity) {
         val privateKey = identity.keys.private.encoded
         val seed = org.bouncycastle.crypto.util.PrivateKeyFactory.createKey(privateKey)
             as org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
         val path = context.getDatabasePath("pane.db")
-        fun scan() {
-            val blobs = listOf(path, File(path.path + "-wal"), File(path.path + "-journal"))
-                .filter { it.exists() }.map { it.readBytes().toString(Charsets.ISO_8859_1) }
-            assertTrue(blobs.any { it.contains(pin) })
-            for (bytes in listOf(privateKey, seed.encoded, secret)) {
-                for (needle in listOf(bytes.toString(Charsets.ISO_8859_1), bytes.hex(), bytes.base64Url(),
-                    Base64.getEncoder().encodeToString(bytes))) {
-                    assertFalse(blobs.any { it.contains(needle) })
-                }
+        val blobs = listOf(path, File(path.path + "-wal"), File(path.path + "-journal"))
+            .filter { it.exists() }.map { it.readBytes().toString(Charsets.ISO_8859_1) }
+        assertTrue(blobs.any { it.contains(pin) })
+        assertTrue(blobs.any { it.contains(identity.id) })
+        for (bytes in listOf(privateKey, seed.encoded, secret)) {
+            for (needle in listOf(bytes.toString(Charsets.ISO_8859_1), bytes.hex(), bytes.base64Url(),
+                Base64.getEncoder().encodeToString(bytes))) {
+                assertFalse(blobs.any { it.contains(needle) })
             }
         }
-        scan()
+    }
+
+    @Test fun databaseAndWalNeverContainPlaintext() {
+        val identity = repo.identity
+        scan(identity)
         db.close()
-        scan()
+        scan(identity)
         open()
         assertEquals(identity.pin, repo.identity.pin)
         assertEquals(3, repo.channels("pc").size)
@@ -79,6 +82,46 @@ class RoomTest {
         db.state().save(row.copy(hostSpkiSha256 = "12".repeat(32)))
         assertThrows(Exception::class.java) { repo.channels("pc") }
         assertThrows(Exception::class.java) { repo.track("pc") { _, _ -> fail(); Closeable { } } }
+    }
+
+    @Test fun rotatingRetiresAllBindingsAndPersistsOnlyTheSealedNewIdentity() {
+        val old = repo.identity
+        val oldChannels = repo.channels("pc").map { it.channelId }
+        repo.revoke("pc")
+        repo.paired("other", "Laptop", "cd".repeat(32), null, secret.reversedArray())
+        repo.save(FavoriteEntity("other", "docs", "one", "One", now))
+        repo.save(PlaybackProgressEntity("other", "docs", "one", "{}", 1, 10, now))
+        repo.save(SyncCursorEntity("other", 1, now, false))
+        val pending = repo.enrollment()
+        var pairingClosed = false
+        var businessClosed = false
+        repo.trackPairing(old, Closeable { pairingClosed = true })
+        repo.track("other") { _, detach -> Closeable { businessClosed = true; detach() } }
+
+        val fresh = repo.rotateIdentity()
+        assertTrue(pairingClosed && businessClosed)
+        assertNotEquals(old.id, fresh.id)
+        assertFalse(old.spki.contentEquals(fresh.spki))
+        assertEquals(fresh.id, repo.identity.id)
+        assertTrue(repo.hosts().all { it.status == HostStatus.REVOKED && it.sealedPairingSecret == null })
+        assertTrue(repo.favorites("other").isEmpty())
+        assertNull(repo.progress("other", "docs", "one"))
+        assertNull(repo.cursor("other"))
+        assertFalse(oldChannels.any { repo.acceptsChannel("pc", it) })
+        assertThrows(IllegalStateException::class.java) { repo.channels("other") }
+        assertThrows(IllegalStateException::class.java) { pending("new", "PC", pin, "10.0.0.1:1", secret) }
+        assertThrows(IllegalStateException::class.java) { repo.trackPairing(old, Closeable {}) }
+        scan(fresh)
+        db.close()
+        scan(fresh)
+        open()
+        assertEquals(fresh.id, repo.identity.id)
+        assertArrayEquals(fresh.spki, repo.identity.spki)
+        DeviceIdentity.verify(fresh.spki, secret, repo.identity.sign(secret))
+        assertThrows(IllegalStateException::class.java) { repo.channels("pc") }
+        repo.enrollment()("pc", "Desktop", pin, "10.0.0.1:44772", secret)
+        assertEquals(3, repo.channels("pc").size)
+        assertFalse(oldChannels.any { repo.acceptsChannel("pc", it) })
     }
 
     @Test fun cleanupIsScopedAndRevocationStopsOldClientsAndBuckets() {

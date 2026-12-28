@@ -27,17 +27,41 @@ class PaneRepository internal constructor(
     private val dao = db.state()
     private fun <T> transaction(block: () -> T): T = db.runInTransaction(Callable { block() })
     private val clients = mutableMapOf<String, MutableSet<Closeable>>()
+    private val pairingClients = mutableSetOf<Closeable>()
     private val blocked = mutableSetOf<String>()
     private val revokedAt = mutableMapOf<String, Long>()
     private var revision = 0L
-    val identity = transaction {
+    private fun DeviceIdentity.sealedRecord() =
+        IdentityEntity(phoneId = id, spki = spki, sealedIdentity = seal(protector))
+
+    @get:Synchronized
+    var identity = transaction {
         val record = dao.identity()
         if (record == null) {
             check(dao.hosts().isEmpty())
-            DeviceIdentity.generate().also {
-                dao.insert(IdentityEntity(phoneId = it.id, spki = it.spki, sealedIdentity = it.seal(protector)))
-            }
+            DeviceIdentity.generate().also { dao.save(it.sealedRecord()) }
         } else DeviceIdentity.restore(record.phoneId, record.spki, record.sealedIdentity, protector)
+    }
+        private set
+
+    /** A revoked ID and SPKI are permanently retired by paned. This change affects every host. */
+    @Synchronized fun rotateIdentity(): DeviceIdentity {
+        val next = DeviceIdentity.generate()
+        val sealed = next.sealedRecord()
+        // Prepare the seal first. No new connections or enrollments can race this transition.
+        val open = clients.values.flatten() + pairingClients
+        open.forEach { it.close() }
+        clients.clear()
+        pairingClients.clear()
+        transaction {
+            for (host in dao.hosts()) {
+                dao.revoke(host.hostId)
+                cleanup(host.hostId, null)
+            }
+            dao.save(sealed)
+        }
+        identity = next
+        return next
     }
 
     private fun purpose(host: String, pin: String) = "pair/$host/$pin/" + identity.id + "/" + identity.pin
@@ -45,12 +69,23 @@ class PaneRepository internal constructor(
     // A pending PC confirmation from before a local revocation cannot re-enable the host.
     @Synchronized internal fun enrollment(): (String, String, String, String, ByteArray) -> Unit {
         val started = revision
+        val phone = identity
         return { host, name, pin, hint, secret ->
             synchronized(this) {
-                check((revokedAt[host] ?: 0L) <= started)
+                check(phone === identity && (revokedAt[host] ?: 0L) <= started)
                 paired(host, name, pin, hint, secret)
             }
         }
+    }
+
+    @Synchronized internal fun trackPairing(phone: DeviceIdentity, client: Closeable): AutoCloseable {
+        // Rotation may have completed while the TLS context was being constructed.
+        if (phone !== identity) {
+            client.close()
+            error("Phone identity retired")
+        }
+        pairingClients.add(client)
+        return AutoCloseable { synchronized(this) { pairingClients.remove(client) } }
     }
 
     @Synchronized internal fun paired(host: String, name: String, pin: String, hint: String?, secret: ByteArray) {
