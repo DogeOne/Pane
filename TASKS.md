@@ -278,13 +278,33 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/store/... ./internal/files/... ./internal/media/... ./internal/server/... ./internal/desktop/... ./cmd/panectl/..."`
 
-- [ ] **T21｜手机端全格式文件图标、长按面包屑完整路径弹窗、全套零下载直开/APK流式直装、后台传输队列与记忆连通地址**
+- [x] **T21｜手机端全格式文件图标、长按面包屑完整路径弹窗、全套零下载直开/APK流式直装、后台传输队列与记忆连通地址**（已合并 `36dc18f`，含 `AndroidPathMonitor` 防误报修复）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 设计全格式多色矢量文件图标（APK 绿标并优先拉取真实 App 图标、TXT/MD 笔记本、PDF/Word/Excel/PPT、压缩包、音频、代码等），以及 **长按顶部面包屑路径栏弹出独立悬浮窗**（完整不截断展示所有层级路径、点击直达任意级、复制路径、点弹窗外关闭）。
     - 实现全套零下载直开/无感直装：TXT/MD/JSON/代码内存阅读（自动 UTF-8/GBK 防乱码）、PDF 原生 `PdfRenderer` 阅读（退出即删私有缓存）、DOCX/XLSX 纯内存轻阅读 + 复杂文档 `FileProvider` 临时移交系统 WPS/Office（退出清理，不进 Downloads）、APK 经 `PackageInstaller.Session` 流式直装（不留 Downloads 垃圾文件）、音频在线流式播放（Media3 + 锁屏控制）。
-    - 独立后台传输队列（按返回/切后台不中断，带系统进度通知与失败项一键重试）；保存最近成功连通的 IP/端口、置顶最近电脑、提供「解锁后自动连接」开关与连接失败快捷查找/改地址。双语资源全覆盖，零新增外部依赖。
+    - 独立后台传输队列（按返回/切后台不中断，带系统进度通知与失败项一键重试）；保存最近成功连通的 IP/端口、置顶最近电脑、提供「解锁后自动连接」开关与连接失败快捷查找/改地址；同步修复 `AndroidPathMonitor` 在蜂窝/VPN 信号波动或 Wi-Fi RSSI 微调时的误报断连。双语资源全覆盖，零新增外部依赖。
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- **P5–P6 远控实测与公网直连**：留到局域网全功能完成后再展开（公网 IPv6/IPv4 WebRTC 直连、换网/故障恢复、Release APK + Windows 安装包）。
+### P5 类 Orca Agent 工作台（本机 Orca 桥接 + 原生直连持久化/SSE + 类 Orca 手机端 UI）
+
+- [ ] **T22｜电脑端 Agent 引擎升级：本机 Orca CLI 桥接、原生会话 SQLite 持久化与 Codex 续聊、SSE 实时流及桌面端对话面板**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 新增 `daemon/internal/agent/orca_windows.go` 只读/受控桥接本机官方 `orca` CLI（自动探测 `ORCA_CLI_COMMAND` / 安装目录 / `PATH`，零弹窗、无黑框、未运行时优雅降级 `orcaAvailable: false`）：列出 Orca Worktrees、已安装 Agent 与模型/思考深度目录、全部实时 Orca 会话与结构化记录、幂等续发消息（支持 `--now` 与 `--retry-request`）及在指定 Worktree 下静默拉起新会话（`--surface chat`，不抢焦点）。
+    - 升级 Pane 原生直连引擎：去掉 Codex `ephemeral: true`，落地 SQLite 会话/消息持久化（重启不丢、支持 Codex `thread/resume` 续聊）、支持选择工作区/模型/思考深度/权限模式（`on-request` / `workspace-write` / `read-only`）、结构化消息块（`text` / `thinking` / `tool` / `diff` / `system`）、新增 `GET /v1/agents/stream`（HTTP/2 SSE 实时推流）与工作区/目录/模型元数据接口。
+    - 升级 `pane-desktop.exe` 桌面端 Agent 标签页：展示统一的工作区与实时会话（Orca + 直连），支持查看实时记录与本地确认/拒绝审批。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/agent/... ./internal/events/... ./internal/server/... ./internal/desktop/..."`
+
+- [ ] **T23｜手机端类 Orca Agent 工作台 UI：工作区分组、Markdown/代码块复制、折叠工具与 Diff 卡片、SSE 实时流、排队追问与底栏新建**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 借鉴并优化 Orca 安卓端交互逻辑重构 `AgentCenter` 与 `AgentSessionScreen`：顶部状态/来源筛选条（全部/进行中/待处理/Orca/直连）、按项目/Worktree 分组的可折叠工作区卡片（带分支、模型、活跃态、最后回复预览）、顶部紧凑会话头（点开看完整路径与元数据）。
+    - 纯 Compose 实现结构化时间线（零新增 Gradle 依赖）：原生 Markdown 渲染与可横滑一键复制代码块、可折叠思考/工具调用卡片（运行/成功/失败态与耗时/输出展开）、红绿行级 Diff 视图、流内强生物识别审批卡片与回底按钮；接入 `GET /v1/agents/stream` SSE 实时流（断线平滑回退轮询）。
+    - 底部输入栏支持运行中排队发送下一条（Queue / 插队 `--now` / 取消排队 / 一键打断）；新建会话改用可视化 `ModalBottomSheet`（一键切换 Orca 本机 / Pane 直连，点选 Worktree 或共享目录，动态选 Agent / 模型 / 思考强度 / 权限档位并记住偏好，告别手打 Windows 路径）。双语资源全覆盖。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
+
+- **P6 公网直连与发布**：留待 P5 完成后展开（原生 IPv6 / 组网优先直连 + 可选极简信令 WebRTC P2P 打洞、换网/故障恢复、Release APK + Windows 安装包）。
