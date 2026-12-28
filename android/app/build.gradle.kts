@@ -36,6 +36,8 @@ val stageTestSdk = tasks.register<Copy>("stageTestSdk") {
 }
 tasks.withType<Test>().configureEach {
     dependsOn(stageTestSdk)
+    // A fixture-only change must invalidate Gradle's up-to-date test result.
+    inputs.file(file("../../shared/vectors/v1-interop.json"))
     systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("test-sdk").get().asFile)
     maxHeapSize = "1536m"
     testLogging { events("passed", "failed", "skipped") }
