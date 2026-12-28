@@ -289,7 +289,7 @@
 
 ### P5 类 Orca Agent 工作台（本机 Orca 桥接 + 原生直连持久化/SSE + 类 Orca 手机端 UI）
 
-- [ ] **T22｜电脑端 Agent 引擎升级：本机 Orca CLI 桥接、原生会话 SQLite 持久化与 Codex 续聊、SSE 实时流及桌面端对话面板**
+- [x] **T22｜电脑端 Agent 引擎升级：本机 Orca CLI 桥接、原生会话 SQLite 持久化与 Codex 续聊、SSE 实时流及桌面端对话面板**（已合并 `552e701`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 新增 `daemon/internal/agent/orca_windows.go` 只读/受控桥接本机官方 `orca` CLI（自动探测 `ORCA_CLI_COMMAND` / 安装目录 / `PATH`，零弹窗、无黑框、未运行时优雅降级 `orcaAvailable: false`）：列出 Orca Worktrees、已安装 Agent 与模型/思考深度目录、全部实时 Orca 会话与结构化记录、幂等续发消息（支持 `--now` 与 `--retry-request`）及在指定 Worktree 下静默拉起新会话（`--surface chat`，不抢焦点）。
