@@ -297,8 +297,7 @@ func split(full string) (string, string) {
 	return full[:i], full[i+1:]
 }
 
-// A live directory can acquire a new child even with a deny-delete
-// handle. No scan, including an empty result, authorizes a tree rename.
+// File publication must never accept a staging directory.
 func (n *node) rename(parent *node, name string) error {
 	if n.dir() {
 		return AccessDenied
@@ -309,8 +308,12 @@ func (n *node) rename(parent *node, name string) error {
 var errNameCollision = errors.New("destination name already exists")
 
 // FILE_RENAME_INFORMATION with ReplaceIfExists=false. Directory callers
-// are restricted to isolated Shell rollback and verified bin receipts.
+// must guard the original tree or verify a recovery receipt separately.
 func (n *node) renameHandle(parent *node, name string) error {
+	return n.renameChecked(parent, name, nil)
+}
+
+func (n *node) renameChecked(parent *node, name string, unchanged func() bool) error {
 	if strings.Contains(name, "/") || validate(name, true) != nil {
 		return InvalidPath
 	}
@@ -338,8 +341,13 @@ func (n *node) renameHandle(parent *node, name string) error {
 	info.Length = uint32(copy(info.Name[:], u[:len(u)-1]) * 2)
 	defer runtime.KeepAlive(parent)
 	defer runtime.KeepAlive(n)
+	if unchanged != nil && (current.attrs&windows.FILE_ATTRIBUTE_READONLY != 0 || current.changeTime != n.changeTime || !unchanged()) {
+		return AccessDenied
+	}
+	// The kernel requires at least sizeof(FILE_RENAME_INFORMATION), including
+	// padding after FileName[1], even for a single UTF-16 code unit.
 	err = windows.NtSetInformationFile(windows.Handle(n.Fd()), &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&info)),
-		uint32(unsafe.Offsetof(info.Name))+info.Length, windows.FileRenameInformation)
+		uint32(unsafe.Offsetof(info.Name))+max(info.Length, 4), windows.FileRenameInformation)
 	switch err {
 	case nil:
 		return nil

@@ -24,6 +24,23 @@ type treeInfo struct {
 
 func (v *view) tree(o object) (treeInfo, error) {
 	var info treeInfo
+	err := v.walkTree(o, func(n state) error {
+		info.entries = append(info.entries, n)
+		info.longest = max(info.longest, len(utf16.Encode([]rune(n.path[len(o.path):]))))
+		if !n.dir() {
+			if n.version.Size > math.MaxInt64-info.size {
+				return RecycleUnavailable
+			}
+			info.size += n.version.Size
+		}
+		return nil
+	})
+	return info, err
+}
+
+// Organize needs the same handle checks as recycle, without building an
+// in-memory recovery manifest for every file in a large directory.
+func (v *view) walkTree(o object, check func(state) error) error {
 	var visit func(*node) error
 	visit = func(n *node) error {
 		if !v.current() {
@@ -32,16 +49,13 @@ func (v *view) tree(o object) (treeInfo, error) {
 		if n.readOnlyFile() {
 			return AccessDenied
 		}
-		info.entries = append(info.entries, n.state)
-		info.longest = max(info.longest, len(utf16.Encode([]rune(n.path[len(o.path):]))))
 		if !n.singleStream() {
 			return ADS
 		}
+		if err := check(n.state); err != nil {
+			return err
+		}
 		if !n.dir() {
-			if n.version.Size > math.MaxInt64-info.size {
-				return RecycleUnavailable
-			}
-			info.size += n.version.Size
 			return nil
 		}
 		for {
@@ -71,8 +85,7 @@ func (v *view) tree(o object) (treeInfo, error) {
 			}
 		}
 	}
-	err := visit(o.node)
-	return info, err
+	return visit(o.node)
 }
 
 // Recycle changes a root's name. Compare descendants relative to that

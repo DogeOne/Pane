@@ -202,14 +202,17 @@ func (c *client) mutate(ctx context.Context, op string, data []byte) (any, error
 	if err != nil {
 		return nil, err
 	}
+	var trash *files.TrashPaths
 	if op == "files/organize" {
-		trash, err := c.server.db.TrashPaths()
+		trash, err = c.server.db.TrashPaths()
 		if err != nil {
 			return nil, err
 		}
-		if trash.Hidden(scope.Source.ShareID, scope.Source.RelativePath) ||
-			trash.Hidden(scope.Destination.ShareID, scope.Destination.RelativePath) {
-			return nil, files.AccessDenied
+		relocate := b.OpType == "move" || b.OpType == "rename"
+		for _, path := range []files.ReceiptPath{scope.Source, scope.Destination} {
+			if trash.Hidden(path.ShareID, path.RelativePath) || relocate && trash.HasUnder(path.ShareID, path.RelativePath) {
+				return nil, files.AccessDenied
+			}
 		}
 	}
 	raw, err := crypto.Canonical(scope)
@@ -225,7 +228,7 @@ func (c *client) mutate(ctx context.Context, op string, data []byte) (any, error
 		case "mkdir":
 			err = reg.MkdirContext(ctx, device, dest)
 		case "copy", "move", "rename":
-			err = reg.Organize(ctx, device, b.OpType, src.ref(), dest)
+			err = reg.OrganizeVisible(ctx, device, b.OpType, src.ref(), dest, trash)
 		case "recycle":
 			_, err = recycle.Delete(reg, device, src.ref())
 		default:

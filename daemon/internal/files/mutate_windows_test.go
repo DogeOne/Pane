@@ -84,14 +84,125 @@ func TestOrganizeAndPublish(t *testing.T) {
 		t.Fatal("source not moved")
 	}
 	must(t, r.Copy(device, copied, upload))
-	want(t, r.Rename(device, Path("main", "nested"), Path("main", "folder")), AccessDenied)
-	assertFile(t, filepath.Join(dir, "nested", "input"), payload)
-	want(t, r.Copy(device, Path("main", "nested"), Path("second", "tree")), AccessDenied)
-	assertFile(t, filepath.Join(dir, "nested", "input"), payload)
-	results, err := r.Search(t.Context(), device, Path("main", ""), "INPU")
+	folder, tree := Path("main", "folder"), Path("second", "tree")
+	must(t, r.Rename(device, Path("main", "nested"), folder))
+	assertFile(t, filepath.Join(dir, "folder", "input"), payload)
+	want(t, r.Copy(device, folder, tree), AccessDenied)
+	must(t, r.Move(device, folder, tree))
+	assertFile(t, filepath.Join(dest, "tree", "input"), payload)
+	results, err := r.Search(t.Context(), device, Path("second", ""), "INPU")
 	must(t, err)
 	if len(results) != 1 || results[0].Name != "input" {
 		t.Fatal("expected recursive match")
+	}
+}
+
+func TestDirectoryOrganize(t *testing.T) {
+	r, dir := fixture(t)
+	must(t, os.MkdirAll(filepath.Join(dir, "a", "sub"), 0700))
+	must(t, os.Mkdir(filepath.Join(dir, "archive"), 0700))
+	data := []byte("preserve identity")
+	must(t, os.WriteFile(filepath.Join(dir, "a", "sub", "file"), data, 0600))
+	for _, step := range []struct{ op, from, to string }{
+		{"rename", "a", "folder"},
+		{"move", "folder", "archive/moved"},
+	} {
+		src, dst := Path("main", step.from), Path("main", step.to)
+		folder, err := r.Stat(device, src)
+		must(t, err)
+		child, err := r.Stat(device, Path("main", step.from+"/sub/file"))
+		must(t, err)
+		want(t, r.Copy(device, ID(folder.FileID), dst), AccessDenied)
+		must(t, r.Organize(t.Context(), device, step.op, ID(folder.FileID), dst))
+		if _, err := os.Lstat(filepath.Join(dir, step.from)); !os.IsNotExist(err) {
+			t.Fatalf("old directory still visible: %v", err)
+		}
+		moved, err := r.Stat(device, dst)
+		must(t, err)
+		current, err := r.Stat(device, Path("main", step.to+"/sub/file"))
+		must(t, err)
+		if !moved.IsDirectory || !moved.Version.sameObject(folder.Version) || current.Version != child.Version {
+			t.Fatal("directory or child replaced")
+		}
+		assertFile(t, filepath.Join(dir, step.to, "sub", "file"), data)
+		for _, id := range []string{folder.FileID, child.FileID} {
+			_, err := r.Stat(device, ID(id))
+			want(t, err, VersionMismatch)
+		}
+	}
+}
+
+func TestDirectoryOrganizeGuards(t *testing.T) {
+	r, dir := fixture(t)
+	must(t, os.MkdirAll(filepath.Join(dir, "a", "sub"), 0700))
+	must(t, os.Mkdir(filepath.Join(dir, "ab"), 0700))
+	must(t, os.WriteFile(filepath.Join(dir, "ab", "keep"), []byte("winner"), 0600))
+	src := Path("main", "a")
+	for _, op := range []func(string, Target, Target) error{r.Move, r.Rename} {
+		for _, dest := range []string{"A/a", "a/SUB/a", "a/sub"} {
+			want(t, op(device, src, Path("main", dest)), InvalidPath)
+		}
+		want(t, op(device, src, Path("main", "AB")), AccessDenied)
+		want(t, op(device, src, Path("main", "ab/keep")), AccessDenied)
+	}
+	assertFile(t, filepath.Join(dir, "ab", "keep"), []byte("winner"))
+	must(t, r.Move(device, src, Path("main", "ab/a")))
+}
+
+func TestDirectoryOrganizeReparse(t *testing.T) {
+	r, dir := fixture(t)
+	outside := t.TempDir()
+	src, dst := Path("main", "source"), Path("main", "dest")
+	must(t, r.Mkdir(device, src))
+	junction(t, filepath.Join(dir, "link"), outside)
+	want(t, r.Rename(device, Path("main", "link"), dst), ReparsePoint)
+	want(t, r.Move(device, src, Path("main", "link/new")), ReparsePoint)
+	junction(t, filepath.Join(dir, "source", "child"), outside)
+	want(t, r.Move(device, src, dst), ReparsePoint)
+	if _, err := os.Lstat(filepath.Join(outside, "new")); !os.IsNotExist(err) {
+		t.Fatal("followed junction")
+	}
+}
+
+func TestDirectoryOrganizeCrossVolume(t *testing.T) {
+	r, dir := fixture(t)
+	src, dst := Path("main", "source"), Path("main", "dest")
+	must(t, r.Mkdir(device, src))
+	v := r.begin(device)
+	defer v.close()
+	o, err := v.target(src, organize, 0, shareAll)
+	must(t, err)
+	// Exercise the volume gate without touching another drive.
+	o.path = strings.Replace(o.path, volume(o.path), "Volume{other}", 1)
+	want(t, v.renameDirectory(o, dst, nil), AccessDenied)
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name() != "source" {
+		t.Fatal("staged or moved a directory across volumes")
+	}
+}
+
+func TestDirectoryOrganizeNestedRoots(t *testing.T) {
+	for _, kind := range []string{"readonly", "writable", "private"} {
+		t.Run(kind, func(t *testing.T) {
+			r, dir := fixture(t)
+			root := filepath.Join(dir, "parent", "child", "root")
+			must(t, os.MkdirAll(root, 0700))
+			switch kind {
+			case "readonly":
+				must(t, r.Add(kind, root, Permissions{Browse: true}))
+			case "writable":
+				must(t, r.Add(kind, root, full))
+			case "private":
+				must(t, r.Protect(root))
+				want(t, r.Move(device, Path("main", "parent/child/root"), Path("main", "exposed")), AccessDenied)
+			}
+			src, dst := Path("main", "PARENT"), Path("main", "renamed")
+			want(t, r.Rename(device, src, dst), AccessDenied)
+			want(t, r.Move(device, src, dst), AccessDenied)
+			_, err := os.Stat(root)
+			must(t, err)
+		})
 	}
 }
 
@@ -141,25 +252,74 @@ func TestReadOnlyAndEndpointPermissions(t *testing.T) {
 	assertFile(t, ro, []byte("keep"))
 }
 
+func denyDirectoryRights(t *testing.T, path, mask string) {
+	t.Helper()
+	original, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	must(t, err)
+	old, _, err := original.DACL()
+	must(t, err)
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	must(t, err)
+	sid := user.User.Sid.String()
+	sd, err := windows.SecurityDescriptorFromString("D:P(D;;" + mask + ";;;" + sid + ")(A;;FA;;;" + sid + ")")
+	must(t, err)
+	acl, _, err := sd.DACL()
+	must(t, err)
+	must(t, windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
+	t.Cleanup(func() {
+		must(t, windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, old, nil))
+	})
+}
+
+func TestDirectoryOrganizeSourceAccess(t *testing.T) {
+	r, dir := fixture(t)
+	src, dst := Path("main", "folder"), Path("main", "new")
+	must(t, r.Mkdir(device, src))
+	path := filepath.Join(dir, "folder")
+	must(t, os.Chmod(path, 0400))
+	defer os.Chmod(path, 0700)
+	want(t, r.Rename(device, src, dst), AccessDenied)
+	must(t, os.Chmod(path, 0700))
+	denyDirectoryRights(t, path, "0x10001") // DELETE and FILE_LIST_DIRECTORY
+	want(t, r.Move(device, src, dst), AccessDenied)
+	_, err := os.Stat(path)
+	must(t, err)
+}
+
+func TestDirectoryOrganizePinnedReader(t *testing.T) {
+	r, dir := fixture(t)
+	src, dst := Path("main", "folder"), Path("main", "new")
+	must(t, r.Mkdir(device, src))
+	must(t, os.WriteFile(filepath.Join(dir, "folder", "file"), []byte("data"), 0600))
+	entry, err := r.Stat(device, Path("main", "folder/file"))
+	must(t, err)
+	reader, err := r.OpenVerifiedReader(t.Context(), device, ID(entry.FileID), Preview, &entry.Version)
+	must(t, err)
+	defer reader.Close()
+	want(t, r.Move(device, src, dst), AccessDenied)
+	data, err := io.ReadAll(reader)
+	must(t, err)
+	if string(data) != "data" {
+		t.Fatal("pinned reader changed")
+	}
+	must(t, reader.Close())
+	must(t, r.Move(device, src, dst))
+}
+
 func TestWindowsDestinationACL(t *testing.T) {
 	r, dir := fixture(t)
 	locked := filepath.Join(dir, "locked")
 	must(t, os.Mkdir(locked, 0700))
 	// This isolated directory remains listable but denies FILE_ADD_FILE and
 	// FILE_ADD_SUBDIRECTORY, regardless of the permissions in the registry.
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	must(t, err)
-	sid := user.User.Sid.String()
-	sd, err := windows.SecurityDescriptorFromString("D:P(D;;0x6;;;" + sid + ")(A;;FA;;;" + sid + ")")
-	must(t, err)
-	acl, _, err := sd.DACL()
-	must(t, err)
-	must(t, windows.SetNamedSecurityInfo(locked, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
+	denyDirectoryRights(t, locked, "0x6")
 	must(t, os.WriteFile(filepath.Join(dir, "file"), []byte("source"), 0600))
 	target := Path("main", "locked/new")
 	want(t, r.Mkdir(device, target), AccessDenied)
 	want(t, r.Copy(device, Path("main", "file"), target), AccessDenied)
 	want(t, r.Move(device, Path("main", "file"), target), AccessDenied)
+	must(t, r.Mkdir(device, Path("main", "folder")))
+	want(t, r.Move(device, Path("main", "folder"), target), AccessDenied)
 	assertFile(t, filepath.Join(dir, "file"), []byte("source"))
 }
 

@@ -480,7 +480,21 @@ func (v *view) target(t Target, op operation, access, shareMode uint32) (object,
 	if err != nil {
 		return object{}, err
 	}
+	// Identify pinned share roots before requesting DELETE, even via an
+	// alias. The mutation handle must independently pass the same checks.
+	if op.mutation() && access&del != 0 {
+		candidate, err := v.openTarget(s, rel, tok, op, 0, shareAll)
+		if err != nil {
+			return object{}, err
+		}
+		return v.reopenForDelete(candidate, op, access, shareMode)
+	}
 	return v.openTarget(s, rel, tok, op, access, shareMode)
+}
+
+func (v *view) reopenForDelete(o object, op operation, access, shareMode uint32) (object, error) {
+	expected := token{path: o.path, version: o.version, changeTime: o.changeTime}
+	return v.openTarget(o.owner, o.owner.relative(o.path), &expected, op, access, shareMode)
 }
 
 func (v *view) openTarget(s *share, rel string, tok *token, op operation, access, shareMode uint32) (object, error) {
@@ -489,28 +503,12 @@ func (v *view) openTarget(s *share, rel string, tok *token, op operation, access
 	if err != nil {
 		return object{}, err
 	}
-	// A pinned share root normally cannot be opened for DELETE. Identify it
-	// first with an attributes-only handle, including through an 8.3 alias.
-	// Inspect the actual mutation handle independently and require the same ID.
-	var candidate *node
-	if mutation && access&del != 0 {
-		candidate, err = v.walkChecked(root, rel, 0, shareAll, v.descend(s, op))
-		if err != nil {
-			return object{}, wire(err)
-		}
-		if _, err := v.permissions(s, candidate.path, true); err != nil {
-			return object{}, err
-		}
-	}
 	n, err := v.walkChecked(root, rel, access, shareMode, v.descend(s, op))
 	if err != nil {
 		if tok != nil && errors.Is(err, os.ErrNotExist) {
 			return object{}, VersionMismatch
 		}
 		return object{}, wire(err)
-	}
-	if candidate != nil && !candidate.samePlace(n.state) {
-		return object{}, VersionMismatch
 	}
 	if tok != nil && (tok.path != n.path || !tok.version.sameObject(n.version) ||
 		!n.dir() && (tok.version != n.version || tok.changeTime != n.changeTime)) {
@@ -519,11 +517,19 @@ func (v *view) openTarget(s *share, rel string, tok *token, op operation, access
 	if mutation {
 		for _, other := range v.shares {
 			if n.version.sameObject(other.root.version) {
+				if op == organize && other.ShareID == "" {
+					return object{}, AccessDenied
+				}
 				return object{}, InvalidPath
 			}
 		}
 	}
 	p, err := v.permissions(s, n.path, mutation)
+	// A share root itself is invalid. Refuse to relocate a containing
+	// directory without disclosing a nested share or the private root.
+	if err == InvalidPath && op == organize && n.dir() {
+		return object{}, AccessDenied
+	}
 	if err != nil {
 		return object{}, err
 	}

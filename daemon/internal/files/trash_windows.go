@@ -31,6 +31,39 @@ func (p *TrashPaths) Add(shareID, rel string, directory bool) {
 
 func (p *TrashPaths) Count() int { return p.count }
 
+func (v *view) taggedTree(p *TrashPaths, path string) bool {
+	if p == nil || p.Count() == 0 {
+		return false
+	}
+	for id, s := range v.shares {
+		if within(path, s.root.path) {
+			rel := s.relative(path)
+			if p.Hidden(id, rel) || p.HasUnder(id, rel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasUnder reports strict descendants, including file tags. Use the same
+// Windows folding as Hidden and require a full path component.
+func (p *TrashPaths) HasUnder(shareID, rel string) bool {
+	if p == nil || len(p.byShare[shareID]) == 0 {
+		return false
+	}
+	if rel == "" {
+		return true
+	}
+	prefix := strings.ToUpper(rel) + "/"
+	for path := range p.byShare[shareID] {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *TrashPaths) Hidden(shareID, rel string) bool {
 	if p == nil || len(p.byShare[shareID]) == 0 {
 		return false

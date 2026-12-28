@@ -11,7 +11,7 @@ const stagePrefix = ".pane-tmp-"
 
 // Staged trees protect local Shell operations and recovery tests. They cannot
 // provide exclusive membership against another process under this account.
-// Public copy/move must never publish a tree by directory rename.
+// Public copy/move must never publish a staged tree.
 type stagedTree struct {
 	copies  route
 	sources route // excludes the root, already held by the request

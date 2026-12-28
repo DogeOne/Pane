@@ -23,9 +23,16 @@ type destination struct {
 }
 
 func (v *view) destination(t Target, op operation) (destination, error) {
+	return v.destinationOutside(t, op, "")
+}
+
+func (v *view) destinationOutside(t Target, op operation, sourceDir string) (destination, error) {
 	d, err := v.parentFor(t, op)
 	if err != nil {
 		return destination{}, err
+	}
+	if sourceDir != "" && within(d.parent.path, sourceDir) {
+		return destination{}, InvalidPath
 	}
 	// Inspect collisions so that aliased share roots, junctions and hard links
 	// are refused as such. The kernel still enforces no replacement at commit.
@@ -143,6 +150,12 @@ func volume(path string) string {
 }
 
 func (r *Registry) Organize(ctx context.Context, device, op string, src, dest Target) error {
+	return r.OrganizeVisible(ctx, device, op, src, dest, nil)
+}
+
+// OrganizeVisible rechecks the caller's locked trash snapshot against the
+// actual handles, including tags made through another covering share.
+func (r *Registry) OrganizeVisible(ctx context.Context, device, op string, src, dest Target, trash *TrashPaths) error {
 	if op != "copy" && op != "move" && op != "rename" {
 		return InvalidPath
 	}
@@ -150,19 +163,27 @@ func (r *Registry) Organize(ctx context.Context, device, op string, src, dest Ta
 	v := r.begin(device)
 	v.request = ctx
 	defer v.close()
-	access := uint32(read)
+	// An open DELETE handle would prevent pinning the source as a
+	// destination ancestor. Check the canonical routes before that open.
+	access, sharing := uint32(read), uint32(shareRead)
 	if move {
-		access |= del
+		access, sharing = 0, shareAll
 	}
-	o, err := v.target(src, organize, access, shareRead)
+	o, err := v.target(src, organize, access, sharing)
 	if err != nil {
 		return err
 	}
-	// NTFS does not freeze directory membership for the source or the
-	// staging tree. Even an owner-only DACL admits another same-user process.
-	// Refuse before creating any staging directory.
 	if o.dir() {
-		return AccessDenied
+		if !move {
+			return AccessDenied
+		}
+		return v.renameDirectory(o, dest, trash)
+	}
+	if move {
+		o, err = v.reopenForDelete(o, organize, read|del, shareRead)
+		if err != nil {
+			return err
+		}
 	}
 	d, err := v.destination(dest, organize)
 	if err != nil {
@@ -184,6 +205,42 @@ func (r *Registry) Organize(ctx context.Context, device, op string, src, dest Ta
 		return ADS
 	}
 	return v.publish(d, o.File, o.version.Size, nil, o.node, move)
+}
+
+// Both rename and move relocate the original directory by handle. Never
+// stage, merge, or dispose a tree, even if the kernel refuses the rename.
+func (v *view) renameDirectory(candidate object, dest Target, trash *TrashPaths) error {
+	d, err := v.destinationOutside(dest, organize, candidate.path)
+	if err != nil {
+		return err
+	}
+	if volume(candidate.path) != volume(d.parent.path) {
+		return AccessDenied
+	}
+	o, err := v.reopenForDelete(candidate, organize, list|del, shareRead)
+	if err != nil {
+		return err
+	}
+	if v.taggedTree(trash, o.path) || v.taggedTree(trash, d.parent.path+`\`+d.name) {
+		return AccessDenied
+	}
+	unchanged, closeWatch, err := o.watchTree()
+	if err != nil {
+		return err
+	}
+	defer closeWatch()
+	err = v.walkTree(o, func(n state) error {
+		if n.attrs&windows.FILE_ATTRIBUTE_READONLY != 0 {
+			return AccessDenied
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return v.commit(func() error {
+		return wire(o.renameChecked(d.parent, d.name, unchanged))
+	})
 }
 
 // FILE_STREAM_INFO starts with NextEntryOffset; the unnamed data stream

@@ -72,6 +72,10 @@ func TestTrashStorage(t *testing.T) {
 	if empty.Count() != 0 || paths.Count() != 2 || !paths.Hidden("music", "SUB/dir/file") || paths.Hidden("music", "subject/file") || paths.Hidden("movies", "sub/other") {
 		t.Fatal("bad paths")
 	}
+	if !paths.HasUnder("movies", "SUB") || paths.HasUnder("movies", "su") || paths.HasUnder("movies", original.RelativePath) ||
+		paths.HasUnder("music", "sub") || paths.HasUnder("MOVIES", "sub") || empty.HasUnder("movies", "sub") {
+		t.Fatal("bad trash descendants")
+	}
 	must(s.RevokeDevice("a"))
 	if _, err = s.TagTrash("a", original); err != files.AccessDenied {
 		t.Fatal("revoked retag", err)
