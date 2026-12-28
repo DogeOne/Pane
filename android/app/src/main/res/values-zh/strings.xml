@@ -52,7 +52,7 @@
     <string name="open_settings">打开应用设置</string>
     <string name="nearby_pc">附近的电脑 %1$d · %2$s</string>
     <string name="your_computers">我的电脑</string>
-    <string name="no_computers">在电脑上运行 panectl pair 创建配对邀请。</string>
+    <string name="no_computers">在电脑上打开 Pane 桌面端（或运行 panectl pair）创建配对邀请。</string>
     <string name="connect">连接</string>
     <string name="revoke">撤销配对</string>
     <string name="rotate_identity">更换手机身份</string>
@@ -60,13 +60,13 @@
     <string name="rotate_details">所有电脑都将断开连接，本机保存的配对记录、收藏和播放进度也将全部清除。之后需要逐台重新配对。</string>
     <string name="rotate_confirm">更换身份</string>
     <string name="revoke_title">要撤销本机与这台电脑的配对吗？</string>
-    <string name="revoke_details">将断开与这台电脑的连接，并清除本机上与它相关的配对和历史记录。还请在电脑上运行 panectl revoke，撤销旧手机的访问权限。</string>
+    <string name="revoke_details">将断开与这台电脑的连接，并清除本机上与它相关的配对和历史记录。还请在电脑上的 Pane 桌面端或 panectl revoke 中撤销旧手机的访问权限。</string>
 
     <string name="default_pc_name">我的电脑</string>
     <string name="verification_code">核对码</string>
-    <string name="compare_code">请与电脑上 panectl pair 显示的核对码逐位比对。只有 6 位数字完全一致时，才可在电脑上确认。</string>
+    <string name="compare_code">请与电脑端显示的核对码逐位比对。只有 6 位数字完全一致时，才可在电脑上确认。</string>
     <string name="waiting_for_pc">正在等待电脑端确认…</string>
-    <string name="scan_instructions">扫描 panectl pair 生成的二维码，或在下方粘贴配对邀请。扫码无需联网。</string>
+    <string name="scan_instructions">扫描电脑端显示的二维码，或在下方粘贴配对邀请。扫码无需联网。</string>
     <string name="stop_scanning">停止扫描</string>
     <string name="scan_qr">扫描二维码</string>
     <string name="pairing_invite">配对链接或 JSON 格式的邀请</string>

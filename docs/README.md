@@ -6,7 +6,7 @@
 
 | Start here / 入口 | What to check / 内容 |
 | --- | --- |
-| [Windows · paned and panectl](../daemon/README.md) | Build the two commands, configure shares and ports, pair and revoke · 电脑端构建、共享权限、配对与撤权 |
+| [Windows · pane-desktop, paned and panectl](../daemon/README.md) | Build the desktop app and CLI tools, configure shares and ports, pair and revoke · 电脑端桌面应用与命令行构建、共享权限、配对与撤权 |
 | [Android · dev.pane.app](../android/README.md) | JDK/SDK versions, Gradle, debug APK, permissions and Media3 · 手机端构建、授权、播放与已知限制 |
 | [Gate summary / 验证汇总](p0/SUMMARY.md) | Local results, A1–A6 and accepted follow-ups · 从自动验证进入双机试用的条件 |
 | [T07 · Offline LAN](p1/07-offline-lan.md) | Windows CLI and HTTP/2 integration with a reference phone on loopback · 电脑端离线回环记录 |
@@ -22,9 +22,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 
 [Full verification](../scripts/verify-all.ps1) runs the [T01 audit](../scripts/verify-t01.ps1), [wrapper self-test](../scripts/test-build-android.ps1), Go vet and tests, and the [Android build](../scripts/build-android.ps1). For a read-only tool inventory use [check-env.ps1](../scripts/check-env.ps1) with `-Json`.
 
-A successful run produces `build/paned.exe`, `build/panectl.exe` and `build/pane-debug.apk`. Compare their byte counts and `Get-FileHash -Algorithm SHA256` results with `build/SHA256SUMS.txt`. Run on a clean checkout for a reproducible source reference. The APK uses a local debug key. A new key can change the signed APK digest.
+A successful run produces `build/pane-desktop.exe`, `build/paned.exe`, `build/panectl.exe` and `build/pane-debug.apk`. Compare their byte counts and `Get-FileHash -Algorithm SHA256` results with `build/SHA256SUMS.txt`. Run on a clean checkout for a reproducible source reference. The APK uses a local debug key. A new key can change the signed APK digest.
 
-首次构建需要联网获取依赖。执行成功后，`build/` 中有两个 Windows 程序、调试 APK 和标明提交、工具版本、字节数及 SHA-256 的清单。请用干净的工作树复现。不同的本地调试签名密钥可能产生不同的 APK 摘要。
+首次构建需要联网获取依赖。执行成功后，`build/` 中有桌面端 `pane-desktop.exe`、命令行程序 `paned.exe`/`panectl.exe`、中英双语调试 APK 和标明提交、工具版本、字节数及 SHA-256 的清单。请用干净的工作树复现。不同的本地调试签名密钥可能产生不同的 APK 摘要。
 
 ## P0 · Evidence / 验证记录
 

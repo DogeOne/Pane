@@ -59,7 +59,7 @@
     <string name="open_settings">Open app settings</string>
     <string name="nearby_pc">Nearby PC %1$d · %2$s</string>
     <string name="your_computers">Your computers</string>
-    <string name="no_computers">Run panectl pair on your PC to create an invitation.</string>
+    <string name="no_computers">Open Pane Desktop (or run panectl pair) on your PC to create an invitation.</string>
     <string name="connect">Connect</string>
     <string name="revoke">Revoke</string>
     <string name="rotate_identity">Rotate phone identity</string>
@@ -67,13 +67,13 @@
     <string name="rotate_details">This disconnects all computers and clears all local pairings, favorites and playback progress. You’ll need to pair each computer again.</string>
     <string name="rotate_confirm">Replace identity</string>
     <string name="revoke_title">Revoke this local pairing?</string>
-    <string name="revoke_details">This disconnects the PC and clears its pairing and history on this phone. Also run panectl revoke on the PC to revoke the old phone’s access.</string>
+    <string name="revoke_details">This disconnects the PC and clears its pairing and history on this phone. Also revoke the old phone in Pane Desktop or with panectl revoke on the PC.</string>
 
     <string name="default_pc_name">My PC</string>
     <string name="verification_code">Verification code</string>
-    <string name="compare_code">Compare all six digits with the code shown by panectl pair. Confirm on the PC only if all six match.</string>
+    <string name="compare_code">Compare all six digits with the code shown on your PC. Confirm on the PC only if all six match.</string>
     <string name="waiting_for_pc">Waiting for confirmation on the PC…</string>
-    <string name="scan_instructions">Scan the QR code from panectl pair or paste the invitation below. Scanning works offline.</string>
+    <string name="scan_instructions">Scan the QR code shown on your PC or paste the invitation below. Scanning works offline.</string>
     <string name="stop_scanning">Stop scanning</string>
     <string name="scan_qr">Scan QR code</string>
     <string name="pairing_invite">Pairing link or invitation JSON</string>

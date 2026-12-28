@@ -29,39 +29,40 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 ```
 
-六项检查都通过后，在手机上安装 `build/pane-debug.apk`。同一目录下有两个 Windows 程序和校验清单。只需重建 Android 时，运行下面的命令，安装 `android/app/build/outputs/apk/debug/app-debug.apk`。
+六项检查都通过后，在手机上安装 `build/pane-debug.apk`（跟随手机系统语言自动显示简体中文或英文）。同一目录下包含轻量桌面端 `build/pane-desktop.exe`、命令行服务 `paned.exe` / `panectl.exe` 以及 SHA-256 校验清单。只需重建 Android 时，运行下面的命令，安装 `android/app/build/outputs/apk/debug/app-debug.apk`。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug
 ```
 
-**2 · 启动电脑端服务**
+**2 · 方式 A：直接双击启动 Windows 桌面端（推荐）**
 
-让两台设备接入同一私有局域网。启动服务后保留这个窗口。
+让电脑和手机接入同一私有局域网，无需关闭电脑的 Clash / 浏览器系统代理或手机的日常代理与私人 DNS。
+
+1. 双击 `.\build\pane-desktop.exe`（若系统 `PATH` 未包含 FFmpeg，也可在终端执行 `.\build\pane-desktop.exe --ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'`，或将 `ffmpeg.exe` / `ffprobe.exe` 放在同目录或 `build\ffmpeg\bin\` 下）。
+2. 在桌面窗口（自带中/英文切换）点击**「添加共享」**，用原生文件夹选择器选定视频目录并勾选权限（仅看片建议只勾浏览、信息、预览）。
+3. 点击**「生成配对二维码」**（自动排除虚拟/VPN 网卡并填入本机物理局域网 IP），手机打开 Pane（自动简体中文）→ 解锁 → **配对电脑** → **扫描二维码** → **验证邀请**。
+4. 逐位核对两端显示的 **6 位核对码**，完全一致后在电脑桌面弹窗点击**「确认配对」**。关闭主窗会最小化到系统托盘不断播，右键托盘可随时打开面板或彻底退出。
+
+**3 · 方式 B：命令行启动与管理（可选）**
+
+如果偏好纯命令行，可在仓库根目录分两个同用户 PowerShell 窗口运行：
 
 ```powershell
+# 窗口 1：启动服务端
 .\build\paned.exe --ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'
-```
 
-**3 · 共享一个目录，扫码配对**
-
-用同一 Windows 账户在仓库根目录打开第二个窗口。把 `D:\Movies` 换成你愿意共享的现有目录。示例只开放浏览、查看文件信息和预览。
-
-```powershell
+# 窗口 2：添加共享目录并发起配对（把示例目录与 IP 换成你自己的）
 .\build\panectl.exe share add movies 'D:\Movies' --browse --stat --preview
-.\build\panectl.exe pair --ttl 5m
+.\build\panectl.exe pair --ttl 5m --lan-hint 192.168.1.10:44772
 ```
 
-1. 解锁 Pane 并允许访问局域网，点 **Find computers**（查找电脑），在 **Nearby PC** 列表中选中你的电脑。
-2. 点 **Pair a computer**（配对电脑）→ **Scan QR code**（扫描二维码）。扫码会填入邀请，再点 **Verify invitation**（验证邀请）开始配对。
-3. 逐位核对两端的 **六位数**，完全一致才在电脑上输入 `y`。点 **Connect**（连接），打开 `movies` 并选择视频。
-
-如果找不到电脑，请先在 **Pairing IP and port** 中填写电脑的局域网 IP 和配对端口，再验证邀请。也可以用 `.\build\panectl.exe pair --lan-hint 192.168.1.10:44772` 生成带地址的邀请。请把示例 IP 换成电脑的实际地址。默认配对端口为 `44772`，业务端口为 `44771`。[连接说明](android/README.md)
+手机端也可在**「查找电脑」**中通过 mDNS 自动发现，或在**「配对 IP 和端口」**手动填入电脑的局域网 IP（默认配对端口 `44772`，业务端口 `44771`）。[连接说明](android/README.md)
 
 > [!IMPORTANT]
-> **安全边界提示**<br>
-> 局域网内也要验证设备身份。请保管好邀请，发现设备名不会获得访问权。路由、VPN、代理或重定向证据不足时会暂停传输。在电脑上用 `panectl devices` 查设备，用 `panectl revoke DEVICE_ID` 撤权。<br>
-> Android 17（API 37）上，常规发现和手动 IP 都需要 `ACCESS_LOCAL_NETWORK`。系统选择器只授权选中的服务。
+> **安全边界与代理共存**<br>
+> 电脑端可正常保持 Clash（系统代理或开启局域网直连的 TUN）运行，手机端也可保持日常代理与系统默认「私人 DNS」开启：手机端将局域网 Socket 直接绑定到物理 Wi-Fi/以太网网卡，电脑端继续核验物理硬件网卡、同网段直连路由、内核 Winsock 四元组以及双向 TLS 1.3 公钥指纹。若流量落入虚拟/VPN 网卡、跨网段或强制门户，仍会自动暂停保护。<br>
+> 局域网内默认不信任发现广播，请妥善保管配对邀请；可随时在桌面端或 `panectl revoke DEVICE_ID` 立即撤权。Android 17（API 37）上常规发现和手动 IP 需要 `ACCESS_LOCAL_NETWORK`，系统选择器只授权所选服务。
 
 > [!WARNING]
 > 共享目录重叠时按最严格的权限处理。文件身份或恢复能力无法确认时，电脑会拒绝操作。当前真实共享的回收功能已禁用（`recycle_unavailable`），不会退回永久删除。
@@ -111,7 +112,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 
 | 命令 | 用途 |
 | --- | --- |
-| `paned` | 在当前登录用户的会话中启动服务，按 Ctrl+C 停止。 |
+| `pane-desktop` | 轻量 Windows 桌面端（系统托盘 + Edge WebView2 图形控制台 + 原生文件夹选择器），零黑框，支持与 `panectl` 共存。 |
+| `paned` | 纯命令行服务端，在当前登录用户的会话中启动服务，按 Ctrl+C 停止。 |
 | `panectl` | 本机管理。用 `status` 看状态、`share list` 看共享、`pair` 配对、`devices` 查设备、`revoke DEVICE_ID` 撤权。 |
 | `scripts/verify-all.ps1` | 检查环境与协议，测试并打包两端，核验 APK，生成 `build/SHA256SUMS.txt`。 |
 | `scripts/build-android.ps1` | 默认跑单元测试并构建调试包，可追加 Gradle 任务名。 |

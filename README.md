@@ -29,39 +29,40 @@ Open Windows PowerShell 5.1 in the repository root. The scripts use Go 1.27.5 at
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 ```
 
-After all six stages pass, install `build/pane-debug.apk` on the phone. The Windows tools and checksum manifest are beside it. For an Android-only build, run the command below and install `android/app/build/outputs/apk/debug/app-debug.apk`.
+After all six stages pass, install `build/pane-debug.apk` on the phone (automatically follows Simplified Chinese or English system locales). Beside it are the lightweight desktop app `build/pane-desktop.exe`, CLI tools `paned.exe` / `panectl.exe`, and `build/SHA256SUMS.txt`. For an Android-only build, run the command below and install `android/app/build/outputs/apk/debug/app-debug.apk`.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug
 ```
 
-**2 · Start the PC service**
+**2 · Option A: Double-click the Windows desktop app (recommended)**
 
-Connect both devices to the same private LAN. Leave this terminal running.
+Connect both devices to the same private LAN. You do not need to disable Clash / browser system proxies on Windows, nor everyday phone VPNs or Android Private DNS.
+
+1. Double-click `.\build\pane-desktop.exe` (if FFmpeg is not on `PATH`, pass `--ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'` or place `ffmpeg.exe` and `ffprobe.exe` beside `pane-desktop.exe` or under `build\ffmpeg\bin\`).
+2. In the bilingual desktop panel, click **Add share** to pick a folder with the native Windows dialog and select its permissions (for video playback, grant browse, stat and preview).
+3. Click **Generate pairing QR** (automatically filters out virtual/VPN adapters and embeds the physical LAN IP). On Android, unlock Pane → **Pair a computer** → **Scan QR code** → **Verify invitation**.
+4. Compare **all six digits** on both screens and click **Approve** on the PC only when they match. Closing the window minimizes Pane to the system tray without interrupting playback.
+
+**3 · Option B: Headless CLI (optional)**
+
+If you prefer terminals, open two PowerShell windows under the same Windows account at the repository root:
 
 ```powershell
+# Window 1: start the daemon
 .\build\paned.exe --ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'
-```
 
-**3 · Share one folder and pair**
-
-Open a second terminal under the same Windows account at the repository root. Replace `D:\Movies` with an existing folder you are comfortable sharing. The example grants browsing, metadata and preview only.
-
-```powershell
+# Window 2: share a folder and create a pairing invite (replace folder and IP)
 .\build\panectl.exe share add movies 'D:\Movies' --browse --stat --preview
-.\build\panectl.exe pair --ttl 5m
+.\build\panectl.exe pair --ttl 5m --lan-hint 192.168.1.10:44772
 ```
 
-1. Unlock Pane, allow LAN access, tap **Find computers** and select your PC under **Nearby PC**.
-2. Tap **Pair a computer** → **Scan QR code**. Scanning fills in the invitation. Tap **Verify invitation** to start the exchange.
-3. Compare **all six digits** on both screens. Enter `y` on the PC only if they match. Tap **Connect**, open `movies` and select a video.
-
-If discovery fails, enter the PC’s LAN address and port in **Pairing IP and port** before verifying, or create the invitation with `.\build\panectl.exe pair --lan-hint 192.168.1.10:44772`. Replace the example IP with your PC’s address. The default pairing and business ports are `44772` and `44771` respectively. [Connection guide](android/README.md)
+Android also supports mDNS discovery (**Find computers**) and manual numeric IP entry (default ports: pairing `44772`, business `44771`). [Connection guide](android/README.md)
 
 > [!IMPORTANT]
-> **Security boundaries**<br>
-> Treat the LAN as untrusted. Keep the invitation private. A discovered name grants no access. Incomplete route, VPN, proxy or redirection evidence pauses traffic. Use `panectl devices` and `panectl revoke DEVICE_ID` on the PC to retire a phone.<br>
-> On Android 17 (API 37), discovery and manual IP both require `ACCESS_LOCAL_NETWORK`. The system picker grants access only to the selected service.
+> **Security boundaries and proxy coexistence**<br>
+> Windows browser proxies / Clash (including TUN mode with LAN direct) and Android VPNs / Private DNS can remain enabled: Android binds LAN sockets directly to the physical Wi-Fi/Ethernet `Network`, while Windows verifies hardware interface status, on-link subnet routing, kernel Winsock 4-tuples, and pinned TLS 1.3 mTLS. Traffic routed into a virtual/VPN interface, off-subnet hop or captive portal still fails closed.<br>
+> Discovery grants no access; keep invitations private and revoke devices anytime from Pane Desktop or `panectl revoke DEVICE_ID`. On Android 17 (API 37), general discovery and manual IP require `ACCESS_LOCAL_NETWORK`, while the system picker grants access only to the selected service.
 
 > [!WARNING]
 > Overlapping shares use the strictest permissions. If file identity or recovery is uncertain, the PC refuses the operation. Live recycling is disabled (`recycle_unavailable`). There is no permanent-delete fallback.
@@ -111,7 +112,8 @@ Use `.\build\` for the packaged programs. Run the last two commands from `daemon
 
 | Command | Purpose |
 | --- | --- |
-| `paned` | Run the daemon in the signed-in Windows session. Stop with Ctrl+C. |
+| `pane-desktop` | Lightweight Windows tray + Edge WebView2 desktop console with native folder picker (coexists with `panectl`). |
+| `paned` | Run the headless daemon in the signed-in Windows session. Stop with Ctrl+C. |
 | `panectl` | Use `status`, `share list`, `pair`, `devices` and `revoke DEVICE_ID` locally. |
 | `scripts/verify-all.ps1` | Audit, test, build, verify the APK and write `build/SHA256SUMS.txt`. |
 | `scripts/build-android.ps1` | Run Android unit tests and assemble debug by default. Accepts Gradle task names. |

@@ -181,7 +181,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- [ ] **T12｜Windows 轻量桌面端 `pane-desktop.exe`（系统托盘 + Edge WebView2 图形控制台 + 原生文件夹选择器）**
+- [x] **T12｜Windows 轻量桌面端 `pane-desktop.exe`（系统托盘 + Edge WebView2 图形控制台 + 原生文件夹选择器）**（已合并 `3e094c9`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 新增 `daemon/internal/desktop` 与 `daemon/cmd/pane-desktop`（零 CGO `CGO_ENABLED=0`，无终端黑框 `-ldflags="-H=windowsgui"`），单程序内托管 `paned` 服务，同时完全兼容现有 `paned.exe` 与 `panectl.exe` CLI。

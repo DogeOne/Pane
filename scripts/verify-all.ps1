@@ -55,8 +55,17 @@ function Test-GoResults([string[]]$Lines) {
         if (!$passed.Contains("pane/daemon/internal/$test")) { throw "Missing passing Go vector test: $test" }
         Write-Host "PASS $test"
     }
-    if ($packages.Count -lt 20) { throw "Expected at least 20 tested Go packages, got $($packages.Count)" }
+    if ($packages.Count -lt 22) { throw "Expected at least 22 tested Go packages, got $($packages.Count)" }
     return $packages.Count
+}
+
+function Test-WindowsGuiSubsystem([string]$Exe) {
+    $bytes = [IO.File]::ReadAllBytes($Exe)
+    if ($bytes.Length -lt 0x100 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "Invalid PE header in $Exe" }
+    $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ($pe -le 0 -or $pe + 94 -gt $bytes.Length) { throw "Invalid PE offset in $Exe" }
+    $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+    if ($subsystem -ne 2) { throw "Expected Windows GUI subsystem (2) for $Exe, got $subsystem" }
 }
 
 function Get-ToolVersion([string]$Program, [string]$Option, [string]$Pattern) {
@@ -144,12 +153,18 @@ function Invoke-Verification {
             Invoke-Checked $exe @('--help') | Out-Null
             Write-Output "PASS $name.exe --help exit 0"
         }
+        $desktopExe = "$build\pane-desktop.exe"
+        Invoke-Checked "$go\go.exe" @('build','-mod=readonly','-trimpath','-buildvcs=false','-ldflags=-H=windowsgui','-o',$desktopExe,'./cmd/pane-desktop')
+        Test-WindowsGuiSubsystem $desktopExe
+        Invoke-Checked $desktopExe @('--version') | Out-Null
+        Invoke-Checked $desktopExe @('--help') | Out-Null
+        Write-Output 'PASS pane-desktop.exe (PE subsystem=2 Windows GUI) --version & --help exit 0'
     } finally { Pop-Location }
     Copy-Item -LiteralPath $apk -Destination "$build\pane-debug.apk" -Force
     if ((Get-FileHash -LiteralPath $apk).Hash -ne (Get-FileHash -LiteralPath "$build\pane-debug.apk").Hash) {
         throw 'APK copy mismatch'
     }
-    $results.Add('paned.exe, panectl.exe and pane-debug.apk')
+    $results.Add('pane-desktop.exe, paned.exe, panectl.exe and pane-debug.apk')
 
     Write-Output '[6/6] Build provenance and SHA-256'
     $commit = Invoke-Checked 'git.exe' @('rev-parse','--verify','HEAD')
@@ -162,7 +177,7 @@ function Invoke-Verification {
         "# FFprobe $(Get-ToolVersion "$media\ffprobe.exe" '-version' '^ffprobe version (\S+)')"
         "# JDK $(Get-ToolVersion "$jdk\bin\javac.exe" '-version' '^javac (\S+)') / $gradle"
         "# Android target 37 / Build Tools 36.0.0 / aapt2 $(Get-ToolVersion "$tools\aapt2.exe" version '^Android Asset Packaging Tool .* (\S+)$') / apksigner $(Get-ToolVersion "$tools\apksigner.bat" version '^(\d+\.\S+)$')"
-        foreach ($name in 'paned.exe','panectl.exe','pane-debug.apk') {
+        foreach ($name in 'pane-desktop.exe','paned.exe','panectl.exe','pane-debug.apk') {
             $file = Get-Item -LiteralPath "$build\$name"
             if ($file.Length -eq 0) { throw "Empty artifact $name" }
             "# $name $($file.Length) bytes"
