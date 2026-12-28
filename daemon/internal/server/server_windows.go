@@ -150,7 +150,7 @@ func Start(c Config) (*Server, error) {
 	cancel()
 	s.agentSlots = make(chan struct{}, 8)
 	s.agents = agent.NewManager(agent.Options{
-		DataDir: dir, DefaultDir: s.agentWorkspace, Command: c.AgentCommand,
+		DataDir: dir, Ledger: s.ledger, DefaultDir: s.agentWorkspace, Command: c.AgentCommand,
 		Discover: c.AgentDiscover, ApprovalTTL: c.AgentApprovalTTL, OnEvent: s.agentEvent,
 	})
 	s.pairing = admin.NewPairing(pairing.NewHost(s.db))

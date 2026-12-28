@@ -125,6 +125,14 @@ func agentCenter(t *testing.T, provider string) {
 	tablet, _ := pair("tablet")
 	p := connect(t, s.businessListener, phone, pin)
 
+	// Direct reconnects must not depend on a preceding overview refresh.
+	if provider == agent.Antigravity {
+		p.raw("POST", "agents/session/send", agent.SendRequest{SessionID: "archive", Message: "blocked", IdempotencyKey: "cold"}, nil, 409)
+	}
+	archive, _ := p.do("GET", "/v1/agents/session?sessionId=archive", nil, nil, 200)
+	if !bytes.Contains(archive, []byte(`"messages":[]`)) || !bytes.Contains(archive, []byte(`"pendingApprovals":[]`)) {
+		t.Fatal("missing arrays")
+	}
 	overview := func() agentOverview {
 		var v agentOverview
 		p.raw("GET", "agents/overview", nil, &v, 200)
@@ -136,10 +144,6 @@ func agentCenter(t *testing.T, provider string) {
 	first := overview()
 	if len(first.Sessions) != 1 || first.Sessions[0].Writable || first.Sessions[0].Source != "cli_discovered" || len(first.PendingApprovals) != 0 {
 		t.Fatal(first)
-	}
-	archive, _ := p.do("GET", "/v1/agents/session?sessionId=archive", nil, nil, 200)
-	if !bytes.Contains(archive, []byte(`"messages":[]`)) || !bytes.Contains(archive, []byte(`"pendingApprovals":[]`)) {
-		t.Fatal("missing arrays")
 	}
 	for _, path := range []string{"agents/overview?sessionId=x", "agents/session", "agents/session?sessionId=x&foo=z", "agents/session?sessionId=x&sessionId=y", "shares?sessionId=x"} {
 		p.raw("GET", path, nil, nil, 400)
@@ -253,6 +257,9 @@ func agentCenter(t *testing.T, provider string) {
 	}
 	send("reject")
 	d = detail("awaiting_approval")
+	if provider == agent.Codex && (!strings.Contains(d.PendingApprovals[0].Detail, "delete C:/other/test.txt") || strings.Contains(d.PendingApprovals[0].Detail, root)) {
+		t.Fatal("file approval omitted the actual operation or substituted the workspace")
+	}
 	decide.ApprovalID = d.PendingApprovals[0].ApprovalID
 	decide.IdempotencyKey = "deny"
 	p.raw("POST", "agents/approval/decide", decide, &result, 200)

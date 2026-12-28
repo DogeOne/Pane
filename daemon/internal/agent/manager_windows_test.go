@@ -227,12 +227,14 @@ func TestTreeCloseAndAdmission(t *testing.T) {
 
 func TestWorkspaceAdmission(t *testing.T) {
 	private := t.TempDir()
+	// Initialize the ledger before populating the private tree. The store
+	// can only secure a new directory while it is empty.
+	m := NewManager(Options{DataDir: private, Command: func(string) *exec.Cmd { t.Fatal("unexpected process"); return nil }})
+	defer m.Close()
 	nested := filepath.Join(private, "nested")
 	if err := os.Mkdir(nested, 0700); err != nil {
 		t.Fatal(err)
 	}
-	m := NewManager(Options{DataDir: private, Command: func(string) *exec.Cmd { t.Fatal("unexpected process"); return nil }})
-	defer m.Close()
 	for _, dir := range []string{"relative", `\\host\share`, `\\?\C:\Windows`, private, nested, strings.ToUpper(nested), filepath.Join(nested, "absent"), os.Args[0]} {
 		if _, err := m.Create(t.Context(), "phone", CreateRequest{Provider: Codex, CWD: dir, IdempotencyKey: "cwd"}); !errors.Is(err, crypto.ErrWire) {
 			t.Fatal(dir, err)

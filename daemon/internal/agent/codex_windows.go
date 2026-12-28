@@ -32,7 +32,11 @@ type codexTurn struct{ ID, Status string }
 type codexParams struct {
 	ThreadID, TurnID, ItemID, Delta string
 	Turn                            codexTurn
-	Item                            struct{ ID, Type, Text, Command, AggregatedOutput string }
+	Item                            struct {
+		ID, Type, Text, Command, AggregatedOutput string
+		Changes                                   json.RawMessage
+	}
+	Changes                         json.RawMessage
 	RequestID                       json.RawMessage
 	Command, Reason, GrantRoot, CWD string
 	Permissions                     json.RawMessage
@@ -119,9 +123,13 @@ func (s *managed) codex(p packet) *events.Event {
 		switch v.Item.Type {
 		case "commandExecution":
 			s.message("tool", v.Item.Command+"\n", v.Item.ID, false)
-		case "fileChange", "mcpToolCall":
+		case "fileChange":
+			s.trackPatch(patchKey{v.TurnID, v.Item.ID}, v.Item.Changes)
+		case "mcpToolCall":
 			s.message("tool", v.Item.Type, v.Item.ID, false)
 		}
+	case "item/fileChange/patchUpdated":
+		s.trackPatch(patchKey{v.TurnID, v.ItemID}, v.Changes)
 	case "item/agentMessage/delta":
 		s.message("assistant", v.Delta, v.ItemID, true)
 	case "item/commandExecution/outputDelta", "item/fileChange/outputDelta":
@@ -132,7 +140,12 @@ func (s *managed) codex(p packet) *events.Event {
 			s.message("assistant", v.Item.Text, v.Item.ID, false)
 		case "commandExecution":
 			s.message("tool", v.Item.AggregatedOutput, v.Item.ID, false)
-		case "fileChange", "mcpToolCall":
+		case "fileChange":
+			key := patchKey{v.TurnID, v.Item.ID}
+			s.trackPatch(key, v.Item.Changes)
+			delete(s.patches, key)
+			s.invalidatePatch(key)
+		case "mcpToolCall":
 			s.message("tool", v.Item.Type, v.Item.ID, false)
 		}
 	case "error":
@@ -151,11 +164,7 @@ func (s *managed) codexApproval(p packet, v codexParams) *events.Event {
 		summary = "Run command"
 		action = strings.TrimSpace(strings.Join([]string{v.Command, v.NetworkApprovalContext.Host, v.CWD}, "\n"))
 	case "item/fileChange/requestApproval":
-		summary = "Apply file changes"
-		action = v.GrantRoot
-		if action == "" {
-			action = s.CWD
-		}
+		return s.requestPatch(p.ID, v, allow, deny)
 	case "item/permissions/requestApproval":
 		summary = "Grant permissions for this turn"
 		action = string(v.Permissions)

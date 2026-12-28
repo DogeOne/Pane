@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS receipt_scopes (
  PRIMARY KEY(device_id,idempotency_key),
  FOREIGN KEY(device_id,idempotency_key) REFERENCES operations(device_id,idempotency_key)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS agent_receipts (
+ device_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, response BLOB NOT NULL,
+ PRIMARY KEY(device_id,idempotency_key),
+ FOREIGN KEY(device_id,idempotency_key) REFERENCES operations(device_id,idempotency_key)
+) STRICT;
 CREATE TABLE IF NOT EXISTS approval_claims (
  agent_instance TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
  approval_id TEXT NOT NULL, version INTEGER NOT NULL, expires_at TEXT NOT NULL,
@@ -100,7 +105,7 @@ type Authority func(context.Context, ApprovalTarget) (live ApprovalTarget, pendi
 type Effect func(context.Context) (State, error)
 
 func (l *Ledger) Execute(ctx context.Context, device string, b Binding, body Body, authority Authority, effect Effect) (Record, error) {
-	return l.execute(ctx, device, b, body, nil, authority, effect)
+	return l.execute(ctx, device, b, body, nil, authority, effect, nil)
 }
 
 // ExecuteScoped commits server-derived authorization metadata in the same
@@ -109,10 +114,41 @@ func (l *Ledger) ExecuteScoped(ctx context.Context, device string, b Binding, bo
 	if len(scope) == 0 || b.ApprovalRef != nil {
 		return Record{}, crypto.ErrWire
 	}
-	return l.execute(ctx, device, b, body, scope, nil, effect)
+	return l.execute(ctx, device, b, body, scope, nil, effect, nil)
 }
 
-func (l *Ledger) execute(ctx context.Context, device string, b Binding, body Body, scope []byte, authority Authority, effect Effect) (Record, error) {
+// ExecuteAgent uses the same reservations and approval claims as Execute.
+// The non-enveloped agent API needs its original response on replay, even
+// when the CLI and its live session are gone. Never re-run a missing receipt.
+func (l *Ledger) ExecuteAgent(ctx context.Context, device string, b Binding, body Body, authority Authority, effect func() ([]byte, error)) ([]byte, error) {
+	if effect == nil {
+		return nil, crypto.ErrWire
+	}
+	var response []byte
+	r, err := l.execute(ctx, device, b, body, nil, authority, func(context.Context) (State, error) {
+		var err error
+		response, err = effect()
+		if err != nil || len(response) == 0 {
+			return Uncertain, err
+		}
+		return Succeeded, nil
+	}, &response)
+	if err != nil {
+		return nil, err
+	}
+	if r.State != Succeeded {
+		return nil, ErrUnproven
+	}
+	if response == nil {
+		err = l.db.QueryRowContext(ctx, "SELECT response FROM agent_receipts WHERE device_id=? AND idempotency_key=?", device, b.IdempotencyKey).Scan(&response)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrUnproven
+		}
+	}
+	return response, err
+}
+
+func (l *Ledger) execute(ctx context.Context, device string, b Binding, body Body, scope []byte, authority Authority, effect Effect, response *[]byte) (Record, error) {
 	if err := b.Lookup().check(device); err != nil {
 		return Record{}, err
 	}
@@ -156,6 +192,9 @@ func (l *Ledger) execute(ctx context.Context, device string, b Binding, body Bod
 		if err == nil {
 			err = ErrUnproven
 		}
+	}
+	if response != nil && state == Succeeded {
+		return l.commitAgent(r, *response)
 	}
 	result, saveErr := l.transition(r, state)
 	return result, errors.Join(err, saveErr)
@@ -343,7 +382,31 @@ func (l *Ledger) claim(ctx context.Context, tx *sql.Tx, q Lookup, a ApprovalTarg
 }
 
 func (l *Ledger) transition(r Record, to State) (Record, error) {
-	res, err := l.db.Exec(`UPDATE operations SET state=? WHERE device_id=? AND idempotency_key=? AND state=?`,
+	return transition(l.db, r, to)
+}
+
+// Commit result and state together independently of the HTTP context. A
+// failed commit leaves a pending reservation for startup recovery.
+func (l *Ledger) commitAgent(r Record, response []byte) (Record, error) {
+	tx, err := l.db.Begin()
+	if err != nil {
+		return r, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("INSERT INTO agent_receipts VALUES(?,?,?)", r.Binding.DeviceID, r.Binding.IdempotencyKey, response); err != nil {
+		return r, err
+	}
+	result, err := transition(tx, r, Succeeded)
+	if err != nil {
+		return r, err
+	}
+	return result, tx.Commit()
+}
+
+func transition(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, r Record, to State) (Record, error) {
+	res, err := db.Exec(`UPDATE operations SET state=? WHERE device_id=? AND idempotency_key=? AND state=?`,
 		to, r.Binding.DeviceID, r.Binding.IdempotencyKey, r.State)
 	if err != nil {
 		return r, err

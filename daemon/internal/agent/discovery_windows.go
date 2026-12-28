@@ -90,6 +90,17 @@ func recent(codex, agy string, now time.Time) []AgentSession {
 	return kept
 }
 
+// Direct reconnects can precede the first overview. Keep directory I/O
+// outside the state lock and let refresh coalesce concurrent cache misses.
+func (m *Manager) discoverIfUnmanaged(id string) {
+	m.mu.Lock()
+	managed := m.sessions[id] != nil
+	m.mu.Unlock()
+	if !managed {
+		m.refresh()
+	}
+}
+
 func (m *Manager) refresh() {
 	m.discoveryMu.Lock()
 	defer m.discoveryMu.Unlock()

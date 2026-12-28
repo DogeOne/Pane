@@ -13,6 +13,7 @@ import (
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/events"
 	"pane/daemon/internal/files"
+	"pane/daemon/internal/idempotency"
 )
 
 var (
@@ -74,6 +75,7 @@ type SendRequest struct {
 
 type Options struct {
 	DataDir     string
+	Ledger      *idempotency.Ledger // borrowed from the host, if provided
 	DefaultDir  func() (string, error)
 	Command     Command
 	Discover    func() []AgentSession
@@ -86,6 +88,7 @@ type Manager struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	workers sync.WaitGroup
+	ledger  *idempotency.Ledger
 
 	// Serializes admission with Close and all state transitions, including
 	// approval claims. Never held across child I/O or callbacks.
@@ -93,7 +96,7 @@ type Manager struct {
 	active      int
 	sessions    map[string]*managed
 	pending     map[string]*pending
-	retries     map[retryKey]*receipt
+	inflight    map[retryKey]chan struct{}
 	discovered  map[string]AgentSession
 	discoveryMu sync.Mutex
 	refreshAt   time.Time
@@ -107,6 +110,7 @@ type managed struct {
 	out              chan object
 	instance, remote string
 	turn, remoteTurn string
+	patches          map[patchKey]filePatch
 	requestID        int
 	deadline         time.Time
 	messages         []Message
@@ -127,7 +131,12 @@ func NewManager(o Options) *Manager {
 		o.ApprovalTTL = 5 * time.Minute
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{opts: o, ctx: ctx, cancel: cancel, sessions: make(map[string]*managed), pending: make(map[string]*pending), retries: make(map[retryKey]*receipt)}
+	m := &Manager{opts: o, ctx: ctx, cancel: cancel, sessions: make(map[string]*managed), pending: make(map[string]*pending), inflight: make(map[retryKey]chan struct{}), ledger: o.Ledger}
+	// Standalone managers own the same exclusive ledger as a normal host.
+	// If opening it fails, leave writes disabled. Never fall back to memory.
+	if m.ledger == nil && o.DataDir != "" {
+		m.ledger, _ = idempotency.Open(filepath.Join(o.DataDir, "operations.db"))
+	}
 	m.workers.Go(m.sweep)
 	return m
 }
@@ -137,6 +146,9 @@ func (m *Manager) Close() {
 	m.cancel()
 	m.mu.Unlock()
 	m.workers.Wait()
+	if m.opts.Ledger == nil && m.ledger != nil {
+		_ = m.ledger.Close()
+	}
 }
 
 func (m *Manager) sweep() {
@@ -158,11 +170,6 @@ func (m *Manager) sweep() {
 					m.answer(id, false)
 				}
 			}
-			for key, r := range m.retries {
-				if !r.expires.IsZero() && !now.Before(r.expires) {
-					delete(m.retries, key)
-				}
-			}
 			m.mu.Unlock()
 		}
 	}
@@ -174,82 +181,53 @@ func (m *Manager) emit(e *events.Event) {
 	}
 }
 
-// Keys bind the entire operation, including its arguments, across all devices'
-// concurrent HTTP/2 streams. Store no prompt bodies. Never evict a live claim.
-type retryKey struct{ device, key string }
-type receipt struct {
-	digest  string
-	done    chan struct{}
-	value   any
-	err     error
-	expires time.Time
-}
-
-func once[T any](ctx context.Context, m *Manager, device, key string, body any, fn func() (T, error)) (T, error) {
-	var zero T
-	if !crypto.ValidID(device) || !crypto.ValidID(key) {
-		return zero, crypto.ErrWire
-	}
-	digest, err := crypto.Digest(body)
-	if err != nil {
-		return zero, crypto.ErrWire
-	}
-	k := retryKey{device, key}
-	m.mu.Lock()
-	if m.ctx.Err() != nil || ctx.Err() != nil {
-		m.mu.Unlock()
-		return zero, ErrUnavailable
-	}
-	if r := m.retries[k]; r != nil {
-		m.mu.Unlock()
-		if r.digest != digest {
-			return zero, ErrConflict
-		}
-		select {
-		case <-ctx.Done():
-			return zero, ErrUnavailable
-		case <-r.done:
-			if r.err != nil {
-				return zero, r.err
-			}
-			v, ok := r.value.(T)
-			if !ok {
-				return zero, ErrConflict
-			}
-			return v, nil
-		}
-	}
-	if len(m.retries) >= 4096 {
-		m.mu.Unlock()
-		return zero, ErrCapacity
-	}
-	r := &receipt{digest: digest, done: make(chan struct{})}
-	m.retries[k] = r
-	m.mu.Unlock()
-	v, err := fn()
-	m.mu.Lock()
-	if err != nil {
-		delete(m.retries, k)
-	}
-	r.value, r.err, r.expires = v, err, time.Now().Add(24*time.Hour)
-	close(r.done)
-	m.mu.Unlock()
-	return v, err
-}
-
 func (m *Manager) Create(ctx context.Context, device string, q CreateRequest) (AgentSession, error) {
 	if (q.Provider != Codex && q.Provider != Antigravity) || len(q.Title) > 512 || len(q.Prompt) > 64<<10 || len(q.CWD) > 32767 {
 		return AgentSession{}, crypto.ErrWire
 	}
-	return once(ctx, m, device, q.IdempotencyKey, q, func() (AgentSession, error) {
-		return m.create(ctx, q)
+	body := idempotency.Body{Target: q.Provider, Arguments: object{"cwd": q.CWD, "title": q.Title, "prompt": q.Prompt}}
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	prepare := func() error {
+		m.mu.Lock()
+		full := m.active >= maxSessions
+		m.mu.Unlock()
+		if full {
+			return ErrCapacity
+		}
+		var err error
+		if q.CWD == "" {
+			q.CWD, err = m.opts.DefaultDir()
+			if err != nil {
+				return ErrUnavailable
+			}
+		}
+		if !filepath.IsAbs(q.CWD) || len(filepath.VolumeName(q.CWD)) != 2 {
+			return crypto.ErrWire
+		}
+		q.CWD = filepath.Clean(q.CWD)
+		release, err = files.PinWorkspace(q.CWD, m.opts.DataDir)
+		if err != nil {
+			return crypto.ErrWire
+		}
+		return nil
+	}
+	return once(ctx, m, device, q.IdempotencyKey, "create_task", body, prepare, func() (AgentSession, error) {
+		unpin := release
+		release = nil // transfer ownership to the process, including launch failure
+		return m.create(ctx, q, unpin)
 	})
 }
 
-func (m *Manager) create(ctx context.Context, q CreateRequest) (result AgentSession, err error) {
+func (m *Manager) create(ctx context.Context, q CreateRequest, release func()) (result AgentSession, err error) {
 	m.mu.Lock()
 	if m.ctx.Err() != nil || m.active >= maxSessions {
 		m.mu.Unlock()
+		release()
 		return result, ErrCapacity
 	}
 	m.active++
@@ -257,16 +235,13 @@ func (m *Manager) create(ctx context.Context, q CreateRequest) (result AgentSess
 	m.mu.Unlock()
 	// Transfer ownership to the reader only after a successful handshake.
 	life, cancel := context.WithCancel(m.ctx)
-	var release func()
 	var r *rpc
 	cleanup := func() {
 		cancel()
 		if r != nil {
 			r.close()
 		}
-		if release != nil {
-			release()
-		}
+		release()
 		m.mu.Lock()
 		m.active--
 		m.mu.Unlock()
@@ -278,20 +253,6 @@ func (m *Manager) create(ctx context.Context, q CreateRequest) (result AgentSess
 		}
 	}()
 	cwd := q.CWD
-	if cwd == "" {
-		cwd, err = m.opts.DefaultDir()
-		if err != nil {
-			return result, ErrUnavailable
-		}
-	}
-	if !filepath.IsAbs(cwd) || len(filepath.VolumeName(cwd)) != 2 {
-		return result, crypto.ErrWire
-	}
-	cwd = filepath.Clean(cwd)
-	release, err = files.PinWorkspace(cwd, m.opts.DataDir)
-	if err != nil {
-		return result, crypto.ErrWire
-	}
 	if ctx.Err() != nil {
 		return result, ErrUnavailable
 	}
@@ -364,7 +325,18 @@ func (m *Manager) Send(ctx context.Context, device string, q SendRequest) (Agent
 	if !crypto.ValidID(q.SessionID) || strings.TrimSpace(q.Message) == "" || len(q.Message) > 64<<10 {
 		return AgentSession{}, crypto.ErrWire
 	}
-	return once(ctx, m, device, q.IdempotencyKey, q, func() (AgentSession, error) {
+	body := idempotency.Body{Target: q.SessionID, Arguments: object{"message": q.Message}}
+	prepare := func() error {
+		m.discoverIfUnmanaged(q.SessionID)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		s, err := m.lookup(q.SessionID)
+		if err == nil && s.turn != "" {
+			return ErrConflict
+		}
+		return err
+	}
+	return once(ctx, m, device, q.IdempotencyKey, "send_message", body, prepare, func() (AgentSession, error) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		s, err := m.lookup(q.SessionID)
@@ -409,6 +381,7 @@ func (m *Manager) Interrupt(ctx context.Context, id string) (AgentSession, error
 	if !crypto.ValidID(id) {
 		return AgentSession{}, crypto.ErrWire
 	}
+	m.discoverIfUnmanaged(id)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, err := m.lookup(id)
@@ -460,6 +433,7 @@ func (s *managed) finish(failed bool) *events.Event {
 	}
 	e := &events.Event{Agent: s.Provider, EventType: typ, DedupeKey: typ + "_" + s.turn, Delivery: events.DirectOnly}
 	s.turn, s.remoteTurn = "", ""
+	s.patches = nil
 	s.Status = "idle"
 	s.UpdatedAt = time.Now().UTC()
 	s.deadline = s.UpdatedAt.Add(idleLimit)
@@ -511,6 +485,7 @@ func (m *Manager) Session(id string) (Detail, error) {
 	if !crypto.ValidID(id) {
 		return Detail{}, crypto.ErrWire
 	}
+	m.discoverIfUnmanaged(id)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s := m.sessions[id]; s != nil {

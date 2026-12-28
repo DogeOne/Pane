@@ -34,6 +34,7 @@ type Decision struct {
 
 type pending struct {
 	Approval
+	patch       patchKey
 	session     *managed
 	request     json.RawMessage
 	allow, deny object
@@ -84,7 +85,7 @@ func (s *managed) ask(id json.RawMessage, summary, detail string, allow, deny ob
 	}
 	// Never truncate the action being consented to or grant a persistent
 	// permission when the CLI did not offer a one-time option.
-	if s.turn == "" || s.Status == "interrupting" || count >= 16 || len(detail) > 8192 || allow == nil {
+	if s.turn == "" || s.Status == "interrupting" || count >= 16 || len(detail) > maxApprovalDetail || allow == nil {
 		s.queue(object{"id": id, "result": deny})
 		return nil
 	}
@@ -123,7 +124,12 @@ func (m *Manager) Decide(ctx context.Context, device string, q DecisionRequest) 
 	if !crypto.ValidID(q.ApprovalID) || (q.Decision != "approve" && q.Decision != "reject") {
 		return Decision{}, crypto.ErrWire
 	}
-	return once(ctx, m, device, q.IdempotencyKey, q, func() (Decision, error) {
+	op := "approve"
+	if q.Decision == "reject" {
+		op = "deny"
+	}
+	body := idempotency.Body{Target: q.ApprovalID, Arguments: object{"decision": q.Decision}}
+	return once(ctx, m, device, q.IdempotencyKey, op, body, nil, func() (Decision, error) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if ctx.Err() != nil {

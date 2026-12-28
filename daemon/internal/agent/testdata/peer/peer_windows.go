@@ -83,6 +83,9 @@ func Run(t *testing.T) {
 	cwd, _ := os.Getwd()
 	init := read("initialize")
 	check(init.Params.ClientInfo.Name != "" && len(init.ID) != 0)
+	if provider == "crash-at-init" {
+		os.Exit(2)
+	}
 	if provider == "hang" {
 		time.Sleep(90 * time.Second)
 		os.Exit(1)
@@ -173,6 +176,11 @@ func Run(t *testing.T) {
 					params["permissions"] = obj{"network": obj{"enabled": true}}
 				} else if text == "reject" {
 					method = "item/fileChange/requestApproval"
+					notify("item/started", obj{"threadId": "thread", "turnId": turn, "item": obj{
+						"id": "tool", "type": "fileChange", "status": "inProgress",
+						"changes": []obj{{"kind": obj{"type": "delete"}, "path": "C:/other/test.txt", "diff": "-old"}},
+					}})
+					params = obj{"itemId": "tool", "threadId": "thread", "turnId": turn, "startedAtMs": 50}
 				}
 				write(obj{"method": method, "params": params, "id": "approval-" + turn})
 				res := read("")
