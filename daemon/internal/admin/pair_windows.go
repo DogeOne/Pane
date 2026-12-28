@@ -136,12 +136,39 @@ func (p *Pairing) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Reply(w, i, e)
 			return
 		}
-	case "/pair/wait":
+	case "/pair/cancel":
+		// Retire just this local approval slot, even before a phone arrives.
+		// A late signed response cannot get approval without the slot.
+		req, err := Read[ID](r)
+		p.mu.Lock()
+		q := p.pending[req.ID]
+		ok := err == nil && q != nil && !q.decided
+		if ok {
+			delete(p.pending, req.ID)
+			q.timer.Stop()
+			close(q.expired)
+		}
+		p.mu.Unlock()
+		if ok {
+			Reply(w, struct{}{}, nil)
+			return
+		}
+	case "/pair/wait", "/pair/closed":
 		req, err := Read[ID](r)
 		p.mu.Lock()
 		q := p.pending[req.ID]
 		p.mu.Unlock()
 		if err == nil && q != nil {
+			// After displaying the SAS, stop offering approval immediately
+			// if the phone disconnects before the local decision.
+			if r.URL.Path == "/pair/closed" {
+				select {
+				case <-q.expired:
+					Reply(w, struct{}{}, nil)
+				case <-r.Context().Done():
+				}
+				return
+			}
 			select {
 			case <-q.ready:
 				Reply(w, q.display, nil)
