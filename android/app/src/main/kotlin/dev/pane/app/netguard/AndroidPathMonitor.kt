@@ -73,8 +73,23 @@ class AndroidPathMonitor internal constructor(
         }
         override fun onLosing(network: Network, maxMsToLive: Int) = scheduleRecheck()
         override fun onUnavailable() = scheduleRecheck()
-        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = scheduleRecheck()
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = scheduleRecheck()
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+            if (closed) return
+            // Even a transient change must retire requests before a later callback
+            // can restore the original evidence and coalesce with this recheck.
+            if (network.networkHandle == guard.activeLanHandle) {
+                val link = try { properties.fingerprint() } catch (_: RuntimeException) { null }
+                pauseIfAffected(network) { it.link != link }
+            }
+            scheduleRecheck()
+        }
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (closed) return
+            if (!capabilities.isHardwareLan() || capabilities.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL)) {
+                pauseIfAffected(network) { true }
+            }
+            scheduleRecheck()
+        }
         override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
             if (closed) return
             if (blocked) {
@@ -107,8 +122,25 @@ class AndroidPathMonitor internal constructor(
         } catch (_: RuntimeException) { close() }
     }
 
-    private fun pauseIfAffected(network: Network) {
-        if (guard.pause(network.networkHandle) != null) report(DirectPathState.PAUSED_NETWORK_CHANGE)
+    private fun pauseIfAffected(network: Network, invalidates: ((VerifiedPath) -> Boolean)? = null) {
+        if (guard.pause(network.networkHandle, invalidates) != null) report(DirectPathState.PAUSED_NETWORK_CHANGE)
+    }
+
+    private fun NetworkCapabilities.isHardwareLan() =
+        (hasTransport(TRANSPORT_WIFI) || hasTransport(TRANSPORT_ETHERNET)) &&
+            hasCapability(NET_CAPABILITY_NOT_VPN) && !hasTransport(TRANSPORT_VPN) && !hasTransport(TRANSPORT_CELLULAR)
+
+    private fun LinkProperties.fingerprint(): LinkFingerprint {
+        val prefixes = linkAddresses.mapTo(mutableSetOf()) { Prefix(it.address, it.prefixLength) }
+        val paths = routes.mapTo(mutableSetOf()) { route ->
+            val destination = route.destination
+            val type = if (Build.VERSION.SDK_INT >= 33) route.type else null
+            val direct = route.getInterface() == interfaceName &&
+                route.gateway?.isAnyLocalAddress != false &&
+                (Build.VERSION.SDK_INT < 33 || type == RouteInfo.RTN_UNICAST)
+            Route(Prefix(destination.address, destination.prefixLength), direct, route.gateway, route.getInterface(), type)
+        }
+        return LinkFingerprint(interfaceName, prefixes, paths)
     }
 
     // The two callbacks often deliver the same burst. Read a fresh snapshot off the
@@ -141,12 +173,7 @@ class AndroidPathMonitor internal constructor(
         // bypasses system HTTP proxies and unrelated VPNs (e.g. Clash/Shadowrocket)
         // so LAN traffic stays direct without forcing the user to turn off their proxy.
         val remote = guard.peer.address
-        val hardware = snapshots.entries.filter { (_, pair) ->
-            val c = pair.first
-            (c.hasTransport(TRANSPORT_WIFI) || c.hasTransport(TRANSPORT_ETHERNET)) &&
-                c.hasCapability(NET_CAPABILITY_NOT_VPN) && !c.hasTransport(TRANSPORT_VPN) &&
-                !c.hasTransport(TRANSPORT_CELLULAR)
-        }
+        val hardware = snapshots.entries.filter { (_, pair) -> pair.first.isHardwareLan() }
         val matchingLan = hardware.filter { (_, pair) ->
             pair.second.linkAddresses.any { Prefix(it.address, it.prefixLength).matches(remote) }
         }
@@ -162,15 +189,7 @@ class AndroidPathMonitor internal constructor(
         val name = link.interfaceName ?: return Evidence()
         val adapter = adapterLookup(name) ?: return Evidence()
         if (!adapter.up || adapter.loopback || adapter.pointToPoint) return Evidence()
-        val localAddresses = adapter.addresses
-        val routes = link.routes.map { route ->
-            val destination = route.destination
-            val type = if (Build.VERSION.SDK_INT >= 33) route.type else null
-            val direct = route.getInterface() == name &&
-                route.gateway?.isAnyLocalAddress != false &&
-                (Build.VERSION.SDK_INT < 33 || type == RouteInfo.RTN_UNICAST)
-            Route(Prefix(destination.address, destination.prefixLength), direct, route.gateway, route.getInterface(), type)
-        }
+        val fingerprint = link.fingerprint()
         // Cellular/IMS/VPN membership may change while reading a perfectly stable LAN.
         if (lanNet !in manager.allNetworks || lanNet in blockedNetworks || lanNet in lostNetworks) return Evidence()
         return Evidence(
@@ -178,8 +197,9 @@ class AndroidPathMonitor internal constructor(
             interfaceName = name,
             wifi = caps.hasTransport(TRANSPORT_WIFI),
             ethernet = caps.hasTransport(TRANSPORT_ETHERNET),
-            local = link.linkAddresses.filter { it.address in localAddresses }.map { Prefix(it.address, it.prefixLength) },
-            routes = routes,
+            local = fingerprint.prefixes.filter { it.address in adapter.addresses },
+            advertisedPrefixes = fingerprint.prefixes,
+            routes = fingerprint.routes.toList(),
             networkHandle = lanNet.networkHandle,
             // DirectClient connects to numeric LAN IPs with Proxy.NO_PROXY and binds
             // sockets directly to lanNet, so neither browser HTTP proxies, Private DNS,

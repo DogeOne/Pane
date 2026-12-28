@@ -7,7 +7,8 @@ import java.util.zip.ZipInputStream
 
 internal const val OFFICE_LIMIT = 24 shl 20
 internal data class Paragraph(val text: String, val heading: Boolean = false, val table: Boolean = false)
-internal data class Sheet(val name: String, val rows: List<List<String>>)
+internal data class SheetRow(val number: Int, val cells: List<String>)
+internal data class Sheet(val name: String, val rows: List<SheetRow>)
 internal data class OfficeDocument(val paragraphs: List<Paragraph> = emptyList(), val sheets: List<Sheet> = emptyList())
 
 internal object OfficeParser {
@@ -147,13 +148,18 @@ internal object OfficeParser {
         }
     }
 
-    private fun rows(xml: ByteArray, strings: List<String>, account: (Int) -> Unit): List<List<String>> = buildList {
+    private fun rows(xml: ByteArray, strings: List<String>, account: (Int) -> Unit): List<SheetRow> = buildList {
+        var number = 0
         var row = mutableListOf<String>()
         var type: String? = null
         var value = StringBuilder()
         xml.xml { start ->
             if (start) when (name) {
-                "row" -> row = mutableListOf()
+                "row" -> {
+                    number = attr("r")?.toInt() ?: (number + 1)
+                    require(number in 1..1_048_576)
+                    row = mutableListOf()
+                }
                 "c" -> {
                     type = attr("t")
                     value = StringBuilder()
@@ -170,7 +176,7 @@ internal object OfficeParser {
                     val raw = value.toString()
                     row.add(if (type == "s") strings[raw.toInt()] else raw)
                 }
-                "row" -> { account(row.size + 1); add(row) }
+                "row" -> { account(row.size + 1); add(SheetRow(number, row)) }
             }
         }
     }

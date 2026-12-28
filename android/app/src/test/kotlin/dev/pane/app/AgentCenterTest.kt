@@ -652,6 +652,37 @@ class AgentCenterTest {
         }
     }
 
+    @Test fun pendingRemoteConfirmationChecksDesktopAndSessionButIgnoresUnrelatedMessages() {
+        connect()
+        var answer: ((Boolean) -> Unit)? = null
+        val delayed = AuthGate(Prompt { target, _, done ->
+            if (target == null) done(true) else answer = done
+        }, { 0L })
+        delayed.unlock { assertTrue(it) }
+        var launches = 0
+        vm.openRemote(delayed) { launches++ }
+        vm.note(UiMessage(R.string.downloaded))
+        checkNotNull(answer)(true)
+        assertEquals(1, launches)
+
+        vm.openRemote(delayed) { launches++ }
+        val normal = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = if (request.target == "/v1/agents/overview")
+                body(overview().replace("192.168.8.106", "192.168.8.107")) else normal.dispatch(request)
+        }
+        vm.selectTab(HostTab.AGENTS)
+        ready()
+        assertEquals("192.168.8.107", vm.state.agents?.remoteDesktop?.hostAddress)
+        checkNotNull(answer)(true)
+        assertEquals(1, launches)
+
+        vm.openRemote(delayed) { launches++ }
+        vm.pairingScreen()
+        checkNotNull(answer)(true)
+        assertEquals(1, launches)
+    }
+
     @Test fun sunshineStatusAndAuthorizedMoonlightLaunchHandleRemovedActivity() {
         connect()
         val desktop = vm.state.agents!!.remoteDesktop

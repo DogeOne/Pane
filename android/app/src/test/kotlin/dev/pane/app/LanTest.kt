@@ -531,6 +531,60 @@ class LanTest {
         }
     }
 
+    @Test fun transientUnsafeCapabilitiesRevokeBeforeRecoveryCanCoalesce() = WifiFixture().use { fixture ->
+        with(fixture) {
+            val callback = callbacks.first()
+            val risks = listOf<ShadowNetworkCapabilities.() -> Unit>(
+                { addCapability(NET_CAPABILITY_CAPTIVE_PORTAL) },
+                { addTransportType(TRANSPORT_VPN) },
+                { addTransportType(TRANSPORT_CELLULAR) },
+                { removeCapability(NET_CAPABILITY_NOT_VPN) },
+                { removeTransportType(TRANSPORT_WIFI) }
+            )
+            for (alter in risks) {
+                val old = guard.requirePath()
+                val before = cancelled
+                val unsafe = ShadowNetworkCapabilities.newInstance()
+                shadowOf(unsafe).apply {
+                    addTransportType(TRANSPORT_WIFI)
+                    addCapability(NET_CAPABILITY_NOT_VPN)
+                    alter()
+                }
+                callback.onCapabilitiesChanged(wifi, unsafe)
+                assertEquals(before + 1, cancelled)
+                assertEquals(PAUSED_NETWORK_CHANGE, reports.last())
+                assertThrows(IOException::class.java) { guard.requirePath(old) }
+                callback.onCapabilitiesChanged(wifi, caps)
+                assertThrows(IOException::class.java) { guard.requirePath() }
+                drain()
+                assertNotSame(old, guard.requirePath())
+                assertThrows(IOException::class.java) { guard.requirePath(old) }
+            }
+        }
+    }
+
+    @Test fun transientLinkChangesRevokeBeforeRecoveryCanCoalesce() = WifiFixture().use { fixture ->
+        with(fixture) {
+            val callback = callbacks.first()
+            val stable = wifiLink(local, "192.168.4.0")
+            val changed = listOf(wifiLink(local, "192.168.4.0", "wlan1"),
+                wifiLink("192.168.4.9", "192.168.4.0"), wifiLink(local, "192.168.99.0"))
+            for (link in changed) {
+                val old = guard.requirePath()
+                val before = cancelled
+                callback.onLinkPropertiesChanged(wifi, link)
+                assertEquals(before + 1, cancelled)
+                assertEquals(PAUSED_NETWORK_CHANGE, reports.last())
+                assertThrows(IOException::class.java) { guard.requirePath(old) }
+                callback.onLinkPropertiesChanged(wifi, stable)
+                assertThrows(IOException::class.java) { guard.requirePath() }
+                drain()
+                assertNotSame(old, guard.requirePath())
+                assertThrows(IOException::class.java) { guard.requirePath(old) }
+            }
+        }
+    }
+
     @Test fun captivePortalAndSubnetChangeRevokeWifiOnRecheck() = WifiFixture().use { fixture ->
         with(fixture) {
             shadowOf(caps).addCapability(NET_CAPABILITY_CAPTIVE_PORTAL)

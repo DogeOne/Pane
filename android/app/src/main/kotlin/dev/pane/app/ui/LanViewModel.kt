@@ -50,6 +50,7 @@ internal class LanViewModel @JvmOverloads constructor(
         private set
 
     private val prefs = app.getSharedPreferences("browser", Context.MODE_PRIVATE)
+    private fun verifiedEndpointKey(id: String) = "verified_endpoint_$id"
     var autoConnect by mutableStateOf(prefs.getBoolean("autoConnect", false))
         private set
     private var recentId: String? = null
@@ -145,9 +146,13 @@ internal class LanViewModel @JvmOverloads constructor(
         lockDelayMs = settings.autoLockSeconds * 1000L
         saved = rows.mapNotNull { row ->
             val address = row.lanHint?.let { runCatching { Endpoint.parse(it) }.getOrNull() }
-            // Before the first business connection the legacy hint is the pairing listener.
-            address?.let { row.hostId to if (row.lastConnectedAtUtc == null && it.port == 44772)
-                Endpoint(it.address, 44771) else it }
+            // Older clients recorded a sync time but kept the pairing listener in lanHint.
+            // Only a successful business connection can disambiguate a custom port 44772.
+            address?.let {
+                val legacy = it.port == 44772 && (row.lastConnectedAtUtc == null ||
+                    !prefs.getBoolean(verifiedEndpointKey(row.hostId), false))
+                row.hostId to if (legacy) Endpoint(it.address, 44771) else it
+            }
         }.toMap()
         recentId = rows.firstOrNull { it.status == HostStatus.PAIRED && it.lastConnectedAtUtc != null }?.hostId
         state = state.copy(computers = rows.map { Computer(it.hostId, it.displayName, it.status == HostStatus.REVOKED) },
@@ -343,7 +348,11 @@ internal class LanViewModel @JvmOverloads constructor(
     private suspend fun loadShares(client: PaneLanApi, repository: PaneRepository, peer: Endpoint? = null) {
         val id = checkNotNull(host)
         val (summary, shares, sync) = withContext(Dispatchers.IO) {
-            Triple(client.diagnostics(), client.shares(), repository.synced(id, peer))
+            val summary = client.diagnostics()
+            val shares = client.shares()
+            val sync = repository.synced(id, peer)
+            if (peer != null) prefs.edit { putBoolean(verifiedEndpointKey(id), true) }
+            Triple(summary, shares, sync)
         }
         if (peer != null) reload(repository)
         val favorites = withContext(Dispatchers.IO) { repository.favorites(id) }
@@ -514,15 +523,32 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
+    // A collapsed transfer keeps updating the screen during a biometric prompt.
+    // Revalidate the session and the navigation context that produced the target.
+    private fun authorize(gate: AuthGate, client: PaneLanApi, target: Target, complete: (OperationAuthToken?) -> Unit) {
+        val id = host ?: return
+        val generation = routeGeneration
+        val before = state
+        fun valid(): Boolean {
+            val current = state
+            return foreground && !gate.locked && api === client && host == id && routeGeneration == generation &&
+                current.available && !current.busy && monitor?.guard?.state == DirectPathState.VERIFIED_LAN &&
+                current.computers.any { it.id == id && !it.revoked } &&
+                current.screen == before.screen && current.tab == before.tab && current.share == before.share &&
+                current.path == before.path && current.query == before.query && current.destination == null &&
+                current.selection == before.selection
+        }
+        if (valid()) gate.authorize(target) { token -> if (valid()) complete(token) }
+    }
+
     fun openRemote(gate: AuthGate, launch: () -> Unit) {
         val client = api ?: return
-        val snapshot = state
-        val desktop = snapshot.agents?.remoteDesktop ?: return
-        if (!foreground || !snapshot.agentsVisible || snapshot.busy || !desktop.canLaunch) return
+        val desktop = state.agents?.remoteDesktop ?: return
+        if (!state.agentsVisible || !desktop.canLaunch) return
         val binding = checkNotNull(host) + "/" + desktop.hostAddress
         val target = Target(OperationType.REMOTE_CONTROL, desktop.hostAddress, binding.encodeToByteArray().sha256().hex())
-        gate.authorize(target) { token ->
-            if (!foreground || api !== client || state !== snapshot) return@authorize
+        authorize(gate, client, target) { token ->
+            if (state.agents?.remoteDesktop != desktop) return@authorize
             if (token == null || !gate.consume(token, target)) return@authorize note(UiMessage(R.string.verification_stopped))
             try {
                 client.requireActive()
@@ -589,11 +615,13 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun tagTrash(item: Selection, gate: AuthGate) {
         val client = api ?: return
-        if (!foreground || state.busy || state.selection != item || state.share?.recycle != true) return
-        dismissSelection()
-        val snapshot = state
-        gate.authorize(client.trashTarget(item.path, item.entry.version)) { token ->
-            if (!foreground || api !== client || state !== snapshot) return@authorize
+        val share = state.share ?: return
+        if (state.screen != Screen.FOLDER || state.selection != item || !share.recycle || share.id != item.path.shareId) return
+        // Retain the exact selection (including its path and version) until the prompt settles.
+        val listing = state.entries
+        authorize(gate, client, client.trashTarget(item.path, item.entry.version)) { token ->
+            if (share !in state.shares || state.entries != listing) return@authorize
+            dismissSelection()
             if (token == null) return@authorize note(UiMessage(R.string.trash_auth_failed))
             run { repo ->
                 val tagged = withContext(Dispatchers.IO) {
@@ -1177,11 +1205,13 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun retire(id: String?) {
+        val retired = if (id == null) state.computers.map { it.id } else listOf(id)
         disconnect(Connection.REVOKED, null)
         state = state.copy(screen = Screen.COMPUTERS)
         run { repository ->
             withContext(Dispatchers.IO) {
                 if (id == null) repository.rotateIdentity() else repository.revoke(id)
+                prefs.edit { retired.forEach { remove(verifiedEndpointKey(it)) } }
             }
             reload(repository)
             note(UiMessage(if (id == null) R.string.identity_rotated else R.string.pairing_revoked))

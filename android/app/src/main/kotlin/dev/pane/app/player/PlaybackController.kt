@@ -149,6 +149,8 @@ internal class PlaybackController(context: Context) : Player.Listener {
         val time = if (request.movie.audioOnly) PlaybackTimelineCoordinator.streamingAudio()
             else PlaybackTimelineCoordinator(request.movie.duration)
         player.clock = time
+        // The service reuses ExoPlayer across media. A muted video must not silence a new song.
+        if (request.movie.audioOnly) exo.volume = 1f
         exo.playWhenReady = true
         start(time.restart(request.resume, Quality.ORIGINAL))
     }

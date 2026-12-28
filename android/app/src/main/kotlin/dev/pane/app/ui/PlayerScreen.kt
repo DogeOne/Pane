@@ -301,11 +301,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                         Text(stamp(preview ?: position) + (if (separate) "\n" else " / ") + stamp(duration),
                             Modifier.weight(1f), fontFamily = FontFamily.Monospace, fontSize = 12.sp,
                             lineHeight = 16.sp, maxLines = 2)
-                        GlyphButton(if (muted) Glyph.Muted else Glyph.Sound, if (muted) R.string.unmute else R.string.mute) {
-                            muted = !muted
-                            player.volume = if (muted) 0f else 1f
-                            show()
-                        }
+                        MuteButton(player, muted) { muted = it; show() }
                         if (hasTracks && inline) {
                             TrackChoices(movie, controller, menu, open)
                             Spacer(Modifier.width(6.dp))
@@ -334,10 +330,18 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
     }
 }
 
+@Composable private fun MuteButton(player: Player, muted: Boolean, changed: (Boolean) -> Unit) {
+    GlyphButton(if (muted) Glyph.Muted else Glyph.Sound, if (muted) R.string.unmute else R.string.mute) {
+        player.volume = if (muted) 1f else 0f
+        changed(!muted)
+    }
+}
+
 @Composable private fun AudioPlayer(movie: Movie, player: Player, back: () -> Unit) {
     var position by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     var playing by remember { mutableStateOf(false) }
+    var muted by remember(player) { mutableStateOf(player.volume == 0f) }
     var buffering by remember { mutableStateOf(true) }
     var seek by remember { mutableStateOf<Long?>(null) }
     var speed by remember { mutableFloatStateOf(player.playbackParameters.speed) }
@@ -346,6 +350,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
         while (true) {
             position = player.currentPosition.coerceAtLeast(0)
             duration = player.duration.coerceAtLeast(0)
+            muted = player.volume == 0f
             playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED
             buffering = player.playbackState == Player.STATE_BUFFERING
             speed = player.playbackParameters.speed
@@ -360,6 +365,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     GlyphButton(Glyph.Back, R.string.back, click = back)
                     Text(stringResource(R.string.audio_player), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    MuteButton(player, muted) { muted = it }
                     Choice(speedLabel(speed), speeds.map(::speedLabel), R.string.speed_choice, menu,
                         { menu = it }) { player.setPlaybackSpeed(speeds[it]) }
                 }

@@ -80,13 +80,14 @@ import kotlinx.coroutines.*
     }
     key(selected) {
         val rows = sheets[selected].rows
-        val width = remember { rows.maxOfOrNull { it.size } ?: 0 }
+        val width = remember { rows.maxOfOrNull { it.cells.size } ?: 0 }
         LazyColumn(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {
             items(rows.size) { i ->
+                val row = rows[i]
                 Row(Modifier.background(if (i % 2 == 0) Color(0xffe2eee9) else Color.White)) {
-                    Text((i + 1).toString(), Modifier.width(64.dp).padding(8.dp), color = MaterialTheme.colorScheme.primary)
+                    Text(row.number.toString(), Modifier.width(96.dp).padding(8.dp), color = MaterialTheme.colorScheme.primary)
                     repeat(width) { j ->
-                        Text(rows[i].getOrNull(j).orEmpty(), Modifier.width(148.dp).padding(8.dp))
+                        Text(row.cells.getOrNull(j).orEmpty(), Modifier.width(148.dp).padding(8.dp))
                     }
                 }
             }

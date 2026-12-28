@@ -33,6 +33,8 @@ internal data class Route(
     val prefix: Prefix, val onLink: Boolean, val gateway: InetAddress? = null,
     val interfaceName: String? = null, val type: Int? = null
 )
+internal data class LinkFingerprint(val interfaceName: String?, val prefixes: Set<Prefix>, val routes: Set<Route>)
+
 internal data class Evidence(
     val online: Boolean = true,
     val lanInterface: Boolean = false,
@@ -43,14 +45,16 @@ internal data class Evidence(
     val proxy: Boolean? = null, val vpn: Boolean? = null, val redirect: Boolean? = null,
     val bindNetwork: ((Socket) -> Unit)? = null,
     val interfaceName: String? = null,
-    val wifi: Boolean = false, val ethernet: Boolean = false
+    val wifi: Boolean = false, val ethernet: Boolean = false,
+    // Android may advertise more addresses than the independently checked adapter owns.
+    val advertisedPrefixes: Set<Prefix>? = null
 )
 
 // Constructed only after all three risk checks are explicitly false and the adapter
 // is verified. Neither the closure's identity nor the order of Android lists is evidence.
 private data class PathFingerprint(
-    val handle: Long?, val interfaceName: String?, val wifi: Boolean, val ethernet: Boolean,
-    val source: InetAddress, val grant: LanGrant, val prefixes: Set<Prefix>, val routes: Set<Route>,
+    val handle: Long?, val link: LinkFingerprint, val wifi: Boolean, val ethernet: Boolean,
+    val source: InetAddress, val grant: LanGrant, val prefixes: Set<Prefix>,
     val bound: Boolean
 )
 
@@ -60,8 +64,9 @@ internal class VerifiedPath(
     val networkHandle = facts.networkHandle
     val bindNetwork = facts.bindNetwork
     val evidence = "interfaces,routes,no-proxy,no-redirect"
-    private val fingerprint = PathFingerprint(networkHandle, facts.interfaceName, facts.wifi, facts.ethernet,
-        local, grant, facts.local.toSet(), facts.routes.toSet(), bindNetwork != null)
+    val link = LinkFingerprint(facts.interfaceName, facts.advertisedPrefixes ?: facts.local.toSet(), facts.routes.toSet())
+    private val fingerprint = PathFingerprint(networkHandle, link, facts.wifi, facts.ethernet,
+        local, grant, facts.local.toSet(), bindNetwork != null)
 
     fun sameBinding(other: VerifiedPath?) = fingerprint == other?.fingerprint
 }
@@ -98,8 +103,12 @@ class DirectPathGuard internal constructor(
         return ++generation
     }
 
-    internal fun pause(handle: Long? = null): Long? {
+    internal fun pause(handle: Long? = null, invalidates: ((VerifiedPath) -> Boolean)? = null): Long? {
         val ticket = synchronized(this) {
+            if (invalidates != null) {
+                val verified = path ?: return null
+                if (verified.networkHandle != handle || !invalidates(verified)) return null
+            }
             // A disappearing alternate network may be the candidate of a pending
             // recheck. Discard that snapshot even when the current binding survives.
             ++inspection

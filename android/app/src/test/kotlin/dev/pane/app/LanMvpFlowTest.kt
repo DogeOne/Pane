@@ -130,6 +130,7 @@ class LanMvpFlowTest {
         }
 
         fun launch(open: () -> PaneRepository = { repo }) {
+            store.clear()
             val factory = viewModelFactory {
                 initializer {
                     LanViewModel(app, openRepository = open) { endpoint, _ ->
@@ -334,6 +335,8 @@ class LanMvpFlowTest {
 
     @Test fun disconnectStopsTheQueue() = uploadBatch(interrupt = "disconnect")
 
+    @Test fun collapsedUploadProgressDoesNotDiscardPendingTrashConfirmation() = uploadBatch(interrupt = "auth")
+
     private fun uploadBatch(interrupt: String? = null) = Fixture().use {
         with(it) {
             val provider = object : ContentProvider() {
@@ -357,10 +360,14 @@ class LanMvpFlowTest {
             val destinations = mutableListOf<String>()
             val started = CountDownLatch(1)
             val release = CountDownLatch(1)
+            val finishSecond = CountDownLatch(1)
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     if (request.target == "/v1/shares") return MockResponse.Builder().body(
-                        """[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":true,"preview":false,"upload":true,"download":false,"organize":false,"recycle":false}]"""
+                        """[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":true,"preview":false,"upload":true,"download":false,"organize":false,"recycle":${interrupt == "auth"}}]"""
+                    ).build()
+                    if (request.target == "/v1/trash/tag") return MockResponse.Builder().body(
+                        """{"id":"tag","shareId":"videos","relativePath":"film.mp4","name":"film.mp4","isDirectory":false,"fileVersion":${fileVersion().canonical},"taggedByDevice":"${repo.identity.id}","taggedAt":"2026-12-28T01:02:03Z"}"""
                     ).build()
                     if (!request.target.startsWith("/v1/files/upload/")) return normal.dispatch(request)
                     val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
@@ -374,6 +381,7 @@ class LanMvpFlowTest {
                             }
                             if (interrupt == "fail" && destinations.size == 2)
                                 return MockResponse.Builder().code(500).body("{}").build()
+                            if (interrupt == "auth" && destinations.size == 2) finishSecond.await(12, TimeUnit.SECONDS)
                             """{"kind":"upload_ready","uploadId":"u${destinations.size}","verifiedBytes":"0"}"""
                         }
                         "upload_chunk" -> {
@@ -408,11 +416,34 @@ class LanMvpFlowTest {
                     vm.back()
                     assertTrue(vm.state.collapsed)
                     assertFalse(vm.state.busy)
+                    if (interrupt == "auth") {
+                        var answer: ((Boolean) -> Unit)? = null
+                        val gate = AuthGate(Prompt { target, _, done ->
+                            if (target == null) done(true) else answer = done
+                        }, { 10L })
+                        gate.unlock { assertTrue(it) }
+                        vm.actions(vm.state.entries.single())
+                        vm.tagTrash(checkNotNull(vm.state.selection), gate)
+                        assertNotNull(answer)
+                        assertEquals(1, vm.state.transfer?.index)
+                        release.countDown()
+                        await { vm.state.transfer?.index == 2 }
+                        checkNotNull(answer)(true)
+                        await { !vm.state.busy }
+                        assertEquals(UiMessage(R.string.trashed), vm.state.message)
+                        assertTrue(vm.state.entries.isEmpty())
+                        finishSecond.countDown()
+                        await { vm.state.transfer == null && !vm.state.busy }
+                        return@use
+                    }
                     vm.background()
                     assertNotNull(vm.state.transfer)
                     if (interrupt == "cancel") vm.cancelTransfer()
                     if (interrupt == "disconnect") vm.pairingScreen()
-                } finally { release.countDown() }
+                } finally {
+                    release.countDown()
+                    finishSecond.countDown()
+                }
                 if (interrupt != "fail") {
                     assertNull(vm.state.transfer)
                     assertEquals(listOf("first.bin"), destinations)
@@ -482,6 +513,12 @@ class LanMvpFlowTest {
                 }
             }, { 10L }, openPolicy = Policy.STRONG_OR_CREDENTIAL)
             gate.unlock { assertTrue(it) }
+            vm.actions(file)
+            vm.tagTrash(checkNotNull(vm.state.selection), gate)
+            vm.dismissSelection()
+            checkNotNull(answer)(true)
+            assertFalse(vm.state.busy)
+            assertEquals(before, server.requestCount)
             for (confirm in listOf(false, true)) {
                 vm.actions(file)
                 vm.tagTrash(checkNotNull(vm.state.selection), gate)
@@ -873,6 +910,23 @@ class LanMvpFlowTest {
         }
     }
 
+    @Test fun openingAudioAfterMutedVideoRestoresVolumeOnTheSamePlayer() = playing {
+        val player = checkNotNull(vm.playback).player
+        player.volume = 0f
+        assertEquals(0f, player.volume, 0f)
+        vm.back()
+        assertEquals(Screen.FOLDER, vm.state.screen)
+        server.serveMovie(name = "song.flac")
+        vm.refresh()
+        await { !vm.state.busy }
+        vm.choose(vm.state.entries.single())
+        await { vm.state.screen == Screen.PLAYER || vm.state.message != null }
+        assertTrue(vm.playback?.movie?.audioOnly == true)
+        assertSame(player, vm.playback?.player)
+        assertEquals(1f, player.volume, 0f)
+        vm.back()
+    }
+
     @Test fun audioChoosesOriginalWithoutVideoProbeOrTranscode() {
         val service = Robolectric.buildService(PanePlaybackService::class.java).create()
         try {
@@ -897,6 +951,35 @@ class LanMvpFlowTest {
                 }
             }
         } finally { service.destroy() }
+    }
+
+    @Test fun upgradedPreviouslySyncedHostUsesBusinessPortInsteadOfPairingHint() = Fixture().use {
+        with(it) {
+            repo.synced(saved.id)
+            assertNotNull(repo.hosts().single().lastConnectedAtUtc)
+            assertEquals("192.168.1.2:44772", repo.hosts().single().lanHint)
+            server.serveMovie()
+            connectHost()
+            assertEquals(Endpoint.parse("192.168.1.2:44771"), attempted)
+        }
+    }
+
+    @Test fun verifiedBusinessPortsSurviveViewModelRecreationEvenOn44772() = Fixture().use {
+        with(it) {
+            server.serveMovie()
+            for (port in listOf(44772, 45000)) {
+                val address = "192.168.1.2:$port"
+                launch()
+                vm.connect(saved, address)
+                await { watching }
+                main.idleFor(Duration.ofMillis(400))
+                await { !vm.state.busy }
+                assertEquals(Screen.SHARES, vm.state.screen)
+                assertEquals(address, repo.hosts().single().lanHint)
+                connectHost()
+                assertEquals(Endpoint.parse(address), attempted)
+            }
+        }
     }
 
     @Test fun autoConnectRunsAfterUnlockUsingLastVerifiedNonRevokedEndpoint() = Fixture().use {
