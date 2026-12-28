@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import dev.pane.app.R
 import dev.pane.app.api.*
 import dev.pane.app.data.FavoriteEntity
+import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathState
 import dev.pane.app.protocol.*
 import java.time.Instant
@@ -42,7 +43,8 @@ internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int
 
     companion object {
         fun from(state: DirectPathState) = when (state) {
-            DirectPathState.VERIFIED_LAN -> VERIFIED
+            DirectPathState.VERIFIED_LAN, DirectPathState.VERIFIED_WAN_IPV6,
+            DirectPathState.VERIFIED_WAN_IPV4, DirectPathState.VERIFIED_OVERLAY -> VERIFIED
             DirectPathState.PAUSED_NETWORK_CHANGE -> CHECKING
             DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE -> UNVERIFIED
             DirectPathState.PAUSED_PROXY_OR_REDIRECT_RISK -> PROXY
@@ -75,6 +77,11 @@ internal data class LanState(
     val sas: String? = null,
     val computers: List<Computer> = emptyList(),
     val failedEndpoint: String? = null,
+    val failedHost: String? = null,
+    val tried: List<TransportPathMode> = emptyList(),
+    val handoffHost: String? = null,
+    val activeEndpoint: String? = null,
+    val pathMode: TransportPathMode? = null,
     val lastSyncUtc: Long? = null,
     val diagnostics: Diagnostics? = null,
     val shares: List<Share> = emptyList(),
@@ -153,6 +160,7 @@ internal data class LanState(
             screen != Screen.COMPUTERS && screen != Screen.PAIR -> Screen.SHARES
             else -> screen
         },
-        computers = computers, lastSyncUtc = lastSyncUtc, connection = reason, message = note
+        computers = computers, lastSyncUtc = lastSyncUtc,
+        connection = if (reason == Connection.VERIFIED) Connection.OFFLINE else reason, message = note
     )
 }

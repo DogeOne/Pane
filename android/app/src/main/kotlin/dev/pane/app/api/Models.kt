@@ -7,7 +7,18 @@ import dev.pane.app.transport.MediaCall
 import java.io.IOException
 import java.time.Instant
 
-data class Diagnostics(val activeShares: Int, val mdns: Boolean)
+data class AdvertisedRemoteEndpoint(val address: String, val mode: String, val port: Int, val label: String)
+data class RemoteAccessInfo(
+    val enabled: Boolean = false,
+    val allowOverlay: Boolean = false,
+    val customEndpoint: String = "",
+    val port: Int = 44771,
+    val endpoints: List<AdvertisedRemoteEndpoint> = emptyList()
+)
+data class Diagnostics(
+    val activeShares: Int, val mdns: Boolean, val state: String? = null,
+    val rttMs: Long? = null, val remoteAccess: RemoteAccessInfo? = null
+)
 data class Share(val id: String, val browse: Boolean, val stat: Boolean, val preview: Boolean,
                  val search: Boolean = false, val upload: Boolean = false, val download: Boolean = false,
                  val organize: Boolean = false, val recycle: Boolean = false)

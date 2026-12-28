@@ -41,7 +41,7 @@ data class Endpoint(val address: InetAddress, val port: Int) {
 internal fun InetAddress.isLanHint() = !isLoopbackAddress && !isAnyLocalAddress && !isMulticastAddress &&
     (isSiteLocalAddress || isLinkLocalAddress || (this is Inet6Address && address[0].toInt() and 0xfe == 0xfc))
 
-private fun parsePort(text: String): Int {
+internal fun parsePort(text: String): Int {
     require(text.matches(Regex("[1-9][0-9]{0,4}")))
     return text.toInt().also { require(it <= 65535) }
 }

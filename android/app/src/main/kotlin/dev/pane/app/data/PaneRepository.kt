@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import com.google.gson.JsonObject
 import dev.pane.app.api.EventPage
+import dev.pane.app.api.RemoteAccessInfo
 import dev.pane.app.api.SharePath
 import dev.pane.app.auth.*
 import dev.pane.app.lan.Endpoint
@@ -30,6 +31,13 @@ class PaneRepository internal constructor(
     private val dao = db.state()
     private fun <T> transaction(block: () -> T): T = db.runInTransaction(Callable { block() })
     private val clients = mutableMapOf<String, MutableSet<Closeable>>()
+    private var remotes: RemoteEndpointStore? = null
+    @Synchronized internal fun attachRemoteStore(store: RemoteEndpointStore) { remotes = store }
+
+    // Synchronize with revoke/rotate so a late diagnostics response cannot restore a retired address.
+    @Synchronized internal fun learnRemote(host: String, client: Closeable, info: RemoteAccessInfo) {
+        if (clients[host]?.contains(client) == true) remotes?.learn(host, info)
+    }
     private val pairingClients = mutableSetOf<Closeable>()
     private val blocked = mutableSetOf<String>()
     private val revokedAt = mutableMapOf<String, Long>()
@@ -58,6 +66,7 @@ class PaneRepository internal constructor(
         pairingClients.clear()
         transaction {
             for (host in dao.hosts()) {
+                remotes?.forget(host.hostId)
                 dao.revoke(host.hostId)
                 cleanup(host.hostId, null)
             }
@@ -133,6 +142,7 @@ class PaneRepository internal constructor(
         blocked.add(host)
         revokedAt[host] = ++revision
         clients.remove(host)?.toList()?.forEach { it.close() }
+        remotes?.forget(host)
         transaction {
             dao.revoke(host)
             cleanup(host, null)

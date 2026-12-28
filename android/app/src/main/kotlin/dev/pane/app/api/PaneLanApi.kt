@@ -105,6 +105,22 @@ private inline fun <T> decode(block: () -> T): T = try {
     throw InvalidResponse("Invalid Pane response")
 }
 
+private fun JsonObject.remoteAccessInfo(): RemoteAccessInfo {
+    fun JsonObject.port(fallback: Int) = if (has("port")) Math.toIntExact(number("port")) else fallback
+    val port = port(44771)
+    val endpoints = get("endpoints")?.takeIf { it.isJsonArray }?.asJsonArray?.mapNotNull {
+        // A malformed or future endpoint must not break access to the paired PC.
+        try {
+            with(it.asJsonObject) {
+                AdvertisedRemoteEndpoint(string("address"), string("mode"), port(port),
+                    if (has("label")) string("label") else "")
+            }
+        } catch (_: RuntimeException) { null }
+    }.orEmpty()
+    return RemoteAccessInfo(has("enabled") && flag("enabled"), has("allowOverlay") && flag("allowOverlay"),
+        if (has("customEndpoint")) string("customEndpoint") else "", port, endpoints)
+}
+
 /** Blocking v1 operations. Only call on an IO dispatcher or a Media3 loader thread. */
 class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     private val control = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -137,9 +153,16 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         return if (expected == 204) JsonObject() else requireNotNull(response).asJsonObject
     }
 
+    val activeEndpoint get() = client.activeEndpoint
     fun diagnostics() = decode {
         val value = client.diagnostics().checked()!!.asJsonObject
-        Diagnostics(Math.toIntExact(value.number("activeShares")), value.flag("mdns"))
+        val netguard = value.get("netguard")?.takeIf { it.isJsonObject }?.asJsonObject
+        fun field(name: String) = listOfNotNull(value, netguard).firstOrNull { it.has(name) && !it[name].isJsonNull }
+        Diagnostics(Math.toIntExact(value.number("activeShares")), value.flag("mdns"),
+            field("state")?.string("state"), field("rttMs")?.number("rttMs"),
+            value.get("remoteAccess")?.takeIf { it.isJsonObject }?.asJsonObject?.remoteAccessInfo()).also {
+            it.remoteAccess?.let { info -> client.repository?.learnRemote(client.hostId, client, info) }
+        }
     }
 
     fun agentsOverview(call: MediaCall = MediaCall()) = decode {

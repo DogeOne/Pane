@@ -1,0 +1,449 @@
+package dev.pane.app
+
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.NetworkCapabilities.*
+import android.os.Looper
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.room.Room
+import dev.pane.app.api.*
+import dev.pane.app.data.*
+import dev.pane.app.lan.*
+import dev.pane.app.lan.TransportPathMode.*
+import dev.pane.app.netguard.*
+import dev.pane.app.netguard.DirectPathState.*
+import dev.pane.app.protocol.hex
+import dev.pane.app.protocol.sha256
+import dev.pane.app.security.DeviceIdentity
+import dev.pane.app.transport.*
+import dev.pane.app.ui.*
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
+import okhttp3.TlsVersion
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+import org.robolectric.shadows.ShadowNetworkCapabilities
+import java.io.Closeable
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Socket
+import java.time.Duration
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], shadows = [ServerSocketShadow::class])
+@ConscryptMode(ConscryptMode.Mode.OFF)
+class WanPathTest {
+    private val app = RuntimeEnvironment.getApplication()
+    private val main get() = shadowOf(Looper.getMainLooper())
+    private val denied = LocalNetworkPermissionController(37) { false }.apply { refresh() }
+    private val prefs = app.getSharedPreferences("browser", 0)
+
+    @Test fun activeCellularAndOverlayIgnoreSignalTicksAndSynchronouslyRevokeOnPortal() {
+        val manager = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
+        val cm = shadowOf(manager)
+        val network = checkNotNull(manager.activeNetwork)
+        for ((authority, expected) in listOf("[240e::1]:443" to VERIFIED_WAN_IPV6,
+            "8.8.8.8:443" to VERIFIED_WAN_IPV4, "100.64.4.5:443" to VERIFIED_OVERLAY)) {
+            val vpn = expected == VERIFIED_OVERLAY
+            val caps = ShadowNetworkCapabilities.newInstance().also {
+                shadowOf(it).addTransportType(if (vpn) TRANSPORT_VPN else TRANSPORT_CELLULAR)
+                if (!vpn) {
+                    shadowOf(it).addCapability(NET_CAPABILITY_INTERNET)
+                    shadowOf(it).addCapability(NET_CAPABILITY_VALIDATED)
+                }
+            }
+            cm.setNetworkCapabilities(network, caps)
+            var bound = false
+            AndroidPathMonitor(app, RemoteTarget.parse(authority), denied, bindSocket = { n, _ ->
+                assertEquals(network, n)
+                bound = true
+            }).use { monitor ->
+                val guard = monitor.guard
+                assertEquals(expected, guard.state)
+                assertTrue(guard.state.isVerified)
+                val binding = guard.requirePath()
+                assertEquals("not_required", binding.grant.header)
+                assertEquals(if (vpn) "overlay,no-captive-portal" else "wan,no-captive-portal", binding.evidence)
+                Socket().use { binding.bindNetwork?.invoke(it) }
+                assertEquals(!vpn, bound)
+                var cancellations = 0
+                guard.onPause { cancellations++ }
+                denied.revoked()
+                val callback = cm.networkCallbacks.single()
+                repeat(5) {
+                    NetworkCapabilities::class.java.getMethod("setSignalStrength", Int::class.javaPrimitiveType)
+                        .invoke(caps, -74 - it)
+                    shadowOf(caps).setLinkDownstreamBandwidthKbps(9500 + it)
+                    callback.onCapabilitiesChanged(network, caps)
+                    main.idle()
+                    assertSame(binding, guard.requirePath())
+                }
+                assertEquals(0, cancellations)
+                shadowOf(caps).addCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+                callback.onCapabilitiesChanged(network, caps)
+                assertEquals(1, cancellations)
+                assertEquals(PAUSED_PROXY_OR_REDIRECT_RISK, guard.state)
+                assertThrows(IOException::class.java) { guard.requirePath() }
+                shadowOf(caps).removeCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+                callback.onCapabilitiesChanged(network, caps)
+                main.idle()
+                assertEquals(expected, guard.state)
+                assertThrows(IOException::class.java) { guard.requirePath(binding) }
+                callback.onLost(network)
+                assertFalse(guard.state.isVerified)
+                main.idle()
+                assertEquals(OFFLINE, guard.state)
+            }
+        }
+    }
+
+    @Test fun wanRequiresPhysicalInternetAndOverlayCanAlsoUseSystemRouting() {
+        val facts = Evidence(networkHandle = 42L, cellular = true, internet = true,
+            redirect = false, vpn = false, bindNetwork = {})
+        DirectPathGuard(RemoteTarget.parse("pc.example.org:443"), denied).use { guard ->
+            for (invalid in listOf(facts.copy(internet = false), facts.copy(cellular = false),
+                facts.copy(vpn = true), facts.copy(redirect = null), facts.copy(bindNetwork = null))) {
+                guard.changed { invalid }
+                assertEquals(PAUSED_INSUFFICIENT_EVIDENCE, guard.state)
+            }
+            guard.changed { facts.copy(cellular = false, ethernet = true) }
+            val original = guard.requirePath()
+            guard.reevaluate { facts.copy(networkHandle = 43L) }
+            assertThrows(IOException::class.java) { guard.requirePath(original) }
+            guard.changed { facts.copy(online = false) }
+            assertEquals(OFFLINE, guard.state)
+        }
+        DirectPathGuard(RemoteTarget.parse("[fd7a:115c:a1e0::2]:443"), denied).use { guard ->
+            guard.changed { facts.copy(bindNetwork = null) }
+            assertEquals(VERIFIED_OVERLAY, guard.state)
+            assertThrows(IllegalArgumentException::class.java) {
+                PairingClient(DeviceIdentity.generate(), guard, invite(DeviceIdentity.generate())) { _, _, _, _, _ -> }
+            }
+        }
+    }
+
+    @Test fun planPrefersManualThenOnlyListedLastSuccessThenIpv6Ipv4AndMesh() {
+        val lan = Endpoint.parse("192.168.1.2:44771")
+        val store = RemoteEndpointStore(prefs)
+        val learned = RemoteAccessInfo(true, true, "custom.example.net:8443", endpoints = listOf(
+            AdvertisedRemoteEndpoint("100.64.1.1", "overlay_direct", 1, "Mesh"),
+            // The external port inside the authority can differ from the listener port.
+            AdvertisedRemoteEndpoint("8.8.8.8:2", "ipv4_direct", 44771, "Custom"),
+            AdvertisedRemoteEndpoint("240e::1", "ipv6_direct", 3, "WAN"),
+            AdvertisedRemoteEndpoint("10.42.1.1", "overlay_direct", 4, "VPN"),
+            AdvertisedRemoteEndpoint("127.0.0.1", "ipv4_direct", 5, "Invalid")))
+        store.learn("pc", learned)
+        store.setManual("pc", "remote.example.com:8080")
+        store.succeeded("pc", RemoteTarget.parse("100.64.1.1:1"), OVERLAY)
+        fun order(hasLan: Boolean) = buildConnectPlan(lan, hasLan, store.read("pc")).map { it.authority() }
+        assertEquals(listOf(lan.authority(), "remote.example.com:8080", "100.64.1.1:1",
+            "[240e::1]:3", "8.8.8.8:2", "custom.example.net:8443", "10.42.1.1:4"), order(true))
+        store.learn("pc", learned.copy(endpoints = learned.endpoints.drop(1)))
+        assertEquals(listOf("remote.example.com:8080", "[240e::1]:3", "8.8.8.8:2",
+            "custom.example.net:8443", "10.42.1.1:4"), order(false))
+        store.learn("pc", RemoteAccessInfo())
+        assertEquals(listOf("remote.example.com:8080"), order(false))
+        assertTrue(store.read("another").candidates.isEmpty())
+        store.setManual("pc", "")
+        assertTrue(order(false).isEmpty())
+    }
+
+    private fun await(done: () -> Boolean) {
+        repeat(1200) {
+            main.idleFor(Duration.ofMillis(50))
+            if (done()) return
+            Thread.sleep(8)
+        }
+        fail("Operation did not settle")
+    }
+
+    private inner class Fixture : Closeable {
+        val pc = Computer("pc", "Office", false)
+        val host = DeviceIdentity.generate()
+        val server = MockWebServer()
+        val db = Room.inMemoryDatabaseBuilder(app, PaneDatabase::class.java).allowMainThreadQueries().build()
+        val repo = PaneRepository(db, testProtector())
+        val store = ViewModelStore()
+        val attempts = mutableListOf<String>()
+        val lan = "192.168.1.4:44771"
+        val ddns get() = "home.example.com:${server.port}"
+        var network = NetworkAvailability(true, true, true, 1L)
+        var lanReachable = true
+        lateinit var vm: LanViewModel
+        lateinit var report: (DirectPathState) -> Unit
+        @Volatile var status = 200
+        @Volatile var mode = "lan"
+        @Volatile var advertise: Boolean? = true
+
+        init {
+            repo.paired(pc.id, pc.name, host.pin, lan, ByteArray(32))
+            server.useHttps(serverTls(host, repo.identity))
+            server.requireClientAuth()
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            server.serveMovie()
+            val normal = server.dispatcher
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target != "/v1/diagnostics") return normal.dispatch(request)
+                    val remote = advertise?.let {
+                        ""","remoteAccess":{"enabled":$it,"allowOverlay":true,"port":44771,"customEndpoint":"$ddns","endpoints":[{"address":"$ddns","port":44771,"mode":"ipv4_direct","label":"Custom"}]}"""
+                    }.orEmpty()
+                    return MockResponse.Builder().code(status).body(
+                        """{"activeShares":1,"mdns":true,"netguard":{"state":"$mode","rttMs":37}$remote}""").build()
+                }
+            }
+        }
+
+        fun launch(permission: LocalNetworkPermissionController = LocalNetworkPermissionController(36) { false },
+                   unlock: Boolean = false) {
+            store.clear()
+            val factory = viewModelFactory {
+                initializer {
+                    LanViewModel(app, permission, { repo }, { network }, { target, callback ->
+                        attempts.add(target.authority())
+                        report = callback
+                        val guard = DirectPathGuard(target, permission, testLoopback = true)
+                        guard.changed {
+                            Evidence(networkHandle = network.handle, internet = true, cellular = true, vpn = false,
+                                redirect = false, bindNetwork = {}, resolve = {
+                                    // Unreachable AAAA followed by a working IPv4 address exercises fast fallback.
+                                    listOf(InetAddress.getByName("::1"), InetAddress.getByName("127.0.0.1"))
+                                })
+                        }
+                        monitored(guard)
+                    }) { endpoint, callback ->
+                        attempts.add(endpoint.authority())
+                        report = callback
+                        monitored(loopbackGuard(server.port).also { if (!lanReachable) it.changed { Evidence() } })
+                    }
+                }
+            }
+            vm = ViewModelProvider.create(store, factory)[LanViewModel::class]
+            if (unlock) vm.afterUnlock()
+            await { vm.state.computers.isNotEmpty() }
+        }
+
+        fun connect() {
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+        }
+
+        fun cellular() {
+            network = NetworkAvailability(false, true, true, 2L)
+            mode = "ipv4_direct"
+        }
+
+        fun monitored(path: DirectPathGuard) = object : MonitoredPath {
+            override val guard = path
+            override fun close() = guard.close()
+        }
+
+        override fun close() {
+            store.clear()
+            server.close()
+            db.close()
+        }
+    }
+
+    @Test fun homeSyncThenCellularSkipsLanAndUsesNetworkDnsWithPinnedMutualTls() = Fixture().use {
+        with(it) {
+            launch()
+            connect()
+            assertEquals(LAN, vm.state.pathMode)
+            assertEquals(37L, vm.state.diagnostics?.rttMs)
+            assertTrue(vm.state.diagnostics?.remoteAccess?.allowOverlay == true)
+            assertTrue(prefs.getString("synced_remote_endpoints_pc", null)!!.contains("home.example.com"))
+            repeat(3) { assertNotNull(server.takeRequest(1, TimeUnit.SECONDS)) }
+            cellular()
+            launch(denied)
+            connect()
+            assertEquals(listOf(lan, ddns), attempts)
+            assertEquals(vm.state.message?.resolve(app), WAN_IPV4, vm.state.pathMode)
+            assertEquals(lan, repo.hosts().single().lanHint)
+            assertEquals(ddns, prefs.getString("last_working_remote_pc", null))
+            assertEquals("ipv4_direct", prefs.getString("last_working_mode_pc", null))
+            val request = checkNotNull(server.takeRequest(1, TimeUnit.SECONDS))
+            assertEquals(TlsVersion.TLS_1_3, request.handshake!!.tlsVersion)
+            assertEquals(repo.identity.pin, request.handshake!!.peerCertificates.single().publicKey.encoded.sha256().hex())
+            assertEquals("wan,no-captive-portal", request.headers["Pane-Direct-Evidence"])
+            assertEquals("not_required", request.headers["Pane-LAN-Permission"])
+            assertTrue(request.headers["Pane-Client-Endpoint"]!!.startsWith("127.0.0.1:"))
+            assertEquals("127.0.0.1:${server.port}", request.headers["Pane-Server-Endpoint"])
+            assertEquals(request.headers["Pane-Server-Endpoint"], vm.state.activeEndpoint)
+        }
+    }
+
+    @Test fun externalWifiFallsBackAndRefreshKeepsLegacyButClearsDisabledSync() = Fixture().use {
+        with(it) {
+            launch()
+            connect()
+            lanReachable = false
+            mode = "ipv6_direct"
+            connect()
+            assertEquals(listOf(lan, lan, ddns), attempts)
+            assertEquals(WAN_IPV6, vm.state.pathMode)
+            assertEquals(lan, repo.hosts().single().lanHint)
+            advertise = null
+            mode = "overlay_direct"
+            vm.refresh()
+            await { !vm.state.busy }
+            assertEquals(OVERLAY, vm.state.pathMode)
+            assertEquals(ddns, vm.remoteAddresses(pc.id).candidates.single().authority())
+            advertise = false
+            vm.refresh()
+            await { !vm.state.busy }
+            assertTrue(vm.remoteAddresses(pc.id).candidates.isEmpty())
+            assertFalse(prefs.contains("synced_remote_endpoints_pc"))
+            assertFalse(prefs.contains("last_working_remote_pc"))
+        }
+    }
+
+    @Test fun manualOverrideSurvivesRestartWithoutSyncAndIsRemovedWithThePairing() = Fixture().use {
+        with(it) {
+            advertise = null
+            cellular()
+            launch(denied)
+            vm.saveRemote(pc.id, ddns)
+            launch(denied)
+            connect()
+            assertEquals(listOf(ddns), attempts)
+            assertTrue(vm.state.available)
+            assertEquals(ddns, vm.remoteAddresses(pc.id).manual)
+            assertEquals(lan, vm.lanAddress(pc.id))
+            vm.retire(pc.id)
+            await { !vm.state.busy }
+            assertTrue(vm.state.computers.single().revoked)
+            assertFalse(prefs.contains("manual_remote_endpoint_pc"))
+            assertFalse(prefs.contains("last_working_mode_pc"))
+        }
+    }
+
+    @Test fun android17InitialPermissionPromptDoesNotCancelAutoConnectAfterUnlock() = Fixture().use {
+        with(it) {
+            launch()
+            connect()
+            vm.rememberAutoConnect(true)
+            cellular()
+            launch(LocalNetworkPermissionController(37) { false }, unlock = true)
+            await { attempts.size == 2 && !vm.state.busy }
+            assertEquals(listOf(lan, ddns), attempts)
+            assertEquals(WAN_IPV4, vm.state.pathMode)
+            assertEquals(LanPermission.PROMPT_REQUIRED, vm.grant)
+        }
+    }
+
+    @Test fun revokedOrUnpairedDoesNotTryAnotherCandidate() {
+        for (code in listOf(401, 403)) Fixture().use {
+            with(it) {
+                launch()
+                vm.saveRemote(pc.id, ddns)
+                status = code
+                connect()
+                assertEquals(listOf(lan), attempts)
+                assertEquals(Connection.REVOKED, vm.state.connection)
+                assertFalse(prefs.contains("manual_remote_endpoint_pc"))
+            }
+        }
+    }
+
+    @Test fun stalledLanProbeTimesOutAndFallsBackToTheCustomAddress() = Fixture().use {
+        with(it) {
+            launch()
+            vm.saveRemote(pc.id, ddns)
+            mode = "ipv4_direct"
+            val normal = server.dispatcher
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.headers["Pane-Direct-Evidence"]?.startsWith("interfaces,") == true)
+                        return MockResponse.Builder().headersDelay(4, TimeUnit.SECONDS).code(503).build()
+                    return normal.dispatch(request)
+                }
+            }
+            connect()
+            assertEquals(listOf(lan, ddns), attempts)
+            assertEquals(WAN_IPV4, vm.state.pathMode)
+            assertEquals(lan, repo.hosts().single().lanHint)
+        }
+    }
+
+    @Test fun portalOrRepositoryRevocationCancelsInFlightWanRequests() = Fixture().use {
+        with(it) {
+            val pool = Executors.newSingleThreadExecutor()
+            try {
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest) = MockResponse.Builder()
+                        .bodyDelay(4, TimeUnit.SECONDS).body("{}").build()
+                }
+                for (revoke in listOf(false, true)) {
+                    DirectPathGuard(RemoteTarget.parse(ddns), denied, testLoopback = true).use { guard ->
+                        val cellular = Evidence(networkHandle = 5L, cellular = true, vpn = false, internet = true,
+                            redirect = false, bindNetwork = {}, resolve = { listOf(InetAddress.getByName("127.0.0.1")) })
+                        guard.changed { cellular }
+                        BusinessClient.connect(repo, pc.id, guard) {}.use { client ->
+                            val blocked = pool.submit<Boolean> {
+                                try { client.diagnostics(); false } catch (_: IOException) { true }
+                            }
+                            assertNotNull(server.takeRequest(3, TimeUnit.SECONDS))
+                            if (revoke) repo.revoke(pc.id) else guard.reevaluate { cellular.copy(redirect = true) }
+                            assertTrue(blocked.get(2, TimeUnit.SECONDS))
+                            assertThrows(IOException::class.java) { client.diagnostics() }
+                        }
+                    }
+                }
+            } finally { pool.shutdownNow() }
+        }
+    }
+
+    @Test fun wrongRemotePinDoesNotSendAnyBusinessRequestOrFallBack() = Fixture().use {
+        with(it) {
+            launch()
+            vm.saveRemote(pc.id, ddns)
+            cellular()
+            server.useHttps(serverTls(DeviceIdentity.generate(), repo.identity))
+            connect()
+            assertEquals(Connection.UNVERIFIED, vm.state.connection)
+            assertEquals(R.string.host_key_changed, vm.state.message?.id)
+            assertEquals(0, server.requestCount)
+        }
+    }
+
+    @Test fun handoffCanBeManualOrAutomaticallyReconnectOnceInEitherDirection() = Fixture().use {
+        with(it) {
+            launch()
+            connect()
+            cellular()
+            report(PAUSED_INSUFFICIENT_EVIDENCE)
+            main.idleFor(Duration.ofSeconds(2))
+            assertEquals(pc.id, vm.state.handoffHost)
+            assertEquals(listOf(lan), attempts)
+            vm.switchToRemote()
+            await { !vm.state.busy }
+            assertEquals(WAN_IPV4, vm.state.pathMode)
+            vm.rememberAutoConnect(true)
+            mode = "lan"
+            network = NetworkAvailability(true, true, true, 3L)
+            report(PAUSED_NETWORK_CHANGE)
+            await { attempts.size == 3 && !vm.state.busy }
+            assertEquals(LAN, vm.state.pathMode)
+            cellular()
+            report(OFFLINE)
+            await { attempts.size == 4 && !vm.state.busy }
+            main.idleFor(Duration.ofSeconds(15))
+            assertEquals(listOf(lan, ddns, lan, ddns), attempts)
+            assertEquals(WAN_IPV4, vm.state.pathMode)
+        }
+    }
+}

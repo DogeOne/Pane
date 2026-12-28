@@ -9,11 +9,17 @@ import java.util.concurrent.CopyOnWriteArraySet
 
 enum class DirectPathState(val diagnostic: String) {
     VERIFIED_LAN("Direct LAN verified"),
+    VERIFIED_WAN_IPV6("Direct IPv6 verified"),
+    VERIFIED_WAN_IPV4("Direct IPv4 verified"),
+    VERIFIED_OVERLAY("Direct overlay verified"),
     PAUSED_NETWORK_CHANGE("Network changed. Checking the path."),
     PAUSED_INSUFFICIENT_EVIDENCE("Direct route not verified. Check the network and device address."),
     PAUSED_PROXY_OR_REDIRECT_RISK("Proxy, tunnel or redirection risk. Check network settings."),
     PAUSED_LAN_PERMISSION_MISSING("Allow local network access or select a device."),
-    OFFLINE("No active network.")
+    OFFLINE("No active network.");
+
+    val isVerified get() = this == VERIFIED_LAN || this == VERIFIED_WAN_IPV6 ||
+        this == VERIFIED_WAN_IPV4 || this == VERIFIED_OVERLAY
 }
 
 internal data class Prefix(val address: InetAddress, val bits: Int) {
@@ -47,45 +53,60 @@ internal data class Evidence(
     val interfaceName: String? = null,
     val wifi: Boolean = false, val ethernet: Boolean = false,
     // Android may advertise more addresses than the independently checked adapter owns.
-    val advertisedPrefixes: Set<Prefix>? = null
+    val advertisedPrefixes: Set<Prefix>? = null,
+    val internet: Boolean = false, val cellular: Boolean = false,
+    val resolve: ((String) -> List<InetAddress>)? = null
 )
 
 // Constructed only after all three risk checks are explicitly false and the adapter
 // is verified. Neither the closure's identity nor the order of Android lists is evidence.
 private data class PathFingerprint(
     val handle: Long?, val link: LinkFingerprint, val wifi: Boolean, val ethernet: Boolean,
-    val source: InetAddress, val grant: LanGrant, val prefixes: Set<Prefix>,
+    val source: InetAddress?, val grant: LanGrant, val prefixes: Set<Prefix>,
     val bound: Boolean
 )
 
 internal class VerifiedPath(
-    val peer: Endpoint, val local: InetAddress, val grant: LanGrant, facts: Evidence
+    val mode: TransportPathMode, val local: InetAddress?, val grant: LanGrant, facts: Evidence
 ) {
     val networkHandle = facts.networkHandle
     val bindNetwork = facts.bindNetwork
-    val evidence = "interfaces,routes,no-proxy,no-redirect"
+    val resolve = facts.resolve
+    val evidence = when (mode) {
+        TransportPathMode.LAN -> "interfaces,routes,no-proxy,no-redirect"
+        TransportPathMode.OVERLAY -> "overlay,no-captive-portal"
+        else -> "wan,no-captive-portal"
+    }
     val link = LinkFingerprint(facts.interfaceName, facts.advertisedPrefixes ?: facts.local.toSet(), facts.routes.toSet())
     private val fingerprint = PathFingerprint(networkHandle, link, facts.wifi, facts.ethernet,
         local, grant, facts.local.toSet(), bindNetwork != null)
 
-    fun sameBinding(other: VerifiedPath?) = fingerprint == other?.fingerprint
+    fun sameBinding(other: VerifiedPath?) = if (mode == TransportPathMode.LAN) fingerprint == other?.fingerprint
+        else other != null && networkHandle == other.networkHandle
 }
 
 /** Each verification is for exactly one peer and one network generation. */
 class DirectPathGuard internal constructor(
-    val peer: Endpoint,
+    internal val target: RemoteTarget,
     private val permission: LocalNetworkPermissionController,
     private val testLoopback: Boolean = false
 ) : Closeable {
+    internal constructor(peer: Endpoint, permission: LocalNetworkPermissionController, testLoopback: Boolean = false) :
+        this(RemoteTarget.lan(peer), permission, testLoopback)
+
+    val mode get() = target.mode
+    internal val peer get() = target.endpoint()
+    internal fun accepts(ip: InetAddress) = target.accepts(ip) ||
+        (testLoopback && target.address == null && ip.isLoopbackAddress)
     private val cancellations = CopyOnWriteArraySet<() -> Unit>()
     @Volatile var state = DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE
         private set
     @Volatile private var path: VerifiedPath? = null
-    internal val activeLanHandle get() = path?.networkHandle
+    internal val activeHandle get() = path?.networkHandle
     private var generation = 0L
     private var inspection = 0L
     private var closed = false
-    private val observer = permission.observe {
+    private val observer = if (mode != TransportPathMode.LAN) null else permission.observe {
         val ticket = pause()
         finish(ticket, DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
     }
@@ -103,7 +124,8 @@ class DirectPathGuard internal constructor(
         return ++generation
     }
 
-    internal fun pause(handle: Long? = null, invalidates: ((VerifiedPath) -> Boolean)? = null): Long? {
+    internal fun pause(handle: Long? = null, invalidates: ((VerifiedPath) -> Boolean)? = null,
+                       reason: DirectPathState = DirectPathState.PAUSED_NETWORK_CHANGE): Long? {
         val ticket = synchronized(this) {
             if (invalidates != null) {
                 val verified = path ?: return null
@@ -112,9 +134,9 @@ class DirectPathGuard internal constructor(
             // A disappearing alternate network may be the candidate of a pending
             // recheck. Discard that snapshot even when the current binding survives.
             ++inspection
-            val active = activeLanHandle
+            val active = activeHandle
             if (handle != null && active != null && handle != active) return null
-            beginPause()
+            beginPause().also { state = reason }
         }
         cancellations.forEach { it() }
         return ticket
@@ -156,8 +178,27 @@ class DirectPathGuard internal constructor(
 
     private data class Decision(val state: DirectPathState, val path: VerifiedPath? = null)
 
+    private fun remoteDecision(facts: Evidence): Decision {
+        if (!facts.online) return Decision(DirectPathState.OFFLINE)
+        if (facts.redirect == true) return Decision(DirectPathState.PAUSED_PROXY_OR_REDIRECT_RISK)
+        val overlay = mode == TransportPathMode.OVERLAY
+        val physical = facts.internet && (facts.cellular || facts.wifi || facts.ethernet) && facts.vpn == false
+        val eligible = if (overlay) facts.internet || facts.vpn == true else physical && facts.bindNetwork != null
+        if (!eligible || facts.redirect != false || facts.networkHandle == null) {
+            return Decision(DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE)
+        }
+        val verified = when (mode) {
+            TransportPathMode.WAN_IPV6 -> DirectPathState.VERIFIED_WAN_IPV6
+            TransportPathMode.WAN_IPV4 -> DirectPathState.VERIFIED_WAN_IPV4
+            TransportPathMode.OVERLAY -> DirectPathState.VERIFIED_OVERLAY
+            TransportPathMode.LAN -> error("LAN requires on-link evidence")
+        }
+        return Decision(verified, VerifiedPath(mode, null, LanGrant.LEGACY, facts))
+    }
+
     private fun inspect(collect: () -> Evidence, preferred: InetAddress?): Decision {
         val facts = try { collect() } catch (_: Exception) { Evidence() }
+        if (mode != TransportPathMode.LAN) return remoteDecision(facts)
         val grant = permission.grantForPath(peer, facts.networkHandle)
             ?: return Decision(DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
         if (!facts.online) return Decision(DirectPathState.OFFLINE)
@@ -177,21 +218,21 @@ class DirectPathGuard internal constructor(
             source == null || matching.any { !it.onLink }) {
             return Decision(DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE)
         }
-        return Decision(DirectPathState.VERIFIED_LAN, VerifiedPath(peer, source.address, grant, facts))
+        return Decision(DirectPathState.VERIFIED_LAN, VerifiedPath(mode, source.address, grant, facts))
     }
 
     internal fun requirePath(expected: VerifiedPath? = null): VerifiedPath {
         val observed = path
         if (observed == null || (expected != null && expected !== observed) ||
-            permission.grantForPath(peer, observed.networkHandle) != observed.grant ||
-            state != DirectPathState.VERIFIED_LAN || observed !== path) {
-            throw IOException("Direct LAN paused")
+            (mode == TransportPathMode.LAN && permission.grantForPath(peer, observed.networkHandle) != observed.grant) ||
+            !state.isVerified || observed !== path) {
+            throw IOException("Direct path paused")
         }
         return observed
     }
 
     override fun close() {
-        observer.close()
+        observer?.close()
         synchronized(this) { closed = true }
         pause()
     }

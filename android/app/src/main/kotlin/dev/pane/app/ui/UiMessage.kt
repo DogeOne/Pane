@@ -5,6 +5,7 @@ import androidx.annotation.StringRes
 import dev.pane.app.R
 import dev.pane.app.api.Quality
 import dev.pane.app.lan.LanPermission
+import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathState
 
 /** Keep unresolved resources in retained state so banners follow configuration changes. */
@@ -30,12 +31,23 @@ internal val LanPermission.guidanceRes: Int
 internal val DirectPathState.diagnosticRes: Int
     get() = when (this) {
         DirectPathState.VERIFIED_LAN -> R.string.path_verified_lan
+        DirectPathState.VERIFIED_WAN_IPV6 -> R.string.direct_ipv6
+        DirectPathState.VERIFIED_WAN_IPV4 -> R.string.direct_ipv4
+        DirectPathState.VERIFIED_OVERLAY -> R.string.direct_overlay
         DirectPathState.PAUSED_NETWORK_CHANGE -> R.string.path_paused_network_change
         DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE -> R.string.path_paused_insufficient_evidence
         DirectPathState.PAUSED_PROXY_OR_REDIRECT_RISK -> R.string.path_paused_proxy_or_redirect_risk
         DirectPathState.PAUSED_LAN_PERMISSION_MISSING -> R.string.path_paused_lan_permission_missing
         DirectPathState.OFFLINE -> R.string.path_offline
     }
+
+@get:StringRes
+internal val TransportPathMode.labelRes get() = when (this) {
+    TransportPathMode.LAN -> R.string.direct_lan
+    TransportPathMode.WAN_IPV6 -> R.string.direct_ipv6
+    TransportPathMode.WAN_IPV4 -> R.string.direct_ipv4
+    TransportPathMode.OVERLAY -> R.string.direct_overlay
+}
 
 @get:StringRes
 internal val Quality.labelRes: Int
