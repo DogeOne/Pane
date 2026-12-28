@@ -17,12 +17,16 @@ import java.net.NetworkInterface
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 
+interface MonitoredPath : Closeable {
+    val guard: DirectPathGuard
+}
+
 /** Observe both the default route and other networks, including VPNs and offline Wi-Fi. */
 class AndroidPathMonitor(
     private val context: Context, peer: Endpoint, private val permission: LocalNetworkPermissionController,
     private val report: (DirectPathState) -> Unit = {}
-) : Closeable {
-    val guard = DirectPathGuard(peer, permission)
+) : MonitoredPath {
+    override val guard = DirectPathGuard(peer, permission)
     private val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
     private val executor = context.mainExecutor
     @Volatile private var closed = false

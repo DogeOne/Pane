@@ -1,0 +1,49 @@
+package dev.pane.app.api
+
+import dev.pane.app.protocol.FileVersion
+import dev.pane.app.transport.MediaCall
+import java.io.IOException
+import java.time.Instant
+
+data class Diagnostics(val activeShares: Int, val mdns: Boolean)
+data class Share(val id: String, val browse: Boolean, val stat: Boolean, val preview: Boolean)
+data class Entry(val fileId: String, val version: FileVersion, val name: String,
+                 val directory: Boolean, val expiresAt: Instant)
+data class Page(val entries: List<Entry>, val nextCursor: String?)
+data class Probe(val durationMs: Long, val container: String, val bitrate: Long, val tracks: List<Track>)
+data class Track(val index: Long, val type: String, val codec: String)
+data class SavedProgress(val version: FileVersion, val positionMs: Long, val durationMs: Long, val updatedAt: Instant)
+data class Timeline(val duration: Long, val position: Long, val start: Long, val end: Long, val segmentStart: Long) {
+    init {
+        require(duration in 1..9007199254740991L && position in 0..duration)
+        require(start in 0..end && end <= duration && segmentStart in start..end)
+    }
+}
+
+enum class Quality(val label: String) {
+    ORIGINAL("original"), FULL_HD("1080p"), HD("720p"), SD("480p")
+}
+data class StartRequest(val fileId: String, val version: FileVersion, val targetPtsMs: Long,
+                        val quality: Quality, val hls: Boolean = false, val audioOnly: Boolean = false)
+
+sealed interface Delivery {
+    val sessionId: String
+    val timeline: Timeline
+}
+data class Fragment(override val sessionId: String, override val timeline: Timeline,
+                    val sequence: Long, val last: Boolean, val bytes: ByteArray) : Delivery
+data class ReadySegment(val id: String, val start: Long, val duration: Long)
+data class Playlist(override val sessionId: String, override val timeline: Timeline,
+                    val segments: List<ReadySegment>) : Delivery
+
+class LanFailure(val status: Int, val denied: Boolean = false) : IOException("LAN request failed ($status)")
+class MediaVersionMismatchException : IOException("Source changed. Refresh the folder and reopen the file.")
+
+interface RangeApi {
+    val mediaRevision: Long
+    fun requireActive()
+    fun originalRange(fileId: String, fileVersion: FileVersion, offset: Long, length: Int, call: MediaCall): ByteArray
+    fun tailRead(fileId: String, fileVersion: FileVersion, length: Int, call: MediaCall): ByteArray
+    /** Cancel the stream now and queue control traffic independently of the loader. */
+    fun cancel(call: MediaCall)
+}

@@ -16,6 +16,8 @@ android {
         versionName = "0.1"
     }
     buildFeatures { compose = true }
+    // The service integration tests use Media3's actual notification provider and resources.
+    testOptions.unitTests.isIncludeAndroidResources = true
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -40,6 +42,16 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
+    implementation(libs.media3.common)
+    implementation(libs.media3.datasource)
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.hls)
+    implementation(libs.media3.ui)
+    implementation(libs.media3.session)
+    implementation(libs.camera.camera2)
+    implementation(libs.camera.lifecycle)
+    implementation(libs.camera.view)
+    implementation(libs.zxing)
     implementation(libs.activity)
     implementation(libs.fragment)
     implementation(libs.material3)

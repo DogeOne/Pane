@@ -22,6 +22,21 @@ import java.security.cert.X509Certificate
 
 class Reply internal constructor(val status: Int, val body: JsonElement?, val headers: Headers, val epoch: Long?)
 
+/** Cancellation may race construction of the HTTP/2 stream. Remember it even before attach. */
+class MediaCall(val id: String = java.util.UUID.randomUUID().toString()) {
+    private var call: Call? = null
+    private var cancelled = false
+    @Synchronized internal fun attach(value: Call) {
+        if (cancelled) throw java.io.InterruptedIOException()
+        check(call == null)
+        call = value
+    }
+    @Synchronized fun cancel() {
+        cancelled = true
+        call?.cancel()
+    }
+}
+
 /** One trust anchor, endpoint and connection pool per client. No proxy, redirects, DNS or silent retries. */
 internal class DirectClient(
     private val guard: DirectPathGuard, identity: DeviceIdentity, pin: String,
@@ -31,6 +46,11 @@ internal class DirectClient(
     private val trust = HostTrust(pin)
     private val peer = guard.peer
     private val epochs = WeakHashMap<Connection, Long>()
+    private var observedEpoch = false
+    @Volatile var mediaRevision = 0L
+        private set
+
+    fun requireActive() { checkPath() }
     private class Exchange(val verified: VerifiedPath) {
         var connection: Connection? = null
     }
@@ -121,6 +141,9 @@ internal class DirectClient(
         val prior = epochs[connection]
         if (prior != null && current < prior) throw IOException("Stale media epoch")
         if (prior != current) {
+            // A replacement connection also has a new grant namespace, even at epoch zero.
+            if (observedEpoch) mediaRevision++
+            observedEpoch = true
             epochs[connection] = current
             onEpochChanged(current)
         }
@@ -133,15 +156,19 @@ internal class DirectClient(
             ?: throw IOException("Invalid media epoch")
     }
 
-    fun execute(method: String, path: String, body: JsonElement?, headers: Headers = Headers.EMPTY): Reply {
+    fun execute(method: String, path: String, body: JsonElement?, headers: Headers = Headers.EMPTY,
+                query: Map<String, String> = emptyMap(), mediaCall: MediaCall? = null): Reply {
         val verified = checkPath()
         val payload = body?.let(Wire::canonical)
         require((payload?.size ?: 0) <= if (path == "/v1/files/upload/chunk") 1500 * 1024 else 65536)
-        val url = base.newBuilder().encodedPath(path).build()
+        val url = base.newBuilder().encodedPath(path).apply {
+            query.forEach { (name, value) -> addQueryParameter(name, value) }
+        }.build()
         val exchange = Exchange(verified)
         val call = http.newCall(Request.Builder().url(url).headers(headers)
             .tag(Exchange::class.java, exchange)
             .method(method, payload?.toRequestBody("application/json".toMediaType())).build())
+        mediaCall?.attach(call)
         try {
             call.execute().use { response ->
                 checkPath(verified)

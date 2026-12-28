@@ -59,6 +59,7 @@ internal interface StateDao {
     @Query("UPDATE PairedHostEntity SET lastConnectedAtUtc=:time WHERE hostId=:host AND status='PAIRED'")
     fun connected(host: String, time: Long)
     @Query("SELECT * FROM AppSettingsEntity WHERE slot=1") fun settings(): AppSettingsEntity?
+    @Query("UPDATE AppSettingsEntity SET lastSyncUtc=:time WHERE slot=1") fun synced(time: Long)
     @Upsert fun save(value: AppSettingsEntity)
 
     @Upsert fun save(value: FavoriteEntity)

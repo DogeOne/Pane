@@ -45,26 +45,30 @@ internal class PairingExchange(
     private lateinit var digest: ByteArray
     private var finished = false
 
-    init {
-        val fields = setOf("kind", "hostKeyFingerprint", "inviteToken", "expiresAt", "singleUse")
-        require(invite.keySet() == fields || invite.keySet() == fields + "lanHints")
-        require(invite.string("kind") == "invite" && invite["singleUse"] == JsonPrimitive(true))
-        require(pin.matches(pinFormat))
-        invite.string("inviteToken").decodeUrl(32)
-        invite["lanHints"]?.asJsonArray?.let { hints ->
-            require(hints.size() > 0 && hints.all { it is JsonPrimitive && it.isString && it.asString.isNotBlank() })
+    companion object {
+        fun validateInvite(invite: JsonObject, now: Instant) {
+            val fields = setOf("kind", "hostKeyFingerprint", "inviteToken", "expiresAt", "singleUse")
+            require(invite.keySet() == fields || invite.keySet() == fields + "lanHints")
+            require(invite.string("kind") == "invite" && invite["singleUse"] == JsonPrimitive(true))
+            require(invite.string("hostKeyFingerprint").matches(pinFormat))
+            invite.string("inviteToken").decodeUrl(32)
+            invite["lanHints"]?.asJsonArray?.let { hints ->
+                require(hints.size() > 0 && hints.all { it is JsonPrimitive && it.isString && it.asString.isNotBlank() })
+            }
+            checkExpiry(invite, now)
         }
-        checkExpiry(this.invite, now())
+
+        private fun checkExpiry(value: JsonObject, at: Instant): Instant {
+            val text = value.string("expiresAt")
+            require(text.endsWith('Z'))
+            val expiry = Instant.parse(text)
+            // paned MaxLifetime (five minutes) plus the 30-second clock allowance.
+            require(expiry > at && expiry <= at.plusSeconds(330))
+            return expiry
+        }
     }
 
-    private fun checkExpiry(value: JsonObject, at: Instant): Instant {
-        val text = value.string("expiresAt")
-        require(text.endsWith('Z'))
-        val expiry = Instant.parse(text)
-        // paned MaxLifetime (five minutes) plus the 30-second clock allowance.
-        require(expiry > at && expiry <= at.plusSeconds(330))
-        return expiry
-    }
+    init { validateInvite(this.invite, now()) }
 
     fun respond(value: JsonObject, signature: String): JsonObject {
         check(challenge == null)
