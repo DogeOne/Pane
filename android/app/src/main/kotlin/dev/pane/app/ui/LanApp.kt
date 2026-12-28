@@ -6,17 +6,13 @@ import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
-import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -25,7 +21,6 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
@@ -40,32 +35,42 @@ import java.util.Date
     val state = vm.state
     BackHandler(state.screen != Screen.COMPUTERS) { vm.back() }
     if (state.screen == Screen.PLAYER) {
-        vm.playback?.let { PlayerScreen(activity, it, pip, vm::back) }
+        vm.playback?.let { PlayerScreen(activity, it, pip, vm) }
         return
     }
     if (pip) {
         Box(Modifier.fillMaxSize().background(Color.Black))
         return
     }
-    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 20.dp)) {
-        FlowRow(Modifier.fillMaxWidth().padding(vertical = 12.dp),
+    if (state.screen == Screen.IMAGE) {
+        ImageViewer(activity, vm)
+        return
+    }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
+        val folder = state.screen == Screen.FOLDER && state.share != null && state.available
+        if (folder) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                GlyphButton(Glyph.Back, R.string.back, click = vm::back)
+                Box(Modifier.weight(1f)) { Breadcrumbs(state, vm) }
+                ConnectionBadge(state)
+            }
+        } else FlowRow(Modifier.fillMaxWidth().padding(vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (state.screen != Screen.COMPUTERS) TextButton(vm::back) { Text(stringResource(R.string.back)) }
+                if (state.screen != Screen.COMPUTERS) GlyphButton(Glyph.Back, R.string.back, click = vm::back)
                 Text(stringResource(state.screen.title), style = MaterialTheme.typography.headlineMedium)
             }
-            Surface(modifier = Modifier.align(Alignment.CenterVertically), shape = RoundedCornerShape(20.dp),
-                color = if (state.available) Color(0xffc1f3e1) else Color(0xffffe8d0)) {
-                Text(stringResource(state.connection.labelRes), Modifier.padding(12.dp, 7.dp), style = MaterialTheme.typography.labelMedium)
-            }
+            ConnectionBadge(state, Modifier.align(Alignment.CenterVertically))
         }
         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        val lastSync = state.lastSyncUtc?.let {
-            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, LocalConfiguration.current.locales[0])
-                .format(Date.from(Instant.ofEpochSecond(it)))
-        } ?: stringResource(R.string.never_synced)
-        Text(stringResource(R.string.last_sync, lastSync),
-            style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 6.dp))
+        if (!folder) {
+            val lastSync = state.lastSyncUtc?.let {
+                DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, LocalConfiguration.current.locales[0])
+                    .format(Date.from(Instant.ofEpochSecond(it)))
+            } ?: stringResource(R.string.never_synced)
+            Text(stringResource(R.string.last_sync, lastSync),
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 6.dp))
+        }
         state.message?.let {
             Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = Color(0xffe3edea)) {
                 Text(it.resolve(activity), Modifier.padding(14.dp))
@@ -74,8 +79,15 @@ import java.util.Date
         when (state.screen) {
             Screen.COMPUTERS -> Computers(vm, activity)
             Screen.PAIR -> PairComputer(vm, activity)
-            else -> Browser(vm, activity)
+            else -> Browser(vm)
         }
+    }
+}
+
+@Composable private fun ConnectionBadge(state: LanState, modifier: Modifier = Modifier) {
+    Surface(modifier, shape = RoundedCornerShape(20.dp),
+        color = if (state.available) Color(0xffc1f3e1) else Color(0xffffe8d0)) {
+        Text(stringResource(state.connection.labelRes), Modifier.padding(12.dp, 7.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -93,7 +105,7 @@ import java.util.Date
         state.diagnostics?.let {
             val mdns = stringResource(if (it.mdns) R.string.mdns_on else R.string.mdns_off)
             Text(stringResource(R.string.diagnostics, it.activeShares, mdns))
-            if (state.available) OutlinedButton(vm::refresh, enabled = !state.busy) { Text(stringResource(R.string.browse_shares)) }
+            if (state.available) OutlinedButton(vm::showShares, enabled = !state.busy) { Text(stringResource(R.string.browse_shares)) }
         }
         Text(stringResource(R.string.local_network), style = MaterialTheme.typography.titleLarge)
         Text(stringResource(vm.grant.guidanceRes), style = MaterialTheme.typography.bodyMedium)
@@ -189,58 +201,5 @@ import java.util.Date
             label = { Text(stringResource(R.string.computer_name)) })
         Button({ scanning = false; vm.pair(invite, address, name) }, enabled = !state.busy && invite.isNotBlank(),
             modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.verify_invite)) }
-    }
-}
-
-@Composable private fun Browser(vm: LanViewModel, activity: MainActivity) {
-    val state = vm.state
-    if (!state.available) {
-        Text(stringResource(R.string.browser_paused), Modifier.padding(vertical = 20.dp))
-        Button(vm::back) { Text(stringResource(R.string.your_computers)) }
-        return
-    }
-    if (state.share != null) {
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
-            TextButton({ vm.open(state.share) }) { Text(state.share.id) }
-            val parts = state.path.split('/').filter { it.isNotEmpty() }
-            parts.forEachIndexed { i, name ->
-                TextButton({ vm.open(state.share, parts.take(i + 1).joinToString("/")) }) { Text("/  $name") }
-            }
-        }
-    }
-    PullToRefreshBox(isRefreshing = state.busy, onRefresh = vm::refresh, modifier = Modifier.fillMaxSize()) {
-        key(state.share, state.path) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (state.empty) item {
-                    val empty = if (state.screen == Screen.SHARES) R.string.no_shares else R.string.empty_folder
-                    Text(stringResource(empty), Modifier.padding(16.dp))
-                }
-                if (state.screen == Screen.SHARES) items(state.shares) { share ->
-                    val permission = when {
-                        !share.browse -> R.string.browse_denied
-                        !share.preview || !share.stat -> R.string.browse_only
-                        else -> R.string.browse_play
-                    }
-                    FileRow(share.id, stringResource(permission), !state.busy) { vm.open(share) }
-                } else items(state.entries) { entry ->
-                    val type = entry.name.substringAfterLast('.', "").uppercase().take(12)
-                        .ifBlank { stringResource(R.string.file) }
-                    FileRow(entry.name, if (entry.directory) stringResource(R.string.folder) else
-                        "$type  ·  " + Formatter.formatFileSize(activity, entry.version.size), !state.busy) { vm.choose(entry) }
-                }
-                if (state.nextCursor != null && state.share != null) item {
-                    OutlinedButton({ vm.open(state.share, state.path, state.nextCursor) },
-                        modifier = Modifier.fillMaxWidth(), enabled = !state.busy) { Text(stringResource(R.string.load_more)) }
-                }
-            }
-        }
-    }
-}
-
-@Composable private fun FileRow(title: String, detail: String, enabled: Boolean, choose: () -> Unit) {
-    Surface(onClick = choose, enabled = enabled, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
-        ListItem(headlineContent = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-            supportingContent = { Text(detail) }, trailingContent = { Text("›", fontSize = 24.sp) })
     }
 }

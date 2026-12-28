@@ -117,8 +117,6 @@
     <string name="pairing_revoked">Local pairing revoked.</string>
 
     <string name="close">Close</string>
-    <string name="show_bars">Show system bars</string>
-    <string name="fullscreen">Fullscreen</string>
     <string name="rotate_screen">Rotate</string>
     <string name="pip">PiP</string>
     <string name="pip_unavailable">Picture-in-picture unavailable</string>
@@ -129,4 +127,36 @@
     <string name="quality_original">Original</string>
     <string name="brightness">Brightness %1$d%%</string>
     <string name="volume">Volume %1$d / %2$d</string>
+
+    <string name="sort_name">Name</string>
+    <string name="sort_modified">Date modified</string>
+    <string name="sort_size">Size</string>
+    <string name="sort_type">Type</string>
+    <string name="ascending">Ascending</string>
+    <string name="descending">Descending</string>
+    <string name="list_view">List view</string>
+    <string name="grid_view">Grid view</string>
+    <plurals name="item_count">
+        <item quantity="one">%1$d item</item>
+        <item quantity="other">%1$d items</item>
+    </plurals>
+    <plurals name="loaded_items">
+        <item quantity="one">%1$d item loaded</item>
+        <item quantity="other">%1$d items loaded</item>
+    </plurals>
+    <string name="image_viewer">Image viewer</string>
+    <string name="image_previous">Previous image</string>
+    <string name="image_next">Next image</string>
+    <string name="image_limit">This image exceeds the 24 MiB preview limit.</string>
+    <string name="image_error">Couldn’t open this image. Check the format or refresh the folder.</string>
+    <string name="image_more_error">Couldn’t load more images. Tap Next to retry.</string>
+    <string name="preview_permission">To preview this file, allow file details and previews on the PC.</string>
+    <string name="lock_controls">Lock controls</string>
+    <string name="unlock_controls">Unlock controls</string>
+    <string name="mute">Mute</string>
+    <string name="unmute">Unmute</string>
+    <string name="speed_boost">2× speed</string>
+    <string name="quality_choice">Quality, %1$s</string>
+    <string name="speed_choice">Playback speed, %1$s</string>
+    <string name="scrub">Seek in video</string>
 </resources>

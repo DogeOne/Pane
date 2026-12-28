@@ -1,0 +1,76 @@
+package dev.pane.app.ui
+
+import dev.pane.app.api.*
+
+internal enum class ViewMode { LIST, GRID }
+internal data class ScrollPosition(val firstVisibleItemIndex: Int = 0, val firstVisibleItemScrollOffset: Int = 0)
+
+// Each refresh owns a fresh object. Disposal of the old lazy layout can only update its old positions.
+internal class ScrollMemory {
+    private val positions = mutableMapOf<ViewMode, ScrollPosition>()
+    operator fun get(mode: ViewMode) = positions[mode] ?: ScrollPosition()
+    operator fun set(mode: ViewMode, position: ScrollPosition) { positions[mode] = position }
+}
+
+internal data class FolderKey(val shareId: String?, val path: String = "")
+internal data class FolderSnapshot(
+    val entries: List<Entry>, val nextCursor: String?, val sortBy: SortBy, val sortOrder: SortOrder,
+    val scroll: ScrollMemory, val shares: List<Share>, val viewMode: ViewMode
+) {
+    constructor(state: LanState) : this(state.entries, state.nextCursor, state.sortBy, state.sortOrder,
+        state.scroll, state.shares, state.viewMode)
+
+    fun restore(state: LanState, share: Share?, path: String) = state.copy(
+        screen = if (share == null) Screen.SHARES else Screen.FOLDER,
+        share = share, path = path, entries = entries, nextCursor = nextCursor, shares = shares,
+        sortBy = sortBy, sortOrder = sortOrder, scroll = scroll, viewMode = viewMode, message = null, image = null
+    )
+}
+
+internal val Entry.extension get() = name.substringAfterLast('.', "").lowercase()
+private val images = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif")
+private val videos = setOf("mp4", "mkv", "mov", "webm", "avi", "mpeg", "mpg", "ts", "m2ts", "mts", "wmv",
+    "flv", "m4v", "3gp", "3g2", "vob", "asf", "rm", "rmvb", "ogv", "divx", "mxf", "f4v")
+internal val Entry.isImage get() = !directory && extension in images
+internal val Entry.isVideo get() = !directory && extension in videos
+
+/** The PC owns page boundaries. This fallback also sorts unpaginated share names. */
+internal class WindowsNaturalComparator(
+    private val by: SortBy = SortBy.NAME, private val order: SortOrder = SortOrder.ASC
+) : Comparator<Entry> {
+    override fun compare(a: Entry, b: Entry): Int {
+        if (a.directory != b.directory) return if (a.directory) -1 else 1
+        val primary = when (by) {
+            SortBy.NAME -> 0
+            SortBy.MODIFIED -> a.version.mtimeUnixNano.compareTo(b.version.mtimeUnixNano)
+            SortBy.SIZE -> if (a.directory) 0 else a.version.size.compareTo(b.version.size)
+            SortBy.TYPE -> if (a.directory) 0 else compareNames(a.extension, b.extension)
+        }
+        val result = if (primary != 0) primary else compareNames(a.name, b.name)
+        return if (order == SortOrder.ASC) result else -result
+    }
+
+    companion object {
+        // Compare significant digits, never parse an arbitrarily long run into a Long.
+        fun compareNames(a: String, b: String): Int {
+            var i = 0
+            var j = 0
+            while (i < a.length && j < b.length) {
+                if (a[i] in '0'..'9' && b[j] in '0'..'9') {
+                    val startA = i
+                    val startB = j
+                    while (i < a.length && a[i] in '0'..'9') i++
+                    while (j < b.length && b[j] in '0'..'9') j++
+                    val left = a.substring(startA, i).trimStart('0')
+                    val right = b.substring(startB, j).trimStart('0')
+                    if (left.length != right.length) return left.length.compareTo(right.length)
+                    if (left != right) return left.compareTo(right)
+                } else {
+                    val diff = a[i++].lowercaseChar().compareTo(b[j++].lowercaseChar())
+                    if (diff != 0) return diff
+                }
+            }
+            return (a.length - i).compareTo(b.length - j)
+        }
+    }
+}

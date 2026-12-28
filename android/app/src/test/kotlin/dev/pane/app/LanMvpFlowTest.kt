@@ -1,9 +1,20 @@
 package dev.pane.app
 
+import android.graphics.Bitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Build
 import android.os.Looper
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
@@ -36,6 +47,7 @@ import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.util.ReflectionHelpers
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -198,6 +210,8 @@ class LanMvpFlowTest {
                     vm.open(vm.state.shares.single())
                     await { !vm.state.busy }
                     assertEquals("256", vm.state.nextCursor)
+                    vm.state.scroll[ViewMode.LIST] = ScrollPosition(17, 41)
+                    vm.state.scroll[ViewMode.GRID] = ScrollPosition(8, 52)
                     vm.choose(vm.state.entries.single())
                     await { vm.state.screen == Screen.PLAYER || vm.state.message != null }
                     assertEquals(vm.state.message?.resolve(app), Screen.PLAYER, vm.state.screen)
@@ -244,6 +258,8 @@ class LanMvpFlowTest {
         val before = vm.state
         vm.back()
         assertEquals(before.copy(screen = Screen.FOLDER), vm.state)
+        assertEquals(ScrollPosition(17, 41), vm.state.scroll[ViewMode.LIST])
+        assertEquals(ScrollPosition(8, 52), vm.state.scroll[ViewMode.GRID])
         assertTrue(watching)
         assertNull(vm.playback?.player?.clock)
         vm.open(checkNotNull(vm.state.share), vm.state.path, vm.state.nextCursor)
@@ -251,6 +267,183 @@ class LanMvpFlowTest {
         assertTrue(vm.state.available)
         assertNull(vm.state.nextCursor)
         assertEquals(before.entries, vm.state.entries)
+    }
+
+    @Test fun cachedSharesNestedFoldersImagesAndPaginationSurviveRoundTripsButRefreshStartsAtZero() = Fixture().use {
+        with(it) {
+            server.serveMovie()
+            val normal = server.dispatcher
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (!request.target.startsWith("/v1/files/browse")) return normal.dispatch(request)
+                    val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                    val start = if (envelope.getAsJsonObject("payload").has("cursor")) 25 else 0
+                    val files = (start until start + 25).joinToString(",") { i ->
+                        """{"kind":"entry","fileId":"grant$i","expiresAt":"2030-01-01T00:00:00Z","fileVersion":${fileVersion().canonical},"name":"$i.JPG","isDirectory":false}"""
+                    }
+                    val page = """{"kind":"page","entries":[$files],"nextCursor":"${start + 25}"}"""
+                    envelope.add("payload", Wire.parse(page.toByteArray()))
+                    return MockResponse.Builder().body(envelope.toString()).build()
+                }
+            }
+            launch()
+            vm.connect(saved, "")
+            await { watching }
+            main.idleFor(Duration.ofMillis(400))
+            await { !vm.state.busy }
+            val share = vm.state.shares.single()
+            vm.state.scroll[ViewMode.LIST] = ScrollPosition(3, 5)
+            vm.open(share)
+            await { !vm.state.busy }
+            vm.state.scroll[ViewMode.LIST] = ScrollPosition(13, 27)
+            vm.open(share, "a")
+            await { !vm.state.busy }
+            vm.open(share, "a", vm.state.nextCursor)
+            await { !vm.state.busy }
+            vm.state.scroll[ViewMode.LIST] = ScrollPosition(32, 26)
+            vm.state.scroll[ViewMode.GRID] = ScrollPosition(24, 74)
+            val snapshot = vm.state
+            assertEquals(50, snapshot.entries.size)
+            vm.choose(snapshot.entries[32])
+            assertEquals(Screen.IMAGE, vm.state.screen)
+            vm.back()
+            assertEquals(snapshot, vm.state)
+            vm.toggleView()
+            assertEquals(ViewMode.GRID, vm.state.viewMode)
+            vm.open(share, "a/b")
+            await { !vm.state.busy }
+            vm.toggleView()
+            assertEquals(ViewMode.LIST, vm.state.viewMode)
+            val requests = server.requestCount
+            vm.back()
+            assertEquals(ViewMode.GRID, vm.state.viewMode)
+            assertSame(snapshot.entries, vm.state.entries)
+            assertEquals("50", vm.state.nextCursor)
+            assertEquals(ScrollPosition(32, 26), vm.state.scroll[ViewMode.LIST])
+            assertEquals(ScrollPosition(24, 74), vm.state.scroll[ViewMode.GRID])
+            vm.back()
+            assertEquals(ScrollPosition(13, 27), vm.state.scroll[ViewMode.LIST])
+            vm.back()
+            assertEquals(Screen.SHARES, vm.state.screen)
+            assertEquals(ScrollPosition(3, 5), vm.state.scroll[ViewMode.LIST])
+            vm.open(share, "a")
+            assertEquals(requests, server.requestCount)
+            vm.sort(SortBy.SIZE, SortOrder.DESC)
+            await { !vm.state.busy }
+            assertEquals(SortBy.SIZE, vm.state.sortBy)
+            assertEquals(SortOrder.DESC, vm.state.sortOrder)
+            assertEquals(ScrollPosition(), vm.state.scroll[ViewMode.LIST])
+            assertEquals(25, vm.state.entries.size)
+            vm.state.scroll[ViewMode.GRID] = ScrollPosition(14, 91)
+            vm.refresh()
+            await { !vm.state.busy }
+            assertEquals(ScrollPosition(), vm.state.scroll[ViewMode.GRID])
+            vm.back()
+            assertEquals(ViewMode.LIST, vm.state.viewMode)
+            assertEquals(SortBy.NAME, vm.state.sortBy)
+            assertEquals(ScrollPosition(13, 27), vm.state.scroll[ViewMode.LIST])
+        }
+    }
+
+    @Test fun thumbnailLruIsByteBoundedAndClearsOnLockAndDisconnect() = Fixture().use {
+        with(it) {
+            launch()
+            val key = ThumbnailKey(saved.id, fileVersion())
+            val other = key.copy(hostId = "another")
+            val bitmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888)
+            val preview = Preview(bitmap.asImageBitmap(), 521L)
+            val small = ThumbnailStore(bitmap.allocationByteCount)
+            runBlocking {
+                small.load(key) { preview }
+                assertSame(preview, small.load(key) { error("unexpected fetch") })
+                small.load(other) { preview }
+                assertNull(small[key])
+                assertSame(preview, small[other])
+                vm.thumbnails.load(key) { preview }
+                vm.background()
+                assertNull(vm.thumbnails[key])
+                vm.foreground()
+                vm.thumbnails.load(key) { preview }
+                vm.pairingScreen()
+                assertNull(vm.thumbnails[key])
+            }
+        }
+    }
+
+    @Test fun thumbnailWorkIsLimitedAndCancelledFetchDoesNotRepopulateCache() {
+        val store = ThumbnailStore()
+        val bitmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888)
+        val preview = Preview(bitmap.asImageBitmap(), null)
+        val release = CompletableDeferred<Unit>()
+        var started = 0
+        runBlocking {
+            val keys = List(8) { ThumbnailKey("host", fileVersion(it + 1L)) }
+            val jobs = keys.map { key ->
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    store.load(key) {
+                        started++
+                        release.await()
+                        preview
+                    }
+                }
+            }
+            assertEquals(3, started)
+            jobs.first().cancelAndJoin()
+            release.complete(Unit)
+            jobs.joinAll()
+            assertEquals(8, started)
+            assertNull(store[keys.first()])
+            assertSame(preview, store[keys.last()])
+        }
+    }
+
+    @Test fun decodedFilmstripIsBoundToTheActiveMovieAndEvictedByTheLock() = playing {
+        val movie = checkNotNull(vm.playback?.movie)
+        val normal = server.dispatcher
+        val bytes = ByteArrayOutputStream()
+        val jpeg = Bitmap.createBitmap(960, 360, Bitmap.Config.ARGB_8888)
+        assertTrue(jpeg.compress(Bitmap.CompressFormat.JPEG, 85, bytes))
+        val data = bytes.toByteArray().base64Url()
+        val times = (0..23).joinToString(",") { (movie.duration * it / 24).toString() }
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.target != "/v1/media/filmstrip") return normal.dispatch(request)
+                val body = """{"fileId":"grant","fileVersion":${movie.version.canonical},"durationMs":${movie.duration},"contentType":"image/jpeg","frameWidth":160,"frameHeight":90,"cols":6,"rows":4,"timestampsMs":[$times],"dataBase64Url":"$data"}"""
+                return MockResponse.Builder().body(body).build()
+            }
+        }
+        val job = vm.viewModelScope.launch { vm.loadFilmstrip(movie) }
+        await { job.isCompleted }
+        val sprite = checkNotNull(vm.sprite)
+        assertEquals(960, sprite.bitmap.width)
+        assertEquals(360, sprite.bitmap.height)
+        assertEquals(24, sprite.times.size)
+        vm.background()
+        assertNull(vm.sprite)
+        vm.back()
+        assertEquals(Screen.FOLDER, vm.state.screen)
+    }
+
+    @Test fun backAfterDeniedRootRefreshReloadsSharesWithoutRetryingTheDeniedFolder() = playing {
+        vm.back()
+        val normal = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (!request.target.startsWith("/v1/files/browse")) return normal.dispatch(request)
+                val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                envelope.add("payload", Wire.parse("""{"kind":"file_error","code":"access_denied"}""".toByteArray()))
+                return MockResponse.Builder().code(403).body(envelope.toString()).build()
+            }
+        }
+        vm.refresh()
+        await { !vm.state.busy }
+        assertEquals(UiMessage(R.string.share_denied), vm.state.message)
+        assertTrue(vm.state.entries.isEmpty())
+        vm.toggleView()
+        vm.back()
+        await { !vm.state.busy }
+        assertEquals(Screen.SHARES, vm.state.screen)
+        assertEquals("videos", vm.state.shares.single().id)
     }
 
     @Test fun movieProbeDoesNotPinTheBrowserConnectionAfterPlayerCloses() = playing {

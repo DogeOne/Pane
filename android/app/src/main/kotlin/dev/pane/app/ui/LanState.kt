@@ -24,7 +24,7 @@ internal fun parseInvite(input: String, now: Instant = Instant.now()): JsonObjec
 
 internal enum class Screen(@param:StringRes @get:StringRes val title: Int) {
     COMPUTERS(R.string.app_name), PAIR(R.string.pair_computer), SHARES(R.string.shares),
-    FOLDER(R.string.files), PLAYER(R.string.player)
+    FOLDER(R.string.files), PLAYER(R.string.player), IMAGE(R.string.image_viewer)
 }
 
 internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int) {
@@ -63,7 +63,12 @@ internal data class LanState(
     val share: Share? = null,
     val path: String = "",
     val entries: List<Entry> = emptyList(),
-    val nextCursor: String? = null
+    val nextCursor: String? = null,
+    val sortBy: SortBy = SortBy.NAME,
+    val sortOrder: SortOrder = SortOrder.ASC,
+    val scroll: ScrollMemory = ScrollMemory(),
+    val viewMode: ViewMode = ViewMode.LIST,
+    val image: Entry? = null
 ) {
     val available get() = connection == Connection.VERIFIED
     val empty get() = !busy && available && message == null && nextCursor == null &&
@@ -86,7 +91,8 @@ internal data class LanState(
             entries
         }
         return copy(screen = Screen.FOLDER, share = folder, path = relative, entries = previous + result.entries,
-            nextCursor = result.nextCursor, busy = false, message = null)
+            nextCursor = result.nextCursor, scroll = if (cursor == null) ScrollMemory() else scroll,
+            busy = false, message = null)
     }
 
     fun denied() = copy(busy = false, message = UiMessage(R.string.share_denied),
@@ -96,7 +102,7 @@ internal data class LanState(
     fun disconnected(reason: Connection, note: UiMessage?) = LanState(
         screen = when {
             reason == Connection.REVOKED -> Screen.COMPUTERS
-            screen == Screen.PLAYER || screen == Screen.FOLDER -> Screen.SHARES
+            screen == Screen.PLAYER || screen == Screen.IMAGE || screen == Screen.FOLDER -> Screen.SHARES
             else -> screen
         },
         computers = computers, lastSyncUtc = lastSyncUtc, connection = reason, message = note

@@ -89,7 +89,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     }
 
     private fun send(route: String, kind: String, fields: JsonObject, call: MediaCall = MediaCall(),
-                     lane: String = "playback", expected: Int = 200): JsonObject {
+                     lane: String = "playback", expected: Int = 200,
+                     query: Map<String, String> = emptyMap()): JsonObject {
         require(call.id.matches(deviceIdFormat))
         fields.addProperty("kind", kind)
         val envelope = JsonObject().apply {
@@ -99,7 +100,7 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
             addProperty("lane", lane)
             add("payload", fields)
         }
-        val response = client.post(route, envelope, call).checked(expected, call.id, lane)
+        val response = client.post(route, envelope, call, query).checked(expected, call.id, lane)
         return if (expected == 204) JsonObject() else requireNotNull(response).asJsonObject
     }
 
@@ -119,17 +120,21 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         }
     }
 
-    fun browse(shareId: String, relativePath: String, cursor: String? = null) = decode {
+    fun browse(shareId: String, relativePath: String, cursor: String? = null,
+               sortBy: SortBy = SortBy.NAME, sortOrder: SortOrder = SortOrder.ASC,
+               call: MediaCall = MediaCall()) = decode {
+        val query = if (sortBy == SortBy.NAME && sortOrder == SortOrder.ASC) emptyMap() else
+            mapOf("sortBy" to sortBy.name.lowercase(), "sortOrder" to sortOrder.name.lowercase())
         val request = target(shareId, relativePath).apply { cursor?.let { addProperty("cursor", it) } }
-        with(send("files/browse", "browse", request, lane = "control")) {
+        with(send("files/browse", "browse", request, call, lane = "control", query = query)) {
             if (has("nextCursor")) exactly("kind", "entries", "nextCursor") else exactly("kind", "entries")
             require(string("kind") == "page")
             Page(getAsJsonArray("entries").map { it.asJsonObject.entry() }, if (has("nextCursor")) id("nextCursor") else null)
         }
     }
 
-    fun stat(shareId: String, relativePath: String) = decode {
-        send("files/stat", "stat", target(shareId, relativePath), lane = "control").entry()
+    fun stat(shareId: String, relativePath: String, call: MediaCall = MediaCall()) = decode {
+        send("files/stat", "stat", target(shareId, relativePath), call, lane = "control").entry()
     }
 
     fun getPlaybackProgress(shareId: String, relativePath: String): SavedProgress? = decode {
@@ -183,6 +188,56 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     fun cancelMedia(targetRequestId: String) {
         send("media/cancel", "cancel", JsonObject().apply { addProperty("targetRequestId", targetRequestId) },
             lane = "control", expected = 204)
+    }
+
+    private fun JsonObject.checkPreview(fileId: String, fileVersion: FileVersion) {
+        if (id("fileId") != fileId || version() != fileVersion) throw MediaVersionMismatchException()
+        require(string("contentType") == "image/jpeg")
+    }
+
+    fun thumbnail(fileId: String, fileVersion: FileVersion, maxSize: Int = 320,
+                  call: MediaCall = MediaCall()) = decode {
+        require(maxSize in 64..512)
+        val body = source(fileId, fileVersion).apply { addProperty("maxSize", maxSize) }
+        with(client.post("media/thumbnail", body, call).checked()!!.asJsonObject) {
+            checkPreview(fileId, fileVersion)
+            val fields = setOf("fileId", "fileVersion", "contentType", "width", "height", "dataBase64Url")
+            require(keySet() == fields || keySet() == fields + "durationMs")
+            val width = Math.toIntExact(number("width"))
+            val height = Math.toIntExact(number("height"))
+            require(width in 1..maxSize && height in 1..maxSize)
+            Thumbnail(width, height, if (has("durationMs")) number("durationMs") else null,
+                string("dataBase64Url").decodeUrl())
+        }
+    }
+
+    fun filmstrip(fileId: String, fileVersion: FileVersion, frameCount: Int = 24, frameWidth: Int = 160,
+                  call: MediaCall = MediaCall()) = decode {
+        require(frameCount in 4..40 && frameWidth in 80..240)
+        val body = source(fileId, fileVersion).apply {
+            addProperty("frameCount", frameCount)
+            addProperty("frameWidth", frameWidth)
+        }
+        with(client.post("media/filmstrip", body, call).checked()!!.asJsonObject) {
+            checkPreview(fileId, fileVersion)
+            exactly("fileId", "fileVersion", "contentType", "durationMs", "frameWidth", "frameHeight",
+                "cols", "rows", "timestampsMs", "dataBase64Url")
+            val duration = number("durationMs")
+            val width = Math.toIntExact(number("frameWidth"))
+            val height = Math.toIntExact(number("frameHeight"))
+            val cols = Math.toIntExact(number("cols"))
+            val rows = Math.toIntExact(number("rows"))
+            require(duration > 0 && width == frameWidth && height in 1..(2 * frameWidth))
+            require(cols in 1..frameCount && rows in 1..frameCount && width.toLong() * height * cols * rows <= 5_000_000)
+            val times = getAsJsonArray("timestampsMs")
+            require(times.size() in 1..minOf(frameCount, cols * rows))
+            val stamps = times.map {
+                require(it is JsonPrimitive && it.isNumber)
+                it.asString.toLong().also { t -> require(t in 0..duration) }
+            }
+            require(stamps.zipWithNext().all { (a, b) -> a <= b })
+            Filmstrip(duration, width, height, cols, rows, stamps, string("dataBase64Url").decodeUrl())
+        }
     }
 
     fun probeMedia(fileId: String, fileVersion: FileVersion) = decode {

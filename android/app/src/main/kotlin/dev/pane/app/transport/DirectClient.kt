@@ -173,7 +173,12 @@ internal class DirectClient(
         try {
             call.execute().use { response ->
                 checkPath(verified)
-                val limit = if (path.startsWith("/v1/media/") || path == "/v1/files/download/chunk") 32L shl 20 else 2L shl 20
+                val limit = when {
+                    path == "/v1/media/thumbnail" -> 3L shl 20
+                    path == "/v1/media/filmstrip" -> 7L shl 20
+                    path.startsWith("/v1/media/") || path == "/v1/files/download/chunk" -> 32L shl 20
+                    else -> 2L shl 20
+                }
                 val source = response.body.source()
                 if (response.body.contentLength() > limit || source.request(limit + 1)) throw IOException("Response too large")
                 val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
