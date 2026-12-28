@@ -9,18 +9,41 @@ import (
 	"pane/daemon/internal/events"
 )
 
-// codex-cli 0.179.0 v2. Always start a fresh thread, route reviews to a
-// person and preserve the workspace sandbox even on a permissive CLI profile.
-func (r *rpc) startThread(cwd string) string {
+// Both thread methods accept the same explicit sandbox overrides. The
+// reasoning effort is a turn/start parameter in the v2 app-server schema.
+func (r *rpc) startThread(q AgentSession, saved string) string {
 	var v struct{ Thread struct{ ID string } }
-	if !r.call(2, "thread/start", object{"cwd": cwd, "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": "workspace-write", "ephemeral": true}, &v) {
+	params := object{"cwd": q.CWD, "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": "workspace-write"}
+	switch q.PermissionMode {
+	case "read-only":
+		params["sandbox"] = "read-only"
+	case "workspace-write":
+		params["approvalPolicy"] = "never"
+	}
+	if q.Model != "" {
+		params["model"] = q.Model
+	}
+	method := "thread/start"
+	if saved != "" {
+		method = "thread/resume"
+		params["threadId"] = saved
+		params["excludeTurns"] = true
+	}
+	if !r.call(2, method, params, &v) || saved != "" && saved != v.Thread.ID {
 		return ""
 	}
 	return v.Thread.ID
 }
 
 func (s *managed) startTurn(text string) object {
-	return request(s.requestID, "turn/start", object{"threadId": s.remote, "input": []object{{"type": "text", "text": text, "text_elements": []any{}}}})
+	params := object{"threadId": s.remote, "input": []object{{"type": "text", "text": text, "text_elements": []any{}}}}
+	if s.Model != "" {
+		params["model"] = s.Model
+	}
+	if s.Effort != "" {
+		params["effort"] = s.Effort
+	}
+	return request(s.requestID, "turn/start", params)
 }
 
 func (s *managed) interruptTurn() {
@@ -34,6 +57,9 @@ type codexParams struct {
 	Turn                            codexTurn
 	Item                            struct {
 		ID, Type, Text, Command, AggregatedOutput string
+		Status, Tool, Server                      string
+		ExitCode                                  *int
+		Summary, Content                          []string
 		Changes                                   json.RawMessage
 	}
 	Changes                         json.RawMessage
@@ -122,31 +148,42 @@ func (s *managed) codex(p packet) *events.Event {
 	case "item/started":
 		switch v.Item.Type {
 		case "commandExecution":
-			s.message("tool", v.Item.Command+"\n", v.Item.ID, false)
+			s.block(Message{Role: "tool", Title: v.Item.Command, Status: "running"}, v.Item.ID, false)
 		case "fileChange":
 			s.trackPatch(patchKey{v.TurnID, v.Item.ID}, v.Item.Changes)
 		case "mcpToolCall":
-			s.message("tool", v.Item.Type, v.Item.ID, false)
+			s.block(Message{Role: "tool", Title: first(v.Item.Tool, v.Item.Server, v.Item.Type), Status: "running"}, v.Item.ID, false)
 		}
 	case "item/fileChange/patchUpdated":
 		s.trackPatch(patchKey{v.TurnID, v.ItemID}, v.Changes)
 	case "item/agentMessage/delta":
 		s.message("assistant", v.Delta, v.ItemID, true)
+	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/reasoning/delta":
+		s.message("thinking", v.Delta, v.ItemID, true)
 	case "item/commandExecution/outputDelta", "item/fileChange/outputDelta":
 		s.message("tool", v.Delta, v.ItemID, true)
 	case "item/completed":
+		status := toolStatus(first(v.Item.Status, "completed"))
+		if v.Item.ExitCode != nil && *v.Item.ExitCode != 0 {
+			status = "failed"
+		}
 		switch v.Item.Type {
+		case "reasoning":
+			s.message("thinking", first(strings.Join(v.Item.Summary, "\n"), strings.Join(v.Item.Content, "\n"), v.Item.Text), v.Item.ID, false)
 		case "agentMessage":
 			s.message("assistant", v.Item.Text, v.Item.ID, false)
 		case "commandExecution":
-			s.message("tool", v.Item.AggregatedOutput, v.Item.ID, false)
+			s.block(Message{Role: "tool", Title: v.Item.Command, Status: status, Text: v.Item.AggregatedOutput}, v.Item.ID, false)
 		case "fileChange":
 			key := patchKey{v.TurnID, v.Item.ID}
-			s.trackPatch(key, v.Item.Changes)
+			if len(v.Item.Changes) != 0 {
+				s.trackPatch(key, v.Item.Changes)
+			}
+			s.block(Message{Role: "tool", Kind: "diff", Status: status}, key.item, true)
 			delete(s.patches, key)
 			s.invalidatePatch(key)
 		case "mcpToolCall":
-			s.message("tool", v.Item.Type, v.Item.ID, false)
+			s.block(Message{Role: "tool", Title: v.Item.Tool, Status: status}, v.Item.ID, false)
 		}
 	case "error":
 		if !v.WillRetry {

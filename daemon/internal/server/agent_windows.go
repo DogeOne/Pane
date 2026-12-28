@@ -2,16 +2,35 @@ package server
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"time"
 
 	"pane/daemon/internal/agent"
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/events"
 )
+
+func (s *Server) agentShares() []agent.WorkspaceInfo {
+	shares, err := s.db.Shares()
+	if err != nil {
+		return nil
+	}
+	var list []agent.WorkspaceInfo
+	for _, share := range shares {
+		list = append(list, agent.WorkspaceInfo{WorkspaceID: "share_" + share.ID, Name: filepath.Base(share.Path), Path: share.Path, Source: "share"})
+	}
+	return list
+}
+
+// The embedded desktop uses the same manager and approval claims as the
+// authenticated HTTP endpoints, without exposing a second listener.
+func (s *Server) Agents() *agent.Manager { return s.agents }
 
 func (s *Server) agentWorkspace() (string, error) {
 	shares, err := s.db.Shares()
@@ -50,10 +69,37 @@ func (s *Server) agentEvent(e events.Event) {
 }
 
 type agentOverview struct {
-	Capabilities     agent.Matrix         `json:"capabilities"`
-	RemoteDesktop    agent.RemoteInfo     `json:"remoteDesktop"`
-	Sessions         []agent.AgentSession `json:"sessions"`
-	PendingApprovals []agent.Approval     `json:"pendingApprovals"`
+	agent.Dashboard
+	Capabilities  agent.Matrix     `json:"capabilities"`
+	RemoteDesktop agent.RemoteInfo `json:"remoteDesktop"`
+}
+
+// Optional additions can be omitted or explicitly sent at their default.
+// Retain DecodeWire's rejection of missing original fields, nulls, unknown
+// members and duplicate keys.
+func decodeAgent[T agent.CreateRequest | agent.SendRequest](raw []byte) (T, error) {
+	var zero T
+	var fields map[string]jsontext.Value
+	if json.Unmarshal(raw, &fields) != nil {
+		return zero, crypto.ErrWire
+	}
+	switch any(zero).(type) {
+	case agent.CreateRequest:
+		for _, k := range []string{"source", "workspaceId", "model", "effort", "permissionMode"} {
+			if string(fields[k]) == `""` {
+				delete(fields, k)
+			}
+		}
+	case agent.SendRequest:
+		if string(fields["now"]) == "false" {
+			delete(fields, "now")
+		}
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return zero, crypto.ErrWire
+	}
+	return crypto.DecodeWire[T](raw)
 }
 
 func (c *client) agentRequest(w http.ResponseWriter, r *http.Request, op string, raw []byte) {
@@ -61,30 +107,36 @@ func (c *client) agentRequest(w http.ResponseWriter, r *http.Request, op string,
 	m := c.server.agents
 	var result any
 	var err error
-	get := op == "agents/overview" || op == "agents/session"
+	get := op == "agents/overview" || op == "agents/session" || op == "agents/stream"
 	if get && r.Method != http.MethodGet || !get && r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	switch op {
 	case "agents/overview":
-		sessions, pending := m.Overview()
-		result = agentOverview{c.server.matrix, agent.ProbeRemote(ctx), sessions, pending}
-	case "agents/session":
+		result = agentOverview{m.Dashboard(ctx), c.server.matrix, agent.ProbeRemote(ctx)}
+	case "agents/session", "agents/stream":
 		q, e := url.ParseQuery(r.URL.RawQuery)
-		if e != nil || len(q) != 1 || len(q["sessionId"]) != 1 {
+		if e != nil || len(q) != 1 || len(q["sessionId"]) != 1 || !crypto.ValidID(q.Get("sessionId")) {
 			w.WriteHeader(400)
 			return
 		}
-		result, err = m.Session(q.Get("sessionId"))
+		if op == "agents/stream" {
+			err = streamAgent(w, ctx, m, q.Get("sessionId"))
+			if err == nil {
+				return
+			}
+		} else {
+			result, err = m.SessionContext(ctx, q.Get("sessionId"))
+		}
 	case "agents/session/create":
 		var q agent.CreateRequest
-		if q, err = crypto.DecodeWire[agent.CreateRequest](raw); err == nil {
+		if q, err = decodeAgent[agent.CreateRequest](raw); err == nil {
 			result, err = m.Create(ctx, c.device, q)
 		}
 	case "agents/session/send":
 		var q agent.SendRequest
-		if q, err = crypto.DecodeWire[agent.SendRequest](raw); err == nil {
+		if q, err = decodeAgent[agent.SendRequest](raw); err == nil {
 			result, err = m.Send(ctx, c.device, q)
 		}
 	case "agents/session/interrupt":

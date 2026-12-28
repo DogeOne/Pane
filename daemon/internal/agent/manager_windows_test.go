@@ -102,7 +102,7 @@ func TestManagedStdio(t *testing.T) {
 			}
 			nextEvent(t, ch, TurnCompleted)
 			for _, text := range []string{"permissions", "reject", "wait", "cancel-pending", "fail", "crash"} {
-				req := SendRequest{s.SessionID, text, "send-" + text}
+				req := SendRequest{SessionID: s.SessionID, Message: text, IdempotencyKey: "send-" + text}
 				got, err := m.Send(ctx, "phone", req)
 				if err != nil {
 					t.Fatal(err)

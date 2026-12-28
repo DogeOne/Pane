@@ -37,6 +37,7 @@ func TestExpiredAgentApprovalHTTP2(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	s, err := Start(Config{
 		DataDir: private, PairAddr: "127.0.0.1:0", MTLSAddr: "127.0.0.1:0", DisableMDNS: true,
+		OrcaRunner:   func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF },
 		AgentRunner:  func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF },
 		AgentCommand: peer.Command, AgentApprovalTTL: 50 * time.Millisecond,
 		AgentDiscover: func() []agent.AgentSession { return nil },
@@ -96,6 +97,7 @@ func agentCenter(t *testing.T, provider string) {
 	root, private := t.TempDir(), t.TempDir()
 	var launches atomic.Int32
 	s, err := Start(Config{DataDir: private, PairAddr: "127.0.0.1:0", MTLSAddr: "127.0.0.1:0", DisableMDNS: true,
+		OrcaRunner:  func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF },
 		AgentRunner: func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF },
 		AgentCommand: func(p string) *exec.Cmd {
 			launches.Add(1)

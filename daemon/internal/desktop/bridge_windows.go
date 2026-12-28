@@ -63,6 +63,12 @@ func answer(id uint32, value any, err error) reply {
 // URL, or insert a result into executable script.
 func (c *Controller) handle(r request) (any, error) {
 	switch r.Method {
+	case "agents.overview":
+		return c.AgentOverview()
+	case "agents.session":
+		return c.AgentSession(r.Target)
+	case "agents.approve", "agents.reject":
+		return c.DecideAgent(r.Target, strings.TrimPrefix(r.Method, "agents."))
 	case "status":
 		return c.Status()
 	case "shares":

@@ -17,7 +17,25 @@ const maxApprovalDetail = 8192
 // item/fileChange/patchUpdated. The subsequent approval carries only IDs,
 // a reason and possibly a request for a broader session write grant.
 type patchKey struct{ turn, item string }
-type filePatch struct{ summary, detail, digest string }
+type filePatch struct{ summary, detail, diff, digest string }
+
+// ACP sends complete before/after text instead of hunks.
+func writeDiff(out *strings.Builder, path, old, newText string) {
+	lines := func(s string) []string {
+		if s == "" {
+			return nil
+		}
+		return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	}
+	a, b := lines(old), lines(newText)
+	fmt.Fprintf(out, "--- a/%s\n+++ b/%s\n@@ -1,%d +1,%d @@\n", path, path, len(a), len(b))
+	for _, line := range a {
+		fmt.Fprintln(out, "-"+line)
+	}
+	for _, line := range b {
+		fmt.Fprintln(out, "+"+line)
+	}
+}
 
 func displayPath(path string) bool {
 	return path != "" && strings.TrimSpace(path) == path && utf8.ValidString(path) &&
@@ -27,6 +45,7 @@ func displayPath(path string) bool {
 func describePatch(raw json.RawMessage) filePatch {
 	var changes []struct {
 		Path string
+		Diff string
 		Kind struct {
 			Type     string
 			MovePath *string `json:"move_path"`
@@ -35,7 +54,7 @@ func describePatch(raw json.RawMessage) filePatch {
 	if !utf8.Valid(raw) || json.Unmarshal(raw, &changes) != nil || len(changes) == 0 {
 		return filePatch{}
 	}
-	var text strings.Builder
+	var text, diff strings.Builder
 	for i, change := range changes {
 		if !displayPath(change.Path) {
 			return filePatch{}
@@ -55,6 +74,15 @@ func describePatch(raw json.RawMessage) filePatch {
 			text.WriteByte('\n')
 		}
 		text.WriteString(op + " " + change.Path)
+		if change.Diff != "" {
+			if !strings.HasPrefix(change.Diff, "--- ") && !strings.HasPrefix(change.Diff, "diff --git ") {
+				fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n", change.Path, change.Path)
+			}
+			diff.WriteString(change.Diff)
+			if !strings.HasSuffix(change.Diff, "\n") {
+				diff.WriteByte('\n')
+			}
+		}
 		if move := change.Kind.MovePath; move != nil {
 			if change.Kind.Type != "update" || !displayPath(*move) {
 				return filePatch{}
@@ -73,7 +101,7 @@ func describePatch(raw json.RawMessage) filePatch {
 			summary = text.String()
 		}
 	}
-	return filePatch{summary, text.String(), crypto.SHA256(raw)}
+	return filePatch{summary, text.String(), diff.String(), crypto.SHA256(raw)}
 }
 
 // A change after the phone received a card invalidates that decision,
@@ -102,10 +130,12 @@ func (s *managed) trackPatch(key patchKey, raw json.RawMessage) {
 		s.message("tool", "File changes unavailable", key.item, false)
 		return
 	}
-	if _, ok := s.patches[key]; ok || len(s.patches) < 32 {
+	if len(patch.diff) > maxApprovalDetail {
+		delete(s.patches, key)
+	} else if _, ok := s.patches[key]; ok || len(s.patches) < 32 {
 		s.patches[key] = patch
 	}
-	s.message("tool", patch.detail, key.item, false)
+	s.block(Message{Role: "tool", Kind: "diff", Title: preview(patch.detail), Text: patch.detail, Diff: patch.diff, Status: "running"}, key.item, false)
 }
 
 func (s *managed) requestPatch(id json.RawMessage, v codexParams, allow, deny object) *events.Event {
@@ -117,6 +147,9 @@ func (s *managed) requestPatch(id json.RawMessage, v codexParams, allow, deny ob
 	detail := patch.detail
 	if detail == "" {
 		allow = nil
+	}
+	if patch.diff != "" {
+		detail += "\n" + patch.diff
 	}
 	if v.GrantRoot != "" {
 		if !displayPath(v.GrantRoot) {

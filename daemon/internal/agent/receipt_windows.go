@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"encoding/json/v2"
 	"errors"
 	"time"
 
@@ -51,7 +52,8 @@ func (m *Manager) admit(ctx context.Context, k retryKey) (func(), error) {
 
 // On replay the live session, workspace or approval may no longer exist.
 // Rebuild the digest from the caller's arguments and the original immutable
-// approval target. No prompts, message bodies or CLI output go into SQLite.
+// approval target. The receipt holds the public response, including its
+// bounded preview. Only the private history database holds full transcripts.
 func once[T any](ctx context.Context, m *Manager, device, key, op string, body idempotency.Body, prepare func() error, effect func() (T, error)) (T, error) {
 	var zero T
 	done, err := m.admit(ctx, retryKey{device, key})
@@ -115,6 +117,13 @@ func once[T any](ctx context.Context, m *Manager, device, key, op string, body i
 		return zero, ledgerError(err)
 	}
 	result, err := crypto.DecodeWire[T](raw)
+	// An existing v1 receipt can predate the additive session fields. Only
+	// allow this for stored session responses, never an inbound request.
+	if session, ok := any(&result).(*AgentSession); ok && err != nil && !fresh {
+		if json.Unmarshal(raw, session, json.RejectUnknownMembers(true)) == nil && crypto.ValidID(session.SessionID) && session.Source == "pane_managed" && (session.Provider == Codex || session.Provider == Antigravity) {
+			return result, nil
+		}
+	}
 	if err != nil {
 		return zero, ErrConflict
 	}

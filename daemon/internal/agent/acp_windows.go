@@ -73,17 +73,38 @@ func (s *managed) acp(p packet) *events.Event {
 	}
 	u := v.Update
 	switch u.SessionUpdate {
-	case "agent_message_chunk":
+	case "agent_message_chunk", "agent_thought_chunk":
 		var content struct{ Type, Text string }
 		if json.Unmarshal(u.Content, &content) == nil && content.Type == "text" {
-			s.message("assistant", content.Text, "", true)
+			role := "assistant"
+			if u.SessionUpdate == "agent_thought_chunk" {
+				role = "thinking"
+			}
+			s.message(role, content.Text, "", true)
 		}
 	case "tool_call", "tool_call_update":
-		text := u.Title
-		if text == "" {
-			text = u.Status
+		block := Message{Role: "tool", Title: u.Title, Status: toolStatus(u.Status)}
+		var parts []struct {
+			Type, Path, OldText, NewText string
+			Content                      struct{ Type, Text string }
 		}
-		s.message("tool", text, u.ToolCallID, false)
+		if json.Unmarshal(u.Content, &parts) == nil {
+			var output, diff strings.Builder
+			for _, part := range parts {
+				switch part.Type {
+				case "content":
+					if part.Content.Type == "text" {
+						output.WriteString(part.Content.Text)
+					}
+				case "diff":
+					block.Kind = "diff"
+					block.Title = first(part.Path, u.Title)
+					writeDiff(&diff, part.Path, part.OldText, part.NewText)
+				}
+			}
+			block.Text, block.Diff = output.String(), diff.String()
+		}
+		s.block(block, u.ToolCallID, false)
 	}
 	return nil
 }

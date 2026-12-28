@@ -31,6 +31,8 @@ type frame struct {
 		ClientInfo                                                                   struct{ Name string }
 		ProtocolVersion                                                              int
 		ClientCapabilities                                                           obj
+		Model, Effort                                                                string
+		Ephemeral, ExcludeTurns                                                      bool
 		CWD, ApprovalPolicy, ApprovalsReviewer, Sandbox, SessionID, ThreadID, TurnID string
 		MCPServers                                                                   []obj
 		Prompt, Input                                                                []struct{ Type, Text string }
@@ -64,7 +66,9 @@ func Run(t *testing.T) {
 		check(os.WriteFile("pids", []byte(fmt.Sprint(os.Getpid(), " ", child.Process.Pid)), 0600) == nil)
 		provider = "codex"
 	}
-	codex := provider == "codex"
+	resume := provider == "resume" || provider == "resume-error"
+	custom := resume || provider == "custom" || provider == "readonly"
+	codex := provider == "codex" || custom
 	dec, enc := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	read := func(method string) frame {
 		var f frame
@@ -93,8 +97,29 @@ func Run(t *testing.T) {
 	if codex {
 		reply(init.ID, obj{"userAgent": "codex-cli/0.179.0"})
 		check(len(read("initialized").ID) == 0)
-		f := read("thread/start")
-		check(filepath.Clean(f.Params.CWD) == cwd && f.Params.ApprovalPolicy == "on-request" && f.Params.ApprovalsReviewer == "user" && f.Params.Sandbox == "workspace-write")
+		method := "thread/start"
+		if resume {
+			method = "thread/resume"
+		}
+		f := read(method)
+		check(filepath.Clean(f.Params.CWD) == cwd && !f.Params.Ephemeral && f.Params.ApprovalsReviewer == "user")
+		policy, sandbox := "on-request", "workspace-write"
+		if custom {
+			check(f.Params.Model == "test-model")
+			if provider == "readonly" {
+				sandbox = "read-only"
+			} else {
+				policy = "never"
+			}
+		}
+		check(f.Params.ApprovalPolicy == policy && f.Params.Sandbox == sandbox)
+		if resume {
+			check(f.Params.ThreadID == "thread" && f.Params.ExcludeTurns)
+		}
+		if provider == "resume-error" {
+			write(obj{"id": f.ID, "error": obj{"message": "unavailable"}})
+			os.Exit(0)
+		}
 		reply(f.ID, obj{"thread": obj{"id": "thread"}})
 	} else {
 		check(init.Params.ProtocolVersion == 1 && init.Params.ClientCapabilities != nil)
@@ -115,6 +140,9 @@ func Run(t *testing.T) {
 		turn := "turn-" + strconv.Itoa(n)
 		if codex {
 			check(f.Params.ThreadID == "thread")
+			if custom {
+				check(f.Params.Model == "test-model" && f.Params.Effort == "high")
+			}
 			input = f.Params.Input
 			progress := obj{"id": turn, "status": "inProgress", "items": []any{}}
 			reply(f.ID, obj{"turn": progress})

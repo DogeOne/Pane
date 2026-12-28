@@ -23,6 +23,7 @@
   <div class="brand"><span class="logo"><i></i><i></i><i></i></span>Pane</div>
   <nav>
     <button data-tab="home"><svg><use href="#overview"/></svg><span data-t="home"></span></button>
+    <button data-tab="agentCenter"><svg><use href="#monitor"/></svg><span data-t="agentCenter"></span></button>
     <button data-tab="pair"><svg><use href="#scan"/></svg><span data-t="pair"></span><i id="attention" hidden></i></button>
     <button data-tab="shares"><svg><use href="#folder"/></svg><span data-t="shares"></span></button>
     <button data-tab="devices"><svg><use href="#phone"/></svg><span data-t="devices"></span></button>
@@ -54,7 +55,7 @@
     <button data-go="trash"><svg><use href="#bin"/></svg><span data-t="trash"></span><strong id="trashCount">—</strong></button>
   </div>
   <article class="agents row">
-    <b data-t="agentCenter"></b>
+    <button class="link" data-go="agentCenter"><span data-t="agentCenter"></span> ›</button>
     <span><span data-t="agentSessions"></span> <strong id="activeAgentSessions">—</strong></span>
     <span><span data-t="approvals"></span> <strong id="pendingApprovals">—</strong></span>
     <span>Sunshine <strong id="sunshineRunning">—</strong></span>
@@ -113,6 +114,16 @@
     <p id="pairResult" role="status" hidden></p>
   </article>
 </section>
+<section id="agentCenter" hidden>
+  <article class="agents row">
+    <b class="badge off" id="orcaBadge" role="status"></b>
+    <span><span data-t="agentSessions"></span> <strong id="agentTotal">—</strong></span>
+    <span><span data-t="approvals"></span> <strong id="approvalTotal">—</strong></span>
+  </article>
+  <div id="agentApprovals"></div>
+  <h2 data-t="sessionList"></h2>
+  <div id="agentList"></div>
+</section>
 <section id="shares" hidden>
   <article>
     <form id="shareForm">
@@ -139,6 +150,11 @@
   <div id="trashList" class="list"></div>
 </section>
 </main>
+<dialog id="transcript" aria-labelledby="sessionTitle">
+  <header><h2 id="sessionTitle"></h2><button id="closeTranscript" data-t="closeTranscript"></button></header>
+  <p id="sessionMeta"></p>
+  <div id="messageList" tabindex="0"></div>
+</dialog>
 <dialog id="shareEditor" aria-labelledby="editTitle" aria-describedby="editPath">
   <form id="editForm">
     <h2 id="editTitle" data-t="editPermissions"></h2>

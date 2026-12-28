@@ -112,8 +112,13 @@ func (m *Manager) refresh() {
 	defer m.mu.Unlock()
 	m.discovered = make(map[string]AgentSession)
 	for _, s := range sessions {
+		if !providerSlug.MatchString(s.Provider) || !crypto.ValidID(s.SessionID) || strings.HasPrefix(s.SessionID, "orca_") {
+			continue
+		}
+		s.Status = agentState(s.Status)
 		s.Source = "cli_discovered"
 		s.Writable = false
+		s.CanInterrupt, s.CanSendNow, s.Resumable = false, false, false
 		m.discovered[s.SessionID] = s
 	}
 	m.refreshAt = time.Now().Add(time.Minute)

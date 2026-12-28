@@ -32,22 +32,25 @@ type Config struct {
 	DataDir, MTLSAddr, PairAddr, AdminAddr, FFmpegDir string
 	DisableMDNS                                       bool
 	AgentRunner                                       agent.Runner
+	OrcaRunner                                        agent.Runner
+	OrcaBin                                           string
 	AgentCommand                                      agent.Command
 	AgentDiscover                                     func() []agent.AgentSession
 	AgentApprovalTTL                                  time.Duration
 }
 
 type Server struct {
-	dir        string
-	db         *store.Store
-	registry   *files.Registry
-	ledger     *idempotency.Ledger
-	channels   *signaling.Channels
-	power      *lifecycle.PowerGuard
-	engine     *media.Engine
-	matrix     agent.Matrix
-	agents     *agent.Manager
-	agentSlots chan struct{}
+	dir          string
+	db           *store.Store
+	registry     *files.Registry
+	ledger       *idempotency.Ledger
+	channels     *signaling.Channels
+	power        *lifecycle.PowerGuard
+	engine       *media.Engine
+	matrix       agent.Matrix
+	agents       *agent.Manager
+	agentSlots   chan struct{}
+	agentStreams chan struct{}
 
 	pairing                        *admin.Pairing
 	pair                           *http.Server
@@ -149,7 +152,9 @@ func Start(c Config) (*Server, error) {
 	s.matrix = agent.Probe(ctx, c.AgentRunner)
 	cancel()
 	s.agentSlots = make(chan struct{}, 8)
+	s.agentStreams = make(chan struct{}, 16)
 	s.agents = agent.NewManager(agent.Options{
+		OrcaRunner: c.OrcaRunner, OrcaBin: c.OrcaBin, Shares: s.agentShares,
 		DataDir: dir, Ledger: s.ledger, DefaultDir: s.agentWorkspace, Command: c.AgentCommand,
 		Discover: c.AgentDiscover, ApprovalTTL: c.AgentApprovalTTL, OnEvent: s.agentEvent,
 	})

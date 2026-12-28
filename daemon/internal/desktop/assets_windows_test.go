@@ -276,6 +276,7 @@ func TestNativeWebView(t *testing.T) {
 	}
 	cfg := loopback(t.TempDir())
 	cfg.StartMinimized = true
+	cfg.orcaRunner = desktopOrca
 	seed := launch(t, cfg.DataDir)
 	check(t, seed.AddShare("sample", t.TempDir(), files.Permissions{Preview: true}))
 	check(t, seed.Close())
@@ -300,6 +301,18 @@ func TestNativeWebView(t *testing.T) {
    if (document.querySelector('#title').textContent !== 'Trash' || recycle.nextSibling.textContent !== 'Tag for trash (PC review)') return;
    const find = selector => document.querySelector(selector);
    const pause = () => new Promise(resolve => setTimeout(resolve, 100));
+   find('[data-tab="agentCenter"]').click();
+   while (!find('#agentList button')) await pause();
+   if (find('#orcaBadge').textContent !== 'Connected to local Orca') return;
+   find('.langs button[lang="zh-CN"]').click();
+   if (find('#orcaBadge').textContent !== '已连接本机 Orca') return;
+   const session = [...document.querySelectorAll('#agentList button')].find(b => b.textContent.includes('Test chat'));
+   if (!session) return;
+   session.click();
+   while (!find('#messageList pre')) await pause();
+   if (!find('#transcript').open || find('#messageList pre').textContent !== '<test>' || find('#messageList test')) return;
+   find('#closeTranscript').click();
+   find('.langs button[lang="en"]').click();
    find('[data-tab="shares"]').click();
    while (!find('#shareList article button')) await pause();
    const edit = find('#shareList article button');
