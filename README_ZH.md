@@ -17,7 +17,7 @@
   <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
 </p>
 
-在 Windows 上共享文件夹与本机智能体，用安卓手机在局域网内直连完成 **文件管理、零下载直开、影片/音频播放与类 Orca Agent 工作台协作**。支持 Windows 资源管理器自然排序、多格式矢量图标与 APK 真实应用图标提取、长按顶部面包屑完整路径弹窗、零下载阅读 TXT/MD/PDF/DOCX/XLSX 与 APK 流式直装、音频在线流播、后台防中断传输队列、记住上次连通 IP/端口与解锁后自动连接、桌面端原地编辑共享目录权限、标签式软回收站、iOS 相册式胶片帧播放器（多音轨、WebVTT 软字幕与 PGS 烧录），以及 **本机 Orca CLI 桥接 + SQLite 持久直连（Codex 续聊 & Antigravity 模型/思考深度）+ HTTP/2 SSE 实时流 + 类 Orca 手机端工作台（工作区分组、Markdown/代码块复制、折叠工具与彩色 Diff、运行中排队追问、底栏可视化新建与生物识别审批）** 和 Moonlight 远控入口。当前提供 **P1–P5 局域网全功能调试版**，跨公网直连（P6）留待下一阶段。
+在 Windows 上共享文件夹与本机智能体，用安卓手机在局域网或外网直连完成 **文件管理、零下载直开、影片/音频播放与远程协作**。支持 Windows 资源管理器自然排序、多格式矢量图标与 APK 真实应用图标提取、长按顶部面包屑完整路径弹窗、零下载阅读 TXT/MD/PDF/DOCX/XLSX 与 APK 流式直装、音频在线流播、后台防中断传输队列、记住上次连通 IP/端口与解锁后自动连接、桌面端原地编辑共享目录权限、标签式软回收站、iOS 相册式胶片帧播放器（多音轨、WebVTT 软字幕与 PGS 烧录）、**外网直连（显式开启的原生公网 IPv6 / 公网 IPv4 & DDNS / 可选 Tailscale·WireGuard 私有组网，在家自动学习 PC 外网地址、出门 5G 自动切换，配对保持严格仅局域网，业务全程双向 TLS 1.3 公钥固定）**、以及本机 Orca 桥接与 Moonlight 远控入口。当前提供 **P1–P6 局域网 + 外网直连全功能调试版**。
 
 ## 快速开始
 

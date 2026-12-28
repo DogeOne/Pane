@@ -318,7 +318,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/netguard/... ./internal/store/... ./internal/server/... ./internal/admin/... ./internal/desktop/... ./cmd/panectl/..."`
 
-- [ ] **T25｜手机端外网直连与双通道无缝切换（自动学习 PC 外网地址、LAN→WAN 自动回退、5G/外网 Wi-Fi 直连守卫、自定义 DDNS 与路径诊断标识）**
+- [x] **T25｜手机端外网直连与双通道无缝切换（自动学习 PC 外网地址、LAN→WAN 自动回退、5G/外网 Wi-Fi 直连守卫、自定义 DDNS 与路径诊断标识）**（已合并 `6a26895`）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 保持配对与 mDNS 严格仅局域网（`Endpoint.parse` 不变）；新增 `RemoteEndpoint`（支持 `[IPv6]:port`、`IPv4:port`、`域名/DDNS:port`）与按设备 `SharedPreferences` 持久化的外网地址缓存（在家连上电脑时自动从 `/v1/diagnostics` 同步保存 PC 最新的公网 IPv6、自定义 DDNS 和组网地址，也支持在手机端手动编辑外网地址）。
