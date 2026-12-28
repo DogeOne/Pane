@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite"
 	"pane/daemon/internal/crypto"
 )
 
@@ -45,9 +44,9 @@ CREATE TABLE IF NOT EXISTS shares (
 CREATE TABLE IF NOT EXISTS trash_tags (
     id TEXT PRIMARY KEY, share_id TEXT NOT NULL, relative_path TEXT NOT NULL,
     name TEXT NOT NULL, is_directory INTEGER NOT NULL, file_version_json TEXT NOT NULL,
-    tagged_by_device TEXT NOT NULL, tagged_at INTEGER NOT NULL,
-    UNIQUE(share_id, relative_path)
+    tagged_by_device TEXT NOT NULL, tagged_at INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX IF NOT EXISTS trash_recent ON trash_tags(tagged_at DESC, id);
 CREATE TRIGGER IF NOT EXISTS clear_share_trash AFTER DELETE ON shares
 BEGIN DELETE FROM trash_tags WHERE share_id=OLD.share_id; END;
 CREATE TABLE IF NOT EXISTS playback_progress (
@@ -126,6 +125,9 @@ func (s *Store) initialize(anchor trustAnchor) error {
 	}
 	defer tx.Rollback()
 	if _, err = tx.Exec(schema); err != nil {
+		return err
+	}
+	if err = migrateTrashPaths(tx); err != nil {
 		return err
 	}
 	var id string

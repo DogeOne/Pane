@@ -106,3 +106,59 @@ func TestTrashStorage(t *testing.T) {
 		t.Fatal("stale paths")
 	}
 }
+
+func TestTrashPathMigrationAndIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "host.db")
+	s, err := OpenHost(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(t, s, "phone")
+	must(s.AddShare(Share{ID: "video"}))
+	// Simulate the previous case-sensitive schema and existing duplicates.
+	_, err = s.db.Exec(`DROP INDEX trash_path_key;
+CREATE UNIQUE INDEX legacy_path_key ON trash_tags(share_id,relative_path);`)
+	must(err)
+	version := files.FileVersion{VolumeSerial: 1 << 63, FileID: "ab"}
+	raw, err := crypto.Canonical(version)
+	must(err)
+	for i, rel := range []string{"süb/clip", "SÜB/CLIP"} {
+		_, err = s.db.Exec("INSERT INTO trash_tags ("+trashColumns+") VALUES(?,?,?,?,?,?,?,?)",
+			rel, "video", rel, filepath.Base(rel), false, string(raw), "phone", i+1)
+		must(err)
+	}
+	must(s.Close())
+	s, err = OpenHost(path)
+	must(err)
+	tags, err := s.ListTrash()
+	must(err)
+	if len(tags) != 1 || tags[0].ID != "SÜB/CLIP" {
+		t.Fatal("migration must keep only the newest tag", tags)
+	}
+	tag := tags[0]
+	tag.RelativePath, tag.Name = "Süb/Clip", "Clip"
+	retry, err := s.TagTrash("phone", tag)
+	must(err)
+	if retry.ID != tag.ID {
+		t.Fatal("same identity changed review ID")
+	}
+	tag.Version.VolumeSerial++
+	replacement, err := s.TagTrash("phone", tag)
+	must(err)
+	if !crypto.ValidNonce(replacement.ID) || replacement.ID == retry.ID {
+		t.Fatal("volume change reused ID")
+	}
+	must(s.DeleteTrashByPath("video", "sÜb/cLIP"))
+	tags, err = s.ListTrash()
+	must(err)
+	if len(tags) != 0 {
+		t.Fatal("case-insensitive cleanup failed", tags)
+	}
+}

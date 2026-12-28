@@ -149,6 +149,123 @@ func TestTrashPhone(t *testing.T) {
 	}
 }
 
+func TestTrashConfirmationCannotFollowReplacement(t *testing.T) {
+	x := trashFixture(t)
+	path := filepath.Join(x.share.Path, "clip")
+	must(t, os.WriteFile(path, []byte("A"), 0600))
+	first := x.tag(t, "clip")
+	var review []admin.AdminTrashItem
+	must(t, x.a.Call(t.Context(), "trash/list", nil, &review))
+	if len(review) != 1 || review[0].ID != first.ID {
+		t.Fatal(review)
+	}
+	must(t, os.Rename(path, path+".original"))
+	must(t, os.WriteFile(path, []byte("B"), 0600))
+	second := x.tag(t, "clip")
+	if second.Version.FileID == first.Version.FileID || second.ID == first.ID {
+		t.Fatal("replacement reused the reviewed ID")
+	}
+	var result admin.RecycleResult
+	must(t, x.a.Call(t.Context(), "trash/recycle-os", admin.RecycleRequest{IDs: []string{review[0].ID}}, &result))
+	if !slices.Equal(result.Failed, []string{first.ID}) || len(result.Recycled)+len(result.Missing) != 0 {
+		t.Fatal(result)
+	}
+	data, err := os.ReadFile(path)
+	must(t, err)
+	if string(data) != "B" || x.p.statFile("clip").Version != second.Version {
+		t.Fatal("stale confirmation changed the replacement")
+	}
+	tags, err := x.s.db.ListTrash()
+	must(t, err)
+	if len(tags) != 1 || tags[0] != second {
+		t.Fatal(tags)
+	}
+}
+
+func TestTrashCaseOnlyRenameRestore(t *testing.T) {
+	x := trashFixture(t)
+	oldPath := filepath.Join(x.share.Path, "clip")
+	must(t, os.WriteFile(oldPath, []byte("movie"), 0600))
+	first := x.tag(t, "clip")
+	must(t, os.Rename(oldPath, filepath.Join(x.share.Path, "CLIP")))
+	second := x.tag(t, "CLIP")
+	var list []store.TrashTag
+	x.p.raw("GET", "trash/list", nil, &list, 200)
+	if first.ID != second.ID || len(list) != 1 || list[0] != second {
+		t.Fatal(first, second, list)
+	}
+	x.p.raw("POST", "trash/restore", admin.ID{ID: second.ID}, nil, 204)
+	page := x.listFiles("browse", transfer.SharePath{ShareID: "movies"}, "")
+	if len(page.Entries) != 1 || page.Entries[0].Name != "CLIP" {
+		t.Fatal("restored file still hidden", page)
+	}
+}
+
+func TestTrashListLimitAndPruning(t *testing.T) {
+	x := trashFixture(t)
+	add := func(name string) store.TrashTag {
+		t.Helper()
+		tag, err := x.s.db.TagTrash("phone", store.TrashTag{ShareID: x.share.ID, RelativePath: name, Name: name})
+		must(t, err)
+		return tag
+	}
+	oldest := add("already-missing")
+	for i := range maxTrashList + 1 {
+		name := fmt.Sprintf("clip%04d", i)
+		must(t, os.WriteFile(filepath.Join(x.share.Path, name), nil, 0600))
+		add(name)
+	}
+	all, err := x.s.db.ListTrash()
+	must(t, err)
+	var review []admin.AdminTrashItem
+	must(t, x.a.Call(t.Context(), "trash/list", nil, &review))
+	var phone []store.TrashTag
+	x.p.raw("GET", "trash/list", nil, &phone, 200)
+	if len(review) != maxTrashList || len(phone) != maxTrashList {
+		t.Fatal("wrong list size", len(review), len(phone))
+	}
+	for i, item := range review {
+		if item.TrashTag != all[i] || phone[i] != all[i] {
+			t.Fatal("wrong order at", i)
+		}
+	}
+	if _, err := x.s.db.GetTrash(oldest.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("phone list stopped pruning beyond the cap", err)
+	}
+	if _, err := x.s.db.GetTrash(all[maxTrashList].ID); err != nil {
+		t.Fatal("truncated live tag was pruned", err)
+	}
+	// Missing tags beyond one batch must all be pruned without skipping
+	// rows when the batch cursor itself was deleted.
+	for i := range 130 {
+		add(fmt.Sprintf("missing%03d", i))
+	}
+	var result admin.PruneResult
+	must(t, x.a.Call(t.Context(), "trash/prune", nil, &result))
+	if result.Pruned != 130 {
+		t.Fatal(result)
+	}
+}
+
+func TestTrashListByteBudget(t *testing.T) {
+	x := trashFixture(t)
+	// Inflate the stored display text to exercise both byte ceilings with
+	// a small number of actual files. Include characters escaped by JSON.
+	for i := range 10 {
+		path := fmt.Sprintf("clip%d", i)
+		must(t, os.WriteFile(filepath.Join(x.share.Path, path), nil, 0600))
+		_, err := x.s.db.TagTrash("phone", store.TrashTag{ShareID: x.share.ID, RelativePath: path, Name: strings.Repeat("\\", 512<<10)})
+		must(t, err)
+	}
+	var review []admin.AdminTrashItem
+	must(t, x.a.Call(t.Context(), "trash/list", nil, &review))
+	var phone []store.TrashTag
+	x.p.raw("GET", "trash/list", nil, &phone, 200)
+	if len(review) != 3 || len(phone) != 7 || review[0].ID != phone[0].ID {
+		t.Fatal("unexpected sizes", len(review), len(phone))
+	}
+}
+
 func TestTrashPagesAndOrganize(t *testing.T) {
 	x := trashFixture(t)
 	root := x.share.Path
