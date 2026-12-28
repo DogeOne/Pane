@@ -40,6 +40,16 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
+    implementation(libs.media3.common)
+    implementation(libs.media3.datasource)
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.hls)
+    implementation(libs.media3.ui)
+    implementation(libs.media3.session)
+    implementation(libs.camera.camera2)
+    implementation(libs.camera.lifecycle)
+    implementation(libs.camera.view)
+    implementation(libs.zxing)
     implementation(libs.activity)
     implementation(libs.fragment)
     implementation(libs.material3)

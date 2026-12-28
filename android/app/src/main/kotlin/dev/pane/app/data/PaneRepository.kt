@@ -158,6 +158,15 @@ class PaneRepository internal constructor(
     }
 
     @Synchronized fun connected(host: String) = active(host) { _, _ -> dao.connected(host, now()) }
+    @Synchronized fun synced(host: String): Long = active(host) { _, _ ->
+        val time = now()
+        transaction {
+            if (dao.settings() == null) dao.save(AppSettingsEntity(lastSyncUtc = time))
+            else dao.synced(time)
+            dao.connected(host, time)
+        }
+        time
+    }
     @Synchronized fun save(value: FavoriteEntity) = active(value.hostId) { _, _ -> dao.save(value) }
     fun favorites(host: String) = dao.favorites(host)
     fun unfavorite(host: String, share: String, path: String) = dao.removeFavorites(host, share, path)

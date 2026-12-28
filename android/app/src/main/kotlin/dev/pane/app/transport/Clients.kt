@@ -11,6 +11,9 @@ import dev.pane.app.security.DeviceIdentity
 import okhttp3.Headers
 import java.io.Closeable
 import java.util.UUID
+import java.io.IOException
+
+class PairingDeniedException : IOException("Pairing denied or invite no longer available.")
 
 /** One QR invitation per client. Only the verified, matching PC response can reach the store. */
 class PairingClient internal constructor(
@@ -53,7 +56,7 @@ class PairingClient internal constructor(
             add("payload", value)
         }
         val reply = client.execute("POST", path, envelope, headers)
-        require(reply.status == 200)
+        if (reply.status != 200) throw PairingDeniedException()
         val message = requireNotNull(reply.body).asJsonObject
         message.exactly("version", "messageId", "requestId", "lane", "payload")
         require(message["version"] == JsonPrimitive(1) && message.string("messageId").matches(deviceIdFormat))
@@ -67,7 +70,7 @@ class PairingClient internal constructor(
     }
 }
 
-class BusinessClient private constructor(
+class BusinessClient internal constructor(
     private val hostId: String, private val client: DirectClient, private val detach: () -> Unit
 ) : Closeable {
     companion object {
@@ -80,13 +83,32 @@ class BusinessClient private constructor(
 
     fun diagnostics() = client.execute("GET", "/v1/diagnostics", null)
     fun shares() = client.execute("GET", "/v1/shares", null)
-    fun post(route: String, value: JsonObject): Reply {
+    val mediaRevision get() = client.mediaRevision
+    fun requireActive() = client.requireActive()
+
+    fun getPlaybackProgress(shareId: String, relativePath: String) =
+        client.execute("GET", "/v1/playback/progress", null,
+            query = mapOf("shareId" to shareId, "relativePath" to relativePath))
+
+    fun savePlaybackProgress(shareId: String, relativePath: String, fileVersion: FileVersion,
+                             positionMs: Long, durationMs: Long): Reply {
+        require(positionMs in 0..durationMs && durationMs in 1..9007199254740991L)
+        return client.execute("PUT", "/v1/playback/progress", JsonObject().apply {
+            addProperty("shareId", shareId)
+            addProperty("relativePath", relativePath)
+            add("fileVersion", fileVersion.json())
+            addProperty("positionMs", positionMs)
+            addProperty("durationMs", durationMs)
+        })
+    }
+
+    fun post(route: String, value: JsonObject, call: MediaCall? = null): Reply {
         require(route in setOf("files/browse", "files/search", "files/stat", "files/organize",
             "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/download/chunk",
             "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
             "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
             "events/catch-up"))
-        return client.execute("POST", "/v1/$route", value)
+        return client.execute("POST", "/v1/$route", value, mediaCall = call)
     }
 
     fun deleteTarget(envelope: JsonObject): Target {

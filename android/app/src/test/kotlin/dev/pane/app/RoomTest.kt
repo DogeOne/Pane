@@ -10,6 +10,8 @@ import dev.pane.app.netguard.DirectPathGuard
 import dev.pane.app.security.DeviceIdentity
 import dev.pane.app.transport.BusinessClient
 import dev.pane.app.protocol.*
+import dev.pane.app.player.Movie
+import dev.pane.app.player.ResumeProgress
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -51,6 +53,23 @@ class RoomTest {
     @After fun close() {
         db.close()
         context.deleteDatabase("pane.db")
+    }
+
+    @Test fun syncAndRoomCheckpointSurviveOfflineRestartButNotVersionChangeOrRevoke() {
+        val movie = Movie("pc", "movies", "nested/test.mp4", fileVersion(), 60000)
+        fun resume(target: Movie) = ResumeProgress(target, { throw IOException() },
+            { repo.progress("pc", movie.share, movie.path) }, repo::save, { throw IOException() })
+        repo.synced("pc")
+        assertThrows(IOException::class.java) { resume(movie).save(12345) }
+        db.close()
+        open()
+        assertEquals(now, repo.settings().lastSyncUtc)
+        assertEquals(now, repo.hosts().single().lastConnectedAtUtc)
+        assertEquals(12345, resume(movie).load())
+        assertEquals(0, resume(movie.copy(version = fileVersion(42))).load())
+        repo.revoke("pc")
+        assertEquals(0, resume(movie).load())
+        assertThrows(IllegalStateException::class.java) { resume(movie).save(12345) }
     }
 
     private fun scan(identity: DeviceIdentity) {

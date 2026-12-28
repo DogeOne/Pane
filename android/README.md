@@ -1,6 +1,23 @@
 # Pane for Android
 
-Pane (`dev.pane.app`) targets Android 17, API 37, and supports installation from API 28. The Compose Material 3 shell opens locked. After verification it offers local network permission, NSD discovery, the Android 17 system picker and a manual IP route check. These actions report only local path status. QR scanning, browsing and Media3 playback UI belong to T09.
+Pane (`dev.pane.app`) targets Android 17, API 37, and supports API 28 and later. The Compose Material 3 app starts behind a biometric gate. The LAN trial supports offline QR or manual pairing, authorized directory browsing, original video and server transcoding.
+
+## Try the LAN flow
+
+1. Start [paned](../daemon/README.md) and add a share with `--browse --stat --preview`. Run `panectl pair` on the PC. Keep the invitation private.
+2. Unlock Pane. On Android 17 grant local network access or choose one computer with the system picker. General discovery and manual entry require broad access. The selected service remains limited to its advertised ports and network.
+3. Tap **Pair a computer**. Scan with the optional camera permission or paste the complete `pane://pair?invite=...` link or canonical JSON. Only the camera luminance plane is decoded, locally with ZXing. No Play services or online scanner is needed. A pairing address override takes a numeric LAN address such as `192.168.1.10:44772`. Compare the six-digit 核对码 and approve on the PC only if it matches.
+4. Tap **Connect**. The business endpoint defaults to the paired address on port 44771. Select the discovered service or enter a business IP and port for custom listeners. Diagnostics show path status, share count, discovery availability and the last successful directory sync. Use breadcrumbs, pull to refresh or load the next page. Tap a video to play. Permission or network loss stays in Pane.
+5. Use the slider, 10-second jumps or a horizontal drag to seek. Drag vertically on the left for brightness or on the right for volume. Toggle system bars and rotation, select 0.5× to 3× playback speed, or choose original, 1080p, 720p or 480p. PiP requires a tap on supported devices. Use the app or media controls for seeking. Background audio continues via the media playback service. Closing the movie or removing the task ends playback.
+6. **Revoke** disconnects a local pairing and clears its local records. Use `panectl revoke` separately for PC-side revocation. A closed TLS connection alone cannot distinguish PC revocation from an outage. After PC-side revocation, **Rotate phone identity** affects every paired computer.
+
+## Playback and privacy
+
+- `PaneLanApi` distinguishes raw resources and correlated v1 envelopes. It uses the pinned T08 transport for every operation, including media. Media3 sees only internal URIs. No host path, invitation or grant is used as a player title or notification.
+- `PaneRangeDataSource` bounds reads to 512 KiB, uses tail reads at EOF and cancels obsolete HTTP/2 streams plus the control-lane request. Version mismatch and cache epoch changes invalidate playback. The service re-stats and checks the full version on a fresh connection before a two-minute grant expires. Renewal can cause a short buffering interval.
+- `UnifiedTimelinePlayer` wraps ExoPlayer with `ForwardingSimpleBasePlayer`. The app and `MediaSession` share original duration, position and seeks. The service keeps a bounded 24 MiB fMP4 fragment index and replay buffer. In-window seeks reuse available data. A rewind still needs the next sequential pull, since canceling that pull ends the daemon session. A cross-window seek or quality change cancels obsolete work, stops the old session and starts at the captured original timestamp.
+- Sequential fMP4 starts with its own init fragment. The session-scoped HLS fallback converts only generated, ready segments into a local manifest. No entries are predicted from probe duration. Unsupported original decoders can fall back to 720p. The PC must have a working media probe.
+- Resume uses the PC position and falls back to matching Room progress. Completion or a changed source resets the playhead. Checkpoints run every five seconds and on pause, background and stop. Local persistence precedes the PC PUT.
 
 ## Build on Windows
 
@@ -12,6 +29,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-build-android.ps1
 ```
 
+To update dependency records after reviewing a catalog change, run the following with network access. Keep any required proxy settings local to that process. Check the lock and checksum diff, then repeat the normal build without the metadata-writing flags.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug --write-locks --write-verification-metadata sha256
+```
+
 The default tasks are `testDebugUnitTest assembleDebug`. Other arguments go directly to the checked-in Gradle wrapper after `--no-daemon`. A first build needs HTTPS access to Gradle distributions, Google Maven and Maven Central. An already populated cache supports `--offline`. Configure any required development proxy in the invoking process only.
 
 | Verified input | Value |
@@ -21,6 +44,7 @@ The default tasks are `testDebugUnitTest assembleDebug`. Other arguments go dire
 | Gradle and Android Gradle Plugin | 9.6.0 and 9.2.1 |
 | Built-in Kotlin and Compose compiler | 2.2.10, KSP 2.3.9 |
 | Material 3, Room, Biometric | 1.4.0, 2.8.4, 1.1.0 |
+| Media3, CameraX, ZXing Core | 1.9.3, 1.5.3, 3.5.4 |
 | OkHttp and Bouncy Castle | 5.3.2 and 1.87 |
 
 The script selects Java and both Android SDK environment variables for the process and restores the caller's environment. It isolates Gradle and Android user state under ignored `android/.gradle/`. To use a dedicated scratch directory, set `TEMP` and `TMP` in the parent process. The script passes the location as `java.io.tmpdir`. Keep local paths, debug keys and release signing material out of Git. Update the local JDK to a supported patch level before a release build.
@@ -39,6 +63,6 @@ The debug APK is `android/app/build/outputs/apk/debug/app-debug.apk`. JUnit XML 
 
 ## Validation limits
 
-JVM tests use a test AES key, Robolectric API 35 with file-backed Room, and an HTTP/2 loopback server with real Ed25519 certificates. JVM tests model Android 17 picker unregistration and service loss using a fake NSD registry. They also exercise the local network permission and route state machines. Robolectric uses the JDK's crypto provider for JAR verification. Lint may flag the dedicated pinning trust manager, bundled provider classes and newer dependency versions.
+The T09 JVM tests cover request encoding and cancellation over pinned HTTP/2, range read races, EOF bounds, stale versions, original-time forwarding and seek decisions, ready-only HLS, dual-store progress, pairing and browser state. JVM tests use a test AES key, Robolectric API 35 with file-backed Room, and an HTTP/2 loopback server with real Ed25519 certificates. JVM tests model Android 17 picker unregistration and service loss using a fake NSD registry. They also exercise the local network permission and route state machines. Robolectric uses the JDK's crypto provider for JAR verification. Lint may flag the dedicated pinning trust manager, bundled provider classes and newer dependency versions.
 
-Physical Android 17 validation still needs a device and Windows host. Test Keystore persistence and hardware backing, real prompt cancellation and background locking, Nearby devices denial and revocation, NSD and scoped picker loss, manual LAN access, Wi-Fi and VPN changes, private DNS and proxy/PAC handling. Confirm pairing and revocation against `paned` with WAN disconnected, including both ports and the PC's independent route checks. The JVM tests do not establish physical-device or two-device interoperability.
+Physical Android 17 validation still needs a device and Windows host. Test Keystore persistence and hardware backing, real prompt cancellation and background locking, Nearby devices denial and revocation, NSD and scoped picker loss, manual LAN access, Wi-Fi and VPN changes, private DNS and proxy/PAC handling. Confirm pairing and revocation against `paned` with WAN disconnected, including both ports and the PC's independent route checks. Exercise real camera scanning, the system picker before its first update, SAS denial and expiry, rapid seeks including tail-indexed MP4, playback across grant renewal, hardware decode, fMP4 and HLS transitions, background audio, Bluetooth, notification controls, lock/unlock, rotation and PiP on hardware. The JVM tests do not establish physical-device or two-device interoperability.
