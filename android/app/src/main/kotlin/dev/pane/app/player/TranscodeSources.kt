@@ -9,6 +9,7 @@ import androidx.media3.datasource.*
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.*
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
@@ -63,11 +64,12 @@ internal class MediaLoads(val api: PaneLanApi, val renewal: GrantRenewal, val in
         fetch(call) { api.pullFmp4Segment(session, sequence, call) }
     }
 
-    fun original(entry: Entry): MediaSource {
+    fun original(entry: Entry, audioOnly: Boolean = false): MediaSource {
         val factory = DataSource.Factory {
             PaneRangeDataSource(api, entry.fileId, entry.version, revision, invalidated).also { range = it }
         }
-        return ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri("pane://media/original"))
+        val extractors = DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(audioOnly)
+        return ProgressiveMediaSource.Factory(factory, extractors).createMediaSource(MediaItem.fromUri("pane://media/original"))
     }
 
     fun cancelRead() {

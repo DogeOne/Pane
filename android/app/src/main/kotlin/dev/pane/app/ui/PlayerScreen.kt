@@ -69,6 +69,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
 ) {
     val player = controller.player
     val movie = controller.movie ?: return
+    if (movie.audioOnly) return AudioPlayer(movie, player, vm::back)
     val duration = movie.duration
     val window = activity.window
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -300,11 +301,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                         Text(stamp(preview ?: position) + (if (separate) "\n" else " / ") + stamp(duration),
                             Modifier.weight(1f), fontFamily = FontFamily.Monospace, fontSize = 12.sp,
                             lineHeight = 16.sp, maxLines = 2)
-                        GlyphButton(if (muted) Glyph.Muted else Glyph.Sound, if (muted) R.string.unmute else R.string.mute) {
-                            muted = !muted
-                            player.volume = if (muted) 0f else 1f
-                            show()
-                        }
+                        MuteButton(player, muted) { muted = it; show() }
                         if (hasTracks && inline) {
                             TrackChoices(movie, controller, menu, open)
                             Spacer(Modifier.width(6.dp))
@@ -328,6 +325,78 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
             else badge?.let {
                 val align = when (side) { -1 -> Alignment.CenterStart; 1 -> Alignment.CenterEnd; else -> Alignment.Center }
                 Box(Modifier.align(align).padding(horizontal = 24.dp)) { BadgeText(it) }
+            }
+        }
+    }
+}
+
+@Composable private fun MuteButton(player: Player, muted: Boolean, changed: (Boolean) -> Unit) {
+    GlyphButton(if (muted) Glyph.Muted else Glyph.Sound, if (muted) R.string.unmute else R.string.mute) {
+        player.volume = if (muted) 1f else 0f
+        changed(!muted)
+    }
+}
+
+@Composable private fun AudioPlayer(movie: Movie, player: Player, back: () -> Unit) {
+    var position by remember { mutableLongStateOf(0L) }
+    var duration by remember { mutableLongStateOf(0L) }
+    var playing by remember { mutableStateOf(false) }
+    var muted by remember(player) { mutableStateOf(player.volume == 0f) }
+    var buffering by remember { mutableStateOf(true) }
+    var seek by remember { mutableStateOf<Long?>(null) }
+    var speed by remember { mutableFloatStateOf(player.playbackParameters.speed) }
+    var menu by remember { mutableStateOf(false) }
+    LaunchedEffect(player) {
+        while (true) {
+            position = player.currentPosition.coerceAtLeast(0)
+            duration = player.duration.coerceAtLeast(0)
+            muted = player.volume == 0f
+            playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED
+            buffering = player.playbackState == Player.STATE_BUFFERING
+            speed = player.playbackParameters.speed
+            delay(200)
+        }
+    }
+    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+        listOf(Color(0xff383360), Color(0xff152b3d), Color(0xff103a39))))) {
+        CompositionLocalProvider(LocalContentColor provides Color.White) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    GlyphButton(Glyph.Back, R.string.back, click = back)
+                    Text(stringResource(R.string.audio_player), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    MuteButton(player, muted) { muted = it }
+                    Choice(speedLabel(speed), speeds.map(::speedLabel), R.string.speed_choice, menu,
+                        { menu = it }) { player.setPlaybackSpeed(speeds[it]) }
+                }
+                FileTypeIcon(FileKind.AUDIO, Modifier.widthIn(max = 280.dp).fillMaxWidth(.75f).aspectRatio(1f))
+                Text(movie.path.substringAfterLast('/'), textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.headlineSmall)
+                Column {
+                    if (duration > 0) Slider((seek ?: position).toFloat(), { seek = it.toLong() },
+                        valueRange = 0f..duration.toFloat(), onValueChangeFinished = {
+                            seek?.let { player.seekTo(it) }
+                            seek = null
+                        }, colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color(0xff74e6cf)))
+                    else if (buffering) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(stamp(seek ?: position))
+                        if (duration > 0) Text(stamp(duration))
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(22.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SkipButton(false) { player.seekTo((position - 10_000).coerceAtLeast(0)) }
+                    FilledIconButton({
+                        if (playing) player.pause() else {
+                            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+                            player.play()
+                        }
+                    }, Modifier.size(72.dp)) {
+                        Icon((if (playing) Glyph.Pause else Glyph.Play).image,
+                            stringResource(if (playing) R.string.pause else R.string.play), Modifier.size(38.dp))
+                    }
+                    SkipButton(true) { if (duration > 0) player.seekTo(minOf(duration, position + 10_000)) }
+                }
             }
         }
     }

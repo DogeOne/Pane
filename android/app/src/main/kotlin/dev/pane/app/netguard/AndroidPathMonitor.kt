@@ -15,6 +15,7 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal data class AdapterInfo(
     val up: Boolean,
@@ -51,29 +52,61 @@ class AndroidPathMonitor internal constructor(
     private val executor = context.mainExecutor
     @Volatile private var closed = false
     private val blockedNetworks = ConcurrentHashMap.newKeySet<Network>()
+    private val lostNetworks = ConcurrentHashMap.newKeySet<Network>()
+    private val scheduled = AtomicBoolean()
     private val proxyChange = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) = changed()
+        override fun onReceive(context: Context, intent: Intent) = scheduleRecheck()
     }
     private inner class Changes : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = changed()
-        override fun onLost(network: Network) {
-            blockedNetworks.remove(network)
-            permission.networkLost(network.networkHandle)
-            changed()
+        override fun onAvailable(network: Network) {
+            lostNetworks.remove(network)
+            scheduleRecheck()
         }
-        override fun onLosing(network: Network, maxMsToLive: Int) = changed()
-        override fun onUnavailable() = changed()
-        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = changed()
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = changed()
+        override fun onLost(network: Network) {
+            if (closed) return
+            // ConnectivityManager can still include a lost handle in the next snapshot.
+            lostNetworks.add(network)
+            blockedNetworks.remove(network)
+            pauseIfAffected(network)
+            permission.networkLost(network.networkHandle)
+            scheduleRecheck()
+        }
+        override fun onLosing(network: Network, maxMsToLive: Int) = scheduleRecheck()
+        override fun onUnavailable() = scheduleRecheck()
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+            if (closed) return
+            // Even a transient change must retire requests before a later callback
+            // can restore the original evidence and coalesce with this recheck.
+            if (network.networkHandle == guard.activeLanHandle) {
+                val link = try { properties.fingerprint() } catch (_: RuntimeException) { null }
+                pauseIfAffected(network) { it.link != link }
+            }
+            scheduleRecheck()
+        }
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (closed) return
+            if (!capabilities.isHardwareLan() || capabilities.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL)) {
+                pauseIfAffected(network) { true }
+            }
+            scheduleRecheck()
+        }
         override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
-            if (blocked) blockedNetworks.add(network) else blockedNetworks.remove(network)
-            changed()
+            if (closed) return
+            if (blocked) {
+                blockedNetworks.add(network)
+                pauseIfAffected(network)
+            } else blockedNetworks.remove(network)
+            scheduleRecheck()
         }
     }
 
     private val default = Changes()
     private val all = Changes()
-    private val subscription = permission.observe { changed() }
+    private val subscription = permission.observe {
+        // The guard's own synchronous observer already revoked the path.
+        if (!closed) report(guard.state)
+        scheduleRecheck()
+    }
 
     init {
         try {
@@ -89,16 +122,39 @@ class AndroidPathMonitor internal constructor(
         } catch (_: RuntimeException) { close() }
     }
 
-    private fun changed() {
-        guard.pause()
-        report(guard.state)
-        // Do not synchronously query ConnectivityManager from its callback thread.
-        executor.execute { if (!closed) recheck() }
+    private fun pauseIfAffected(network: Network, invalidates: ((VerifiedPath) -> Boolean)? = null) {
+        if (guard.pause(network.networkHandle, invalidates) != null) report(DirectPathState.PAUSED_NETWORK_CHANGE)
+    }
+
+    private fun NetworkCapabilities.isHardwareLan() =
+        (hasTransport(TRANSPORT_WIFI) || hasTransport(TRANSPORT_ETHERNET)) &&
+            hasCapability(NET_CAPABILITY_NOT_VPN) && !hasTransport(TRANSPORT_VPN) && !hasTransport(TRANSPORT_CELLULAR)
+
+    private fun LinkProperties.fingerprint(): LinkFingerprint {
+        val prefixes = linkAddresses.mapTo(mutableSetOf()) { Prefix(it.address, it.prefixLength) }
+        val paths = routes.mapTo(mutableSetOf()) { route ->
+            val destination = route.destination
+            val type = if (Build.VERSION.SDK_INT >= 33) route.type else null
+            val direct = route.getInterface() == interfaceName &&
+                route.gateway?.isAnyLocalAddress != false &&
+                (Build.VERSION.SDK_INT < 33 || type == RouteInfo.RTN_UNICAST)
+            Route(Prefix(destination.address, destination.prefixLength), direct, route.gateway, route.getInterface(), type)
+        }
+        return LinkFingerprint(interfaceName, prefixes, paths)
+    }
+
+    // The two callbacks often deliver the same burst. Read a fresh snapshot off the
+    // callback thread, allowing events during collection to request another pass.
+    private fun scheduleRecheck() {
+        if (closed || !scheduled.compareAndSet(false, true)) return
+        executor.execute {
+            scheduled.set(false)
+            if (!closed) recheck()
+        }
     }
 
     fun recheck() {
-        guard.changed { collect() }
-        report(guard.state)
+        guard.reevaluate(report) { collect() }
     }
 
     @Suppress("DEPRECATION")
@@ -106,7 +162,7 @@ class AndroidPathMonitor internal constructor(
         val networks = manager.allNetworks.toList()
         if (networks.isEmpty()) return Evidence(online = false)
         val snapshots = networks.mapNotNull { network ->
-            if (network in blockedNetworks) return@mapNotNull null
+            if (network in blockedNetworks || network in lostNetworks) return@mapNotNull null
             val caps = manager.getNetworkCapabilities(network) ?: return@mapNotNull null
             val links = manager.getLinkProperties(network) ?: return@mapNotNull null
             network to (caps to links)
@@ -117,38 +173,33 @@ class AndroidPathMonitor internal constructor(
         // bypasses system HTTP proxies and unrelated VPNs (e.g. Clash/Shadowrocket)
         // so LAN traffic stays direct without forcing the user to turn off their proxy.
         val remote = guard.peer.address
-        val matchingLan = snapshots.entries.filter { (_, pair) ->
-            val (c, l) = pair
-            (c.hasTransport(TRANSPORT_WIFI) || c.hasTransport(TRANSPORT_ETHERNET)) &&
-                c.hasCapability(NET_CAPABILITY_NOT_VPN) && !c.hasTransport(TRANSPORT_VPN) &&
-                !c.hasTransport(TRANSPORT_CELLULAR) &&
-                l.linkAddresses.any { Prefix(it.address, it.prefixLength).matches(remote) }
+        val hardware = snapshots.entries.filter { (_, pair) -> pair.first.isHardwareLan() }
+        val matchingLan = hardware.filter { (_, pair) ->
+            pair.second.linkAddresses.any { Prefix(it.address, it.prefixLength).matches(remote) }
         }
-        val candidate = matchingLan.firstOrNull { (net, _) ->
-            permission.grantForPath(guard.peer, net.networkHandle) != null
-        } ?: matchingLan.firstOrNull() ?: snapshots.entries.firstOrNull { (net, pair) ->
-            net == manager.activeNetwork &&
-                (pair.first.hasTransport(TRANSPORT_WIFI) || pair.first.hasTransport(TRANSPORT_ETHERNET)) &&
-                pair.first.hasCapability(NET_CAPABILITY_NOT_VPN) && !pair.first.hasTransport(TRANSPORT_VPN)
-        } ?: return Evidence()
+        // Prefer the current binding when Android reorders otherwise eligible networks.
+        val active = guard.activeLanHandle
+        val candidate = matchingLan.firstOrNull { (net, _) -> net.networkHandle == active }
+            ?: matchingLan.firstOrNull { (net, _) -> permission.grantForPath(guard.peer, net.networkHandle) != null }
+            ?: matchingLan.firstOrNull()
+            ?: hardware.firstOrNull { (net, _) -> net == manager.activeNetwork }
+            ?: return Evidence()
         val (lanNet, pair) = candidate
         val (caps, link) = pair
         val name = link.interfaceName ?: return Evidence()
         val adapter = adapterLookup(name) ?: return Evidence()
         if (!adapter.up || adapter.loopback || adapter.pointToPoint) return Evidence()
-        val localAddresses = adapter.addresses
-        val routes = link.routes.map { route ->
-            val destination = route.destination
-            val direct = route.getInterface() == name &&
-                route.gateway?.isAnyLocalAddress != false &&
-                (Build.VERSION.SDK_INT < 33 || route.type == RouteInfo.RTN_UNICAST)
-            Route(Prefix(destination.address, destination.prefixLength), direct)
-        }
-        if (networks.toSet() != manager.allNetworks.toSet()) return Evidence()
+        val fingerprint = link.fingerprint()
+        // Cellular/IMS/VPN membership may change while reading a perfectly stable LAN.
+        if (lanNet !in manager.allNetworks || lanNet in blockedNetworks || lanNet in lostNetworks) return Evidence()
         return Evidence(
             lanInterface = name.isNotBlank(),
-            local = link.linkAddresses.filter { it.address in localAddresses }.map { Prefix(it.address, it.prefixLength) },
-            routes = routes,
+            interfaceName = name,
+            wifi = caps.hasTransport(TRANSPORT_WIFI),
+            ethernet = caps.hasTransport(TRANSPORT_ETHERNET),
+            local = fingerprint.prefixes.filter { it.address in adapter.addresses },
+            advertisedPrefixes = fingerprint.prefixes,
+            routes = fingerprint.routes.toList(),
             networkHandle = lanNet.networkHandle,
             // DirectClient connects to numeric LAN IPs with Proxy.NO_PROXY and binds
             // sockets directly to lanNet, so neither browser HTTP proxies, Private DNS,

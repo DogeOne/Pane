@@ -108,7 +108,7 @@ class MainActivity : FragmentActivity() {
         busy = true
         gate.unlock { ok ->
             unlocked = ok && foreground
-            if (unlocked) lan.foreground()
+            if (unlocked) lan.afterUnlock()
             busy = false
             problem = if (ok) null else R.string.verification_stopped
         }
@@ -119,7 +119,10 @@ class MainActivity : FragmentActivity() {
         foreground = true
         auth?.let {
             it.foreground()
-            if (it.locked) unlock() else {
+            if (it.locked) {
+                lan.temporary.clear()
+                unlock()
+            } else {
                 lan.foreground()
                 unlocked = true
             }

@@ -30,8 +30,8 @@ class UnifiedTimelinePlayer(
             .setMediaItem(MediaItem.Builder().setMediaId("pane")
                 .setMediaMetadata(MediaMetadata.Builder().setTitle("Pane").build()).build())
             .setTracks(raw.currentTracks)
-            .setDurationUs(time.durationMs * 1000)
-            .setIsSeekable(true)
+            .setDurationUs(if (time.awaitingDuration) C.TIME_UNSET else time.durationMs * 1000)
+            .setIsSeekable(!time.awaitingDuration)
             .build()
         val builder = raw.buildUpon()
             .setAvailableCommands(commands.addAll(COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, COMMAND_SEEK_TO_MEDIA_ITEM,

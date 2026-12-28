@@ -102,8 +102,8 @@ internal fun MockWebServer.confirmPairing(host: DeviceIdentity, phone: DeviceIde
     return expected
 }
 
-internal fun MockWebServer.serveMovie(version: FileVersion = fileVersion(), stat: Boolean = true) {
-    val file = """{"kind":"entry","fileId":"grant","expiresAt":"2030-01-01T00:00:00Z","fileVersion":${version.canonical},"name":"film.mp4","isDirectory":false}"""
+internal fun MockWebServer.serveMovie(version: FileVersion = fileVersion(), stat: Boolean = true, name: String = "film.mp4") {
+    val file = """{"kind":"entry","fileId":"grant","expiresAt":"2030-01-01T00:00:00Z","fileVersion":${version.canonical},"name":"$name","isDirectory":false}"""
     dispatcher = object : Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse {
             val result = MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", "1")

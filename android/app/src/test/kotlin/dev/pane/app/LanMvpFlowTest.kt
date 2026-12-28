@@ -111,6 +111,7 @@ class LanMvpFlowTest {
         private val store = ViewModelStore()
         lateinit var vm: LanViewModel
         var watching = false
+        var attempted: Endpoint? = null
 
         init {
             repo.paired(saved.id, saved.name, host.pin, "192.168.1.2:44772", ByteArray(32) { 7 })
@@ -129,9 +130,11 @@ class LanMvpFlowTest {
         }
 
         fun launch(open: () -> PaneRepository = { repo }) {
+            store.clear()
             val factory = viewModelFactory {
                 initializer {
-                    LanViewModel(app, openRepository = open) { _, _ ->
+                    LanViewModel(app, openRepository = open) { endpoint, _ ->
+                        attempted = endpoint
                         watching = true
                         object : MonitoredPath {
                             override val guard = loopbackGuard(server.port)
@@ -324,7 +327,17 @@ class LanMvpFlowTest {
         }
     }
 
-    @Test fun selectedDocumentsWaitForUnlockAndUploadInOrderWithoutResettingScroll() = Fixture().use {
+    @Test fun selectedDocumentsWaitForUnlockAndUploadInOrderWithoutResettingScroll() = uploadBatch()
+
+    @Test fun collapsedBatchCompletesInBackgroundAndOnlyRetriesFailedItems() = uploadBatch(interrupt = "fail")
+
+    @Test fun explicitCancellationStopsTheQueue() = uploadBatch(interrupt = "cancel")
+
+    @Test fun disconnectStopsTheQueue() = uploadBatch(interrupt = "disconnect")
+
+    @Test fun collapsedUploadProgressDoesNotDiscardPendingTrashConfirmation() = uploadBatch(interrupt = "auth")
+
+    private fun uploadBatch(interrupt: String? = null) = Fixture().use {
         with(it) {
             val provider = object : ContentProvider() {
                 override fun onCreate() = true
@@ -345,10 +358,16 @@ class LanMvpFlowTest {
             server.serveMovie()
             val normal = server.dispatcher
             val destinations = mutableListOf<String>()
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val finishSecond = CountDownLatch(1)
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     if (request.target == "/v1/shares") return MockResponse.Builder().body(
-                        """[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":true,"preview":false,"upload":true,"download":false,"organize":false,"recycle":false}]"""
+                        """[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":true,"preview":false,"upload":true,"download":false,"organize":false,"recycle":${interrupt == "auth"}}]"""
+                    ).build()
+                    if (request.target == "/v1/trash/tag") return MockResponse.Builder().body(
+                        """{"id":"tag","shareId":"videos","relativePath":"film.mp4","name":"film.mp4","isDirectory":false,"fileVersion":${fileVersion().canonical},"taggedByDevice":"${repo.identity.id}","taggedAt":"2026-12-28T01:02:03Z"}"""
                     ).build()
                     if (!request.target.startsWith("/v1/files/upload/")) return normal.dispatch(request)
                     val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
@@ -356,6 +375,13 @@ class LanMvpFlowTest {
                     val result = when (payload.string("kind")) {
                         "upload" -> {
                             destinations.add(payload.getAsJsonObject("destination").string("relativePath"))
+                            if (interrupt != null && destinations.size == 1) {
+                                started.countDown()
+                                release.await(12, TimeUnit.SECONDS)
+                            }
+                            if (interrupt == "fail" && destinations.size == 2)
+                                return MockResponse.Builder().code(500).body("{}").build()
+                            if (interrupt == "auth" && destinations.size == 2) finishSecond.await(12, TimeUnit.SECONDS)
                             """{"kind":"upload_ready","uploadId":"u${destinations.size}","verifiedBytes":"0"}"""
                         }
                         "upload_chunk" -> {
@@ -384,9 +410,58 @@ class LanMvpFlowTest {
             main.idle()
             assertEquals(before, server.requestCount)
             vm.foreground()
+            if (interrupt != null) {
+                try {
+                    await { started.count == 0L }
+                    vm.back()
+                    assertTrue(vm.state.collapsed)
+                    assertFalse(vm.state.busy)
+                    if (interrupt == "auth") {
+                        var answer: ((Boolean) -> Unit)? = null
+                        val gate = AuthGate(Prompt { target, _, done ->
+                            if (target == null) done(true) else answer = done
+                        }, { 10L })
+                        gate.unlock { assertTrue(it) }
+                        vm.actions(vm.state.entries.single())
+                        vm.tagTrash(checkNotNull(vm.state.selection), gate)
+                        assertNotNull(answer)
+                        assertEquals(1, vm.state.transfer?.index)
+                        release.countDown()
+                        await { vm.state.transfer?.index == 2 }
+                        checkNotNull(answer)(true)
+                        await { !vm.state.busy }
+                        assertEquals(UiMessage(R.string.trashed), vm.state.message)
+                        assertTrue(vm.state.entries.isEmpty())
+                        finishSecond.countDown()
+                        await { vm.state.transfer == null && !vm.state.busy }
+                        return@use
+                    }
+                    vm.background()
+                    assertNotNull(vm.state.transfer)
+                    if (interrupt == "cancel") vm.cancelTransfer()
+                    if (interrupt == "disconnect") vm.pairingScreen()
+                } finally {
+                    release.countDown()
+                    finishSecond.countDown()
+                }
+                if (interrupt != "fail") {
+                    assertNull(vm.state.transfer)
+                    assertEquals(listOf("first.bin"), destinations)
+                    return@use
+                }
+                await { vm.retry != null }
+                assertNull(vm.state.transfer)
+                assertEquals(1, vm.retry?.completed)
+                assertEquals(1, vm.retry?.failed)
+                assertEquals(listOf(1), vm.retry?.remaining)
+                vm.foreground()
+                vm.retryFailed()
+            }
             await { !vm.state.busy }
             assertEquals(vm.state.message?.resolve(app), UiMessage(R.string.uploaded), vm.state.message)
-            assertEquals(listOf("first.bin", "second.bin"), destinations)
+            assertEquals(if (interrupt == "fail") listOf("first.bin", "second.bin", "second.bin")
+                else listOf("first.bin", "second.bin"), destinations)
+            assertNull(vm.retry)
             assertSame(scroll, vm.state.scroll)
             assertNull(vm.state.transfer)
         }
@@ -438,6 +513,12 @@ class LanMvpFlowTest {
                 }
             }, { 10L }, openPolicy = Policy.STRONG_OR_CREDENTIAL)
             gate.unlock { assertTrue(it) }
+            vm.actions(file)
+            vm.tagTrash(checkNotNull(vm.state.selection), gate)
+            vm.dismissSelection()
+            checkNotNull(answer)(true)
+            assertFalse(vm.state.busy)
+            assertEquals(before, server.requestCount)
             for (confirm in listOf(false, true)) {
                 vm.actions(file)
                 vm.tagTrash(checkNotNull(vm.state.selection), gate)
@@ -710,6 +791,246 @@ class LanMvpFlowTest {
         val job = vm.viewModelScope.launch { result = vm.thumbnail(item) }
         await { job.isCompleted }
         return result
+    }
+
+    @Test fun apkThumbnailUnsupportedLeavesRobotAndBrowserIntact() = Fixture().use {
+        with(it) {
+            server.serveMovie(name = "new.APK")
+            connectHost()
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            val previous = vm.state
+            val apk = previous.entries.single()
+            assertEquals(FileKind.APK, apk.kind)
+            assertTrue(apk.kind.thumbnail)
+            var requested = false
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    requested = request.target == "/v1/media/thumbnail"
+                    return MockResponse.Builder().code(422).body("{}").build()
+                }
+            }
+            assertNull(thumbnailFor(apk))
+            assertTrue(requested)
+            assertEquals(previous, vm.state)
+            vm.choose(apk)
+            assertEquals(Screen.INSTALL, vm.state.screen)
+            vm.back()
+            assertSame(previous.scroll, vm.state.scroll)
+        }
+    }
+
+    @Test fun apkSessionIsAbandonedOnVersionChangeBeforeWritingAnyBytes() = Fixture().use {
+        with(it) {
+            server.serveMovie(name = "update.apk")
+            connectHost()
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            vm.choose(vm.state.entries.single())
+            val version = vm.state.entries.single().version
+            server.serveMovie(fileVersion(version.size + 1), name = "update.apk")
+            val installer = app.packageManager.packageInstaller
+            val before = server.requestCount
+            var progress = 0f
+            var failed = false
+            val job = vm.viewModelScope.launch {
+                try { streamInstall(app, vm, checkNotNull(vm.state.opened)) { progress = it } }
+                catch (_: IllegalStateException) { failed = true }
+            }
+            await { job.isCompleted }
+            assertTrue(failed)
+            assertEquals(0f, progress, 0f)
+            assertEquals(before + 1, server.requestCount)
+            assertTrue(installer.mySessions.isEmpty())
+            assertEquals(UiMessage(R.string.source_changed), vm.state.message)
+            vm.back()
+        }
+    }
+
+    @Test fun originalReaderUsesFreshStatAndVersionedRangeBeforeRestoringScroll() = Fixture().use {
+        with(it) {
+            val data = "测试文档".toByteArray()
+            val version = fileVersion(data.size.toLong())
+            server.serveMovie(version, name = "中文.txt")
+            val normal = server.dispatcher
+            val routes = mutableListOf<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    routes.add(request.target)
+                    if (request.target != "/v1/media/original-range") return normal.dispatch(request)
+                    val body = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                    val response = """{"kind":"original_bytes","fileId":"grant","fileVersion":${version.canonical},"offset":"0","dataBase64Url":"${data.base64Url()}"}"""
+                    body.add("payload", Wire.parse(response.toByteArray()))
+                    return MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", "1").body(body.toString()).build()
+                }
+            }
+            connectHost()
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            val scroll = vm.state.scroll
+            scroll[ViewMode.GRID] = ScrollPosition(23, 15)
+            vm.choose(vm.state.entries.single())
+            assertEquals(Screen.TEXT_VIEWER, vm.state.screen)
+            var result: ByteArray? = null
+            val read = vm.viewModelScope.launch { result = vm.bytes(checkNotNull(vm.state.opened), TEXT_LIMIT) }
+            await { read.isCompleted }
+            assertArrayEquals(data, result)
+            assertEquals(listOf("/v1/files/stat", "/v1/media/original-range"), routes.takeLast(2))
+            vm.back()
+            assertSame(scroll, vm.state.scroll)
+            assertEquals(ScrollPosition(23, 15), vm.state.scroll[ViewMode.GRID])
+        }
+    }
+
+    @Test fun temporaryOpensCleanOnCloseBackgroundDisconnectAndRevoke() = Fixture().use {
+        with(it) {
+            server.serveMovie(name = "read.pdf")
+            connectHost()
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            val root = java.io.File(app.cacheDir, "temp_open").apply { mkdirs() }
+            val pdf = java.io.File(root, "private.pdf")
+            fun stage() { pdf.writeText("test") }
+            vm.choose(vm.state.entries.single())
+            assertEquals(Screen.PDF_VIEWER, vm.state.screen)
+            stage()
+            vm.back()
+            assertFalse(pdf.exists())
+            stage()
+            vm.background()
+            assertFalse(pdf.exists())
+            vm.foreground()
+            stage()
+            vm.pairingScreen()
+            assertFalse(pdf.exists())
+            stage()
+            vm.retire(saved.id)
+            await { !vm.state.busy }
+            assertFalse(pdf.exists())
+        }
+    }
+
+    @Test fun openingAudioAfterMutedVideoRestoresVolumeOnTheSamePlayer() = playing {
+        val player = checkNotNull(vm.playback).player
+        player.volume = 0f
+        assertEquals(0f, player.volume, 0f)
+        vm.back()
+        assertEquals(Screen.FOLDER, vm.state.screen)
+        server.serveMovie(name = "song.flac")
+        vm.refresh()
+        await { !vm.state.busy }
+        vm.choose(vm.state.entries.single())
+        await { vm.state.screen == Screen.PLAYER || vm.state.message != null }
+        assertTrue(vm.playback?.movie?.audioOnly == true)
+        assertSame(player, vm.playback?.player)
+        assertEquals(1f, player.volume, 0f)
+        vm.back()
+    }
+
+    @Test fun audioChoosesOriginalWithoutVideoProbeOrTranscode() {
+        val service = Robolectric.buildService(PanePlaybackService::class.java).create()
+        try {
+            Fixture().use { fixture ->
+                with(fixture) {
+                    shadowOf(app).setComponentNameAndServiceForBindService(
+                        ComponentName(app, PanePlaybackService::class.java),
+                        service.get().onBind(Intent(PanePlaybackService.LOCAL)))
+                    server.serveMovie(name = "song.flac")
+                    connectHost()
+                    vm.open(vm.state.shares.single())
+                    await { !vm.state.busy }
+                    vm.choose(vm.state.entries.single())
+                    await { vm.state.screen == Screen.PLAYER || vm.state.message != null }
+                    assertTrue(vm.playback?.movie?.audioOnly == true)
+                    assertEquals(dev.pane.app.player.Mode.ORIGINAL, vm.playback?.player?.clock?.mode)
+                    val paths = List(server.requestCount) { server.takeRequest().target }
+                    assertEquals("/v1/files/stat", paths.last())
+                    assertFalse(paths.contains("/v1/media/probe"))
+                    vm.back()
+                    assertEquals(Screen.FOLDER, vm.state.screen)
+                }
+            }
+        } finally { service.destroy() }
+    }
+
+    @Test fun upgradedPreviouslySyncedHostUsesBusinessPortInsteadOfPairingHint() = Fixture().use {
+        with(it) {
+            repo.synced(saved.id)
+            assertNotNull(repo.hosts().single().lastConnectedAtUtc)
+            assertEquals("192.168.1.2:44772", repo.hosts().single().lanHint)
+            server.serveMovie()
+            connectHost()
+            assertEquals(Endpoint.parse("192.168.1.2:44771"), attempted)
+        }
+    }
+
+    @Test fun verifiedBusinessPortsSurviveViewModelRecreationEvenOn44772() = Fixture().use {
+        with(it) {
+            server.serveMovie()
+            for (port in listOf(44772, 45000)) {
+                val address = "192.168.1.2:$port"
+                launch()
+                vm.connect(saved, address)
+                await { watching }
+                main.idleFor(Duration.ofMillis(400))
+                await { !vm.state.busy }
+                assertEquals(Screen.SHARES, vm.state.screen)
+                assertEquals(address, repo.hosts().single().lanHint)
+                connectHost()
+                assertEquals(Endpoint.parse(address), attempted)
+            }
+        }
+    }
+
+    @Test fun autoConnectRunsAfterUnlockUsingLastVerifiedNonRevokedEndpoint() = Fixture().use {
+        with(it) {
+            val address = Endpoint.parse("10.8.0.15:48888")
+            repo.connected(saved.id, address)
+            repo.paired("retired", "AAA", host.pin, null, ByteArray(32))
+            repo.connected("retired", Endpoint.parse("10.8.0.17:47777"))
+            repo.revoke("retired")
+            server.serveMovie()
+            launch()
+            await { vm.state.computers.isNotEmpty() }
+            assertFalse(vm.autoConnect)
+            vm.afterUnlock()
+            main.idle()
+            assertFalse(watching)
+            vm.rememberAutoConnect(true)
+            assertTrue(app.getSharedPreferences("browser", 0).getBoolean("autoConnect", false))
+            vm.foreground()
+            assertFalse(watching)
+            vm.afterUnlock()
+            await { watching }
+            main.idleFor(Duration.ofMillis(400))
+            await { !vm.state.busy }
+            assertEquals(address, attempted)
+            assertEquals(Screen.SHARES, vm.state.screen)
+            vm.rememberAutoConnect(false)
+        }
+    }
+
+    @Test fun aFailedAttemptDisplaysTheExactAddressWithoutReplacingTheLastSuccess() = Fixture().use {
+        with(it) {
+            server.serveMovie()
+            launch()
+            vm.connect(saved, "192.168.1.3:55001")
+            await { watching }
+            main.idleFor(Duration.ofMillis(400))
+            await { !vm.state.busy }
+            assertEquals("192.168.1.3:55001", repo.hosts().single().lanHint)
+            vm.back()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse.Builder().code(503).body("{}").build()
+            }
+            vm.connect(saved, "192.168.1.3:55555")
+            await { watching }
+            main.idleFor(Duration.ofMillis(400))
+            await { !vm.state.busy }
+            assertEquals("192.168.1.3:55555", vm.state.failedEndpoint)
+            assertEquals("192.168.1.3:55001", repo.hosts().single().lanHint)
+            assertEquals(Screen.COMPUTERS, vm.state.screen)
+        }
     }
 
     @Test fun individualThumbnailDenialsPreserveFolderAndScrollButDeviceRejectionDisconnects() = Fixture().use {

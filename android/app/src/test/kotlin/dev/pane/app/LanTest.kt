@@ -358,6 +358,60 @@ class LanTest {
         assertFalse(guard.state.diagnostic.contains("secret"))
     }
 
+    @Test fun verifiedRouteAndSourceSetsIgnoreOrderButChangesRetireOldRequests() {
+        val gateway = Route(Prefix(InetAddress.getByName("0.0.0.0"), 0), false, InetAddress.getByName("192.168.4.1"))
+        val wifi = verifiedEvidence().copy(networkHandle = 42L, interfaceName = "wlan0", wifi = true, bindNetwork = {})
+        var facts = wifi.copy(local = wifi.local + verifiedEvidence("192.168.4.9").local, routes = wifi.routes + gateway)
+        DirectPathGuard(peer, legacy).use { guard ->
+            guard.reevaluate { facts }
+            val original = guard.requirePath()
+            val reports = mutableListOf<DirectPathState>()
+            var cancelled = 0
+            guard.onPause { cancelled++ }
+            guard.reevaluate({ reports.add(it) }) {
+                facts.copy(local = facts.local.reversed(), routes = facts.routes.reversed(), bindNetwork = {})
+            }
+            assertSame(original, guard.requirePath(original))
+            assertTrue(reports.isEmpty())
+            assertEquals(0, cancelled)
+
+            fun change(next: Evidence) {
+                val before = guard.requirePath()
+                val count = cancelled
+                reports.clear()
+                guard.reevaluate({ reports.add(it) }) { next }
+                assertEquals(count + 1, cancelled)
+                assertEquals(listOf(PAUSED_NETWORK_CHANGE, VERIFIED_LAN), reports)
+                assertThrows(IOException::class.java) { guard.requirePath(before) }
+                facts = next
+            }
+            change(facts.copy(routes = wifi.routes + gateway.copy(gateway = InetAddress.getByName("192.168.4.2"))))
+            change(facts.copy(local = facts.local.drop(1)))
+            change(facts.copy(interfaceName = "wlan1"))
+            change(facts.copy(networkHandle = 43L))
+            assertEquals(InetAddress.getByName("192.168.4.9"), guard.requirePath().local)
+        }
+    }
+
+    @Test fun pickerRevocationDuringRecheckPreventsPublishingStaleEvidence() {
+        val hint = DiscoveryHint.parse("_pane._tcp.", peer.address, peer.port, validTxt)
+        permission.picked(hint, 42L)
+        DirectPathGuard(peer, permission).use { guard ->
+            val wifi = verifiedEvidence().copy(networkHandle = 42L)
+            guard.reevaluate { wifi }
+            var cancelled = 0
+            guard.onPause { cancelled++ }
+            guard.reevaluate {
+                permission.networkLost(42L)
+                assertEquals(1, cancelled)
+                assertEquals(PAUSED_LAN_PERMISSION_MISSING, guard.state)
+                wifi
+            }
+            assertThrows(IOException::class.java) { guard.requirePath() }
+            assertEquals(PAUSED_LAN_PERMISSION_MISSING, guard.state)
+        }
+    }
+
     private fun linkAddress(ip: String, prefixLen: Int): LinkAddress {
         val ctor = LinkAddress::class.java.getDeclaredConstructor(InetAddress::class.java, Int::class.javaPrimitiveType)
         ctor.isAccessible = true
@@ -384,6 +438,195 @@ class LanTest {
             addRoute.invoke(this, routeInfo("0.0.0.0", 0, "192.168.4.1", iface))
             httpProxy = ProxyInfo.buildDirectProxy("127.0.0.1", 7897)
         }
+
+    private inner class WifiFixture : java.io.Closeable {
+        val app = RuntimeEnvironment.getApplication()
+        val cm = shadowOf(checkNotNull(app.getSystemService(ConnectivityManager::class.java)))
+        val wifi = ShadowNetwork.newInstance(202)
+        val caps = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_WIFI)
+            shadowOf(it).addCapability(NET_CAPABILITY_NOT_VPN)
+        }
+        var local = "192.168.4.7"
+        val reports = mutableListOf<DirectPathState>()
+        var cancelled = 0
+
+        init {
+            cm.clearAllNetworks()
+            cm.addNetwork(wifi, null)
+            cm.setNetworkCapabilities(wifi, caps)
+            cm.setLinkProperties(wifi, wifiLink(local, "192.168.4.0"))
+        }
+
+        val monitor = AndroidPathMonitor(app, peer, legacy, report = { reports.add(it) },
+            adapterLookup = { AdapterInfo(true, false, false, listOf(InetAddress.getByName(local))) })
+        val guard = monitor.guard
+        val original = guard.requirePath()
+        val callbacks = cm.networkCallbacks.toList()
+
+        init {
+            assertEquals(2, callbacks.size)
+            guard.onPause { cancelled++ }
+            reports.clear()
+        }
+
+        fun drain() = shadowOf(android.os.Looper.getMainLooper()).idle()
+        fun dispatch(event: ConnectivityManager.NetworkCallback.() -> Unit) {
+            callbacks.forEach { it.event() }
+            drain()
+        }
+
+        fun assertUnchanged() {
+            assertSame(original, guard.requirePath(original))
+            assertEquals(VERIFIED_LAN, guard.state)
+            assertEquals(emptyList<DirectPathState>(), reports)
+            assertEquals(0, cancelled)
+        }
+
+        override fun close() = monitor.close()
+    }
+
+    @Test fun cellularAndVpnCallbacksLeaveBoundWifiAlone() = WifiFixture().use { fixture ->
+        with(fixture) {
+            for (transport in listOf(TRANSPORT_CELLULAR, TRANSPORT_VPN)) {
+                val other = ShadowNetwork.newInstance(303 + transport)
+                val otherCaps = ShadowNetworkCapabilities.newInstance()
+                shadowOf(otherCaps).addTransportType(transport)
+                if (transport == TRANSPORT_VPN) shadowOf(otherCaps).removeCapability(NET_CAPABILITY_NOT_VPN)
+                val links = wifiLink(local, "192.168.4.0", if (transport == TRANSPORT_VPN) "tun0" else "rmnet0")
+                cm.addNetwork(other, null)
+                cm.setNetworkCapabilities(other, otherCaps)
+                cm.setLinkProperties(other, links)
+                dispatch { onAvailable(other) }
+                dispatch { onCapabilitiesChanged(other, otherCaps) }
+                dispatch { onLinkPropertiesChanged(other, links) }
+                dispatch { onLosing(other, 500) }
+                dispatch { onBlockedStatusChanged(other, true) }
+                dispatch { onBlockedStatusChanged(other, false) }
+                cm.removeNetwork(other)
+                dispatch { onLost(other) }
+                assertUnchanged()
+            }
+        }
+    }
+
+    @Test fun wifiStrengthBandwidthAndProxyUpdatesKeepTheSamePath() = WifiFixture().use { fixture ->
+        with(fixture) {
+            val signal = NetworkCapabilities::class.java.getMethod("setSignalStrength", Int::class.javaPrimitiveType)
+            val generation = org.robolectric.util.ReflectionHelpers.getField<Long>(guard, "generation")
+            dispatch { onAvailable(wifi) }
+            repeat(4) {
+                signal.invoke(caps, -60 - it)
+                shadowOf(caps).setLinkDownstreamBandwidthKbps(50000 + it)
+                cm.setNetworkCapabilities(wifi, caps)
+                dispatch { onCapabilitiesChanged(wifi, caps) }
+            }
+            val links = wifiLink(local, "192.168.4.0").apply { httpProxy = null }
+            cm.setLinkProperties(wifi, links)
+            dispatch { onLinkPropertiesChanged(wifi, links) }
+            app.sendBroadcast(android.content.Intent(android.net.Proxy.PROXY_CHANGE_ACTION))
+            drain()
+            assertUnchanged()
+            assertEquals(generation, org.robolectric.util.ReflectionHelpers.getField<Long>(guard, "generation"))
+        }
+    }
+
+    @Test fun transientUnsafeCapabilitiesRevokeBeforeRecoveryCanCoalesce() = WifiFixture().use { fixture ->
+        with(fixture) {
+            val callback = callbacks.first()
+            val risks = listOf<ShadowNetworkCapabilities.() -> Unit>(
+                { addCapability(NET_CAPABILITY_CAPTIVE_PORTAL) },
+                { addTransportType(TRANSPORT_VPN) },
+                { addTransportType(TRANSPORT_CELLULAR) },
+                { removeCapability(NET_CAPABILITY_NOT_VPN) },
+                { removeTransportType(TRANSPORT_WIFI) }
+            )
+            for (alter in risks) {
+                val old = guard.requirePath()
+                val before = cancelled
+                val unsafe = ShadowNetworkCapabilities.newInstance()
+                shadowOf(unsafe).apply {
+                    addTransportType(TRANSPORT_WIFI)
+                    addCapability(NET_CAPABILITY_NOT_VPN)
+                    alter()
+                }
+                callback.onCapabilitiesChanged(wifi, unsafe)
+                assertEquals(before + 1, cancelled)
+                assertEquals(PAUSED_NETWORK_CHANGE, reports.last())
+                assertThrows(IOException::class.java) { guard.requirePath(old) }
+                callback.onCapabilitiesChanged(wifi, caps)
+                assertThrows(IOException::class.java) { guard.requirePath() }
+                drain()
+                assertNotSame(old, guard.requirePath())
+                assertThrows(IOException::class.java) { guard.requirePath(old) }
+            }
+        }
+    }
+
+    @Test fun transientLinkChangesRevokeBeforeRecoveryCanCoalesce() = WifiFixture().use { fixture ->
+        with(fixture) {
+            val callback = callbacks.first()
+            val stable = wifiLink(local, "192.168.4.0")
+            val changed = listOf(wifiLink(local, "192.168.4.0", "wlan1"),
+                wifiLink("192.168.4.9", "192.168.4.0"), wifiLink(local, "192.168.99.0"))
+            for (link in changed) {
+                val old = guard.requirePath()
+                val before = cancelled
+                callback.onLinkPropertiesChanged(wifi, link)
+                assertEquals(before + 1, cancelled)
+                assertEquals(PAUSED_NETWORK_CHANGE, reports.last())
+                assertThrows(IOException::class.java) { guard.requirePath(old) }
+                callback.onLinkPropertiesChanged(wifi, stable)
+                assertThrows(IOException::class.java) { guard.requirePath() }
+                drain()
+                assertNotSame(old, guard.requirePath())
+                assertThrows(IOException::class.java) { guard.requirePath(old) }
+            }
+        }
+    }
+
+    @Test fun captivePortalAndSubnetChangeRevokeWifiOnRecheck() = WifiFixture().use { fixture ->
+        with(fixture) {
+            shadowOf(caps).addCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+            dispatch { onCapabilitiesChanged(wifi, caps) }
+            assertEquals(PAUSED_PROXY_OR_REDIRECT_RISK, guard.state)
+            assertEquals(1, cancelled)
+            assertThrows(IOException::class.java) { guard.requirePath() }
+            shadowOf(caps).removeCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+            dispatch { onCapabilitiesChanged(wifi, caps) }
+            assertNotSame(original, guard.requirePath())
+            local = "192.168.99.7"
+            val links = wifiLink(local, "192.168.99.0")
+            cm.setLinkProperties(wifi, links)
+            dispatch { onLinkPropertiesChanged(wifi, links) }
+            assertEquals(PAUSED_INSUFFICIENT_EVIDENCE, guard.state)
+            assertEquals(2, cancelled)
+            assertThrows(IOException::class.java) { guard.requirePath() }
+            Unit
+        }
+    }
+
+    @Test fun lossAndBlockingRevokeImmediatelyEvenWithStaleConnectivitySnapshot() = WifiFixture().use { fixture ->
+        with(fixture) {
+            val callback = callbacks.first()
+            callback.onBlockedStatusChanged(wifi, true)
+            assertEquals(PAUSED_NETWORK_CHANGE, guard.state)
+            assertEquals(1, cancelled)
+            assertThrows(IOException::class.java) { guard.requirePath() }
+            drain()
+            assertEquals(OFFLINE, guard.state)
+            callback.onBlockedStatusChanged(wifi, false)
+            drain()
+            assertNotSame(original, guard.requirePath())
+            callback.onLost(wifi)
+            assertEquals(PAUSED_NETWORK_CHANGE, guard.state)
+            assertEquals(2, cancelled)
+            assertThrows(IOException::class.java) { guard.requirePath() }
+            drain()
+            assertEquals(OFFLINE, guard.state)
+            assertEquals(listOf(PAUSED_NETWORK_CHANGE, OFFLINE, VERIFIED_LAN, PAUSED_NETWORK_CHANGE, OFFLINE), reports)
+        }
+    }
 
     @Test fun androidPathMonitorCoexistsWithVpnProxyAndPrivateDnsViaHardwareBinding() {
         val app = RuntimeEnvironment.getApplication()

@@ -6,6 +6,7 @@ import com.google.gson.JsonObject
 import dev.pane.app.api.EventPage
 import dev.pane.app.api.SharePath
 import dev.pane.app.auth.*
+import dev.pane.app.lan.Endpoint
 import dev.pane.app.protocol.*
 import dev.pane.app.security.*
 import java.io.Closeable
@@ -159,13 +160,15 @@ class PaneRepository internal constructor(
         dao.save(value)
     }
 
-    @Synchronized fun connected(host: String) = active(host) { _, _ -> dao.connected(host, now()) }
-    @Synchronized fun synced(host: String): Long = active(host) { _, _ ->
+    @Synchronized fun connected(host: String, peer: Endpoint? = null) = active(host) { _, _ ->
+        dao.connected(host, now(), peer?.authority())
+    }
+    @Synchronized fun synced(host: String, peer: Endpoint? = null): Long = active(host) { _, _ ->
         val time = now()
         transaction {
             if (dao.settings() == null) dao.save(AppSettingsEntity(lastSyncUtc = time))
             else dao.synced(time)
-            dao.connected(host, time)
+            dao.connected(host, time, peer?.authority())
         }
         time
     }

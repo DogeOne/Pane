@@ -16,6 +16,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
@@ -34,8 +36,9 @@ import java.time.Instant
 import java.util.Date
 
 @Composable internal fun LanApp(vm: LanViewModel, activity: MainActivity, pip: Boolean, gate: AuthGate) {
+    InstallStatusReceiver.ConfirmWhenUnlocked()
     val state = vm.state
-    BackHandler(state.screen != Screen.COMPUTERS) { vm.back() }
+    BackHandler(state.screen != Screen.COMPUTERS || state.transfer != null && !state.collapsed) { vm.back() }
     if (state.screen == Screen.PLAYER) {
         vm.playback?.let { PlayerScreen(activity, it, pip, vm) }
         return
@@ -46,6 +49,10 @@ import java.util.Date
     }
     if (state.screen == Screen.IMAGE) {
         ImageViewer(activity, vm)
+        return
+    }
+    state.opened?.let { item ->
+        key(item) { DirectOpen(vm, item) }
         return
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
@@ -87,6 +94,28 @@ import java.util.Date
                 Text(it.resolve(activity), Modifier.padding(14.dp))
             }
         }
+        state.transfer?.let { item ->
+            if (Build.VERSION.SDK_INT >= 33) {
+                val permission = rememberLauncherForActivityResult(RequestPermission()) { }
+                LaunchedEffect(Unit) {
+                    if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                        android.content.pm.PackageManager.PERMISSION_GRANTED)
+                        permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            if (state.collapsed) TextButton(vm::expandTransfer, enabled = !state.busy) {
+                Text(stringResource(R.string.transfer_details))
+            } else TransferBanner(item, vm::cancelTransfer)
+        }
+        if (state.available) vm.retry?.let { queue ->
+            Column(Modifier.padding(vertical = 6.dp)) {
+                Text(stringResource(R.string.transfer_results, queue.completed, queue.failed, queue.pending))
+                Row {
+                    TextButton(vm::retryFailed, enabled = !state.busy) { Text(stringResource(R.string.transfer_retry)) }
+                    TextButton(vm::dismissRetry) { Text(stringResource(R.string.close)) }
+                }
+            }
+        }
         when (state.screen) {
             Screen.COMPUTERS -> Computers(vm, activity)
             Screen.PAIR -> PairComputer(vm, activity)
@@ -106,14 +135,39 @@ import java.util.Date
 @Composable private fun Computers(vm: LanViewModel, activity: MainActivity) {
     val state = vm.state
     var manual by remember(vm.selected) { mutableStateOf("") }
+    val addressFocus = remember { FocusRequester() }
     var confirm by remember { mutableStateOf<Computer?>(null) }
     var rotate by remember { mutableStateOf(false) }
     val ask = rememberLauncherForActivityResult(RequestPermission()) {
         vm.permission.result(it, activity.shouldShowRequestPermissionRationale(LAN_PERMISSION))
     }
     val broad = vm.grant == LanPermission.GRANTED || vm.grant == LanPermission.NOT_REQUIRED
+    fun rediscover() {
+        manual = ""
+        vm.note(UiMessage(R.string.searching))
+        vm.discovery.discover()
+    }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        state.failedEndpoint?.let { attempted ->
+            Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.errorContainer) {
+                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Text(stringResource(R.string.endpoint_failed, attempted))
+                    FlowRow {
+                        TextButton({
+                            if (broad) rediscover()
+                            else if (Build.VERSION.SDK_INT >= 37) vm.discovery.pick()
+                        }) {
+                            Text(stringResource(R.string.find_again))
+                        }
+                        TextButton({
+                            manual = attempted
+                            addressFocus.requestFocus()
+                        }, enabled = broad) { Text(stringResource(R.string.edit_address)) }
+                    }
+                }
+            }
+        }
         state.diagnostics?.let {
             val mdns = stringResource(if (it.mdns) R.string.mdns_on else R.string.mdns_off)
             Text(stringResource(R.string.diagnostics, it.activeShares, mdns))
@@ -122,11 +176,8 @@ import java.util.Date
         Text(stringResource(R.string.local_network), style = MaterialTheme.typography.titleLarge)
         Text(stringResource(vm.grant.guidanceRes), style = MaterialTheme.typography.bodyMedium)
         if (broad) {
-            OutlinedButton({
-                vm.note(UiMessage(R.string.searching))
-                vm.discovery.discover()
-            }) { Text(stringResource(R.string.find_computers)) }
-            OutlinedTextField(manual, { manual = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            if (state.failedEndpoint == null) OutlinedButton(::rediscover) { Text(stringResource(R.string.find_computers)) }
+            OutlinedTextField(manual, { manual = it }, singleLine = true, modifier = Modifier.fillMaxWidth().focusRequester(addressFocus),
                 label = { Text(stringResource(R.string.business_address)) }, placeholder = { Text(stringResource(R.string.business_example)) })
         } else if (Build.VERSION.SDK_INT >= 37) {
             if (vm.grant != LanPermission.PERMANENTLY_DENIED) {
@@ -144,6 +195,10 @@ import java.util.Date
         }
         HorizontalDivider()
         Text(stringResource(R.string.your_computers), style = MaterialTheme.typography.titleLarge)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.auto_connect), Modifier.weight(1f))
+            Switch(vm.autoConnect, vm::rememberAutoConnect)
+        }
         if (state.computers.isEmpty()) Text(stringResource(R.string.no_computers))
         state.computers.forEach { computer ->
             ElevatedCard(Modifier.fillMaxWidth()) {

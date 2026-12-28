@@ -81,6 +81,26 @@ internal suspend fun PaneLanApi.sprite(share: String, path: String, version: Fil
 
 internal const val MAX_IMAGE_BYTES = 24L shl 20
 
+// Every direct open owns a fresh connection. Never append data from a replacement epoch.
+internal suspend fun PaneLanApi.readOriginal(item: Selection, limit: Long,
+                                             consume: (ByteArray) -> Unit) {
+    val version = item.entry.version
+    val grant = freshGrant(item.path.shareId, item.path.relativePath, version)
+    val size = minOf(version.size, limit)
+    var offset = 0L
+    while (offset < size) {
+        currentCoroutineContext().ensureActive()
+        val length = minOf(1L shl 20, size - offset).toInt()
+        val bytes = grant.withId { id -> request { originalRange(id, version, offset, length, it) } }
+        requireActive()
+        if (mediaRevision != 0L || bytes.size != length) throw MediaVersionMismatchException()
+        consume(bytes)
+        offset += length
+    }
+    currentCoroutineContext().ensureActive()
+    requireActive()
+}
+
 internal suspend fun PaneLanApi.image(share: String, path: String, version: FileVersion): ImageBitmap {
     require(version.size in 1..MAX_IMAGE_BYTES)
     val grant = freshGrant(share, path, version)

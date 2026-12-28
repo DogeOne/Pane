@@ -69,7 +69,7 @@ internal class FolderHistory(private val maxInactive: Int = 16) {
 
 internal val Entry.extension get() = name.substringAfterLast('.', "").lowercase()
 private val images = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif")
-private val videos = setOf("mp4", "mkv", "mov", "webm", "avi", "mpeg", "mpg", "ts", "m2ts", "mts", "wmv",
+private val videos = setOf("mp4", "mkv", "mov", "webm", "avi", "mpeg", "mpg", "m2ts", "mts", "wmv",
     "flv", "m4v", "3gp", "3g2", "vob", "asf", "rm", "rmvb", "ogv", "divx", "mxf", "f4v")
 internal val Entry.isImage get() = !directory && extension in images
 internal val Entry.isVideo get() = !directory && extension in videos
