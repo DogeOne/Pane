@@ -1,0 +1,118 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 438" width="1200" height="438" role="img" aria-labelledby="title" xml:lang="zh-CN">
+<title id="title">Pane · 在局域网里用安卓手机播放 Windows 电脑上的电影</title>
+<defs>
+<radialGradient id="glow" cx="73%" cy="52%" r="42%"><stop stop-color="#2CE0B8" stop-opacity=".13"/><stop offset="1" stop-color="#2CE0B8" stop-opacity="0"/></radialGradient>
+<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#16766E"/><stop offset=".5" stop-color="#7CDAC0"/><stop offset=".85" stop-color="#F7E6AD"/></linearGradient>
+<linearGradient id="lake" x2="0" y2="1"><stop stop-color="#68BCAA"/><stop offset="1" stop-color="#0C3834"/></linearGradient>
+<linearGradient id="fade" x2="0" y2="1"><stop stop-color="#08231F" stop-opacity="0"/><stop offset="1" stop-color="#08231F" stop-opacity=".95"/></linearGradient>
+<clipPath id="frame"><rect width="480" height="270" rx="12"/></clipPath>
+<g id="view" clip-path="url(#frame)">
+<path fill="url(#sky)" d="M0 0H480V178H0z"/>
+<circle cx="285" cy="106" r="65" fill="#F8F4CB" opacity=".18"/>
+<circle cx="285" cy="106" r="42" fill="#FFF2CB"/>
+<path d="M0 112L34 93 61 107 126 70 202 129 228 122 259 138 318 115 344 120 382 94 420 110 480 76V174H0Z" fill="#63AE98"/>
+<path d="M0 95L33 110 67 87 136 135 169 121 215 144 283 157 312 147 362 121 384 129 435 92 480 83V179H0Z" fill="#358D7D"/>
+<path d="M0 82L49 110 88 104 130 131 151 134 174 149 238 164H0ZM480 88L410 117 378 141 331 151 300 164H480Z" fill="#165E57"/>
+<path fill="url(#lake)" d="M0 163H480V270H0Z"/>
+<path d="M151 163H298 M251 169h63 M268 176h47 M235 179h57 M272 186h25 M259 192h38 M88 182h61 M360 177h29 M134 199h82 M285 208h32" stroke="#F7F3C8" stroke-width="2" opacity=".68"/>
+<path fill="#0B4541" d="M0 134L28 151 75 162 116 167 181 172 153 175 0 181ZM480 133L442 144 421 155 361 165 480 171Z"/>
+<path fill="#0C302F" d="M0 167L45 178 108 203 138 209 204 222 287 244 480 195V270H0Z"/>
+<g transform="translate(0 177) scale(0.34)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(11 180) scale(1.06)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(22 183) scale(0.84)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(33 186) scale(0.62)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(44 189) scale(0.40)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(55 192) scale(1.12)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(66 195) scale(0.90)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(77 198) scale(0.67)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(88 201) scale(0.45)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(99 204) scale(1.17)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(110 207) scale(0.95)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(480 198) scale(0.73)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(470 200) scale(0.51)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(460 202) scale(1.23)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(450 204) scale(1.01)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(440 206) scale(0.78)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(430 208) scale(0.56)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(420 210) scale(0.34)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(410 212) scale(1.06)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(400 214) scale(0.84)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(390 216) scale(0.62)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g>
+<path d="M167 55q7 -1 10 5q3 -7 10 -8 M192 40q5 0 8 4q2 -6 8 -6 M216 62q4 -1 6 3q2 -5 6 -5" stroke="#0E5148" fill="none" stroke-width="2"/>
+<path d="M0 185H480V270H0Z" fill="url(#fade)"/>
+</g>
+</defs>
+<rect x="1" y="1" width="1198" height="436" rx="24" fill="#0D1615" stroke="#2B4640" />
+<g font-family="Segoe UI, Arial, Microsoft YaHei, PingFang SC, sans-serif">
+<circle cx="898" cy="210" r="141" fill="none" stroke="#2B4640" stroke-opacity=".62"/><circle cx="898" cy="210" r="195" fill="none" stroke="#2B4640" stroke-opacity=".62"/><circle cx="898" cy="210" r="249" fill="none" stroke="#2B4640" stroke-opacity=".62"/><circle cx="898" cy="210" r="303" fill="none" stroke="#2B4640" stroke-opacity=".62"/><circle cx="898" cy="210" r="357" fill="none" stroke="#2B4640" stroke-opacity=".62"/>
+<rect x="0" y="0" width="1200" height="438" rx="0" fill="url(#glow)" stroke="none" />
+<g transform="translate(64 61) scale(0.72)">
+<rect x="0" y="0" width="108" height="108" rx="24" fill="#006B59" stroke="none" /><path d="M28 30H49V78H28ZM55 30H80V56H55Z" fill="#fff" /><path d="M55 62H80V78H55Z" fill="#85E2BD" />
+</g>
+<text x="162" y="126" font-size="82" fill="#E6F4F1" font-weight="700" text-anchor="start" letter-spacing="-3">Pane</text>
+<text x="64" y="214" font-size="51" fill="#E6F4F1" font-weight="700" text-anchor="start" >电脑里的电影，</text>
+<text x="64" y="277" font-size="51" fill="#2CE0B8" font-weight="700" text-anchor="start" >手机上接着看。</text>
+<text x="66" y="327" font-size="22" fill="#87B8AC" font-weight="500" text-anchor="start" >同一局域网，断开外网也能播放。</text>
+<text x="66" y="386" font-size="17" fill="#2CE0B8" font-weight="600" text-anchor="start" font-family="Consolas, monospace">WINDOWS   /   ANDROID    +    P1 LAN MVP</text>
+<rect x="586" y="66" width="491" height="303" rx="22" fill="#2B4640" stroke="none" opacity=".38"/>
+<rect x="575" y="56" width="494" height="298" rx="22" fill="#E6F4F1" stroke="none" />
+<rect x="578" y="59" width="488" height="292" rx="20" fill="#102927" stroke="none" />
+<g transform="translate(587 68) scale(0.98)">
+<use xlink:href="#view"/>
+</g>
+<g transform="translate(614 288) scale(0.94)">
+<path d="M0 0V17L14 8Z" fill="#FFF" /><rect x="30" y="7" width="318" height="4" rx="2" fill="#7F9F9A" stroke="none" /><rect x="30" y="7" width="111" height="4" rx="2" fill="#2CE0B8" stroke="none" /><circle cx="141" cy="9" r="6" fill="#2CE0B8" /><text x="367" y="14" font-size="16" fill="#FFF" font-weight="600" text-anchor="start" font-family="Consolas, monospace">00:42</text>
+</g>
+<path d="M785 352H861L874 379H772Z" fill="#87B8AC" />
+<rect x="733" y="376" width="181" height="7" rx="3" fill="#E6F4F1" stroke="none" />
+<rect x="966" y="111" width="181" height="292" rx="28" fill="#2B4640" stroke="none" opacity=".48"/>
+<rect x="957" y="102" width="181" height="294" rx="29" fill="#E6F4F1" stroke="none" />
+<rect x="961" y="106" width="173" height="286" rx="26" fill="#132220" stroke="none" />
+<rect x="1026" y="116" width="43" height="6" rx="3" fill="#87B8AC" stroke="none" />
+<g transform="translate(978 137) scale(0.26)">
+<rect x="0" y="0" width="108" height="108" rx="24" fill="#006B59" stroke="none" /><path d="M28 30H49V78H28ZM55 30H80V56H55Z" fill="#fff" /><path d="M55 62H80V78H55Z" fill="#85E2BD" />
+</g>
+<text x="1017" y="160" font-size="23" fill="#E6F4F1" font-weight="700" text-anchor="start" >Pane</text>
+<g transform="translate(974 180) scale(0.307)">
+<use xlink:href="#view"/>
+</g>
+<text x="976" y="294" font-size="19" fill="#E6F4F1" font-weight="600" text-anchor="start" >原画</text>
+<text x="1117" y="294" font-size="16" fill="#2CE0B8" font-weight="600" text-anchor="end" font-family="Consolas, monospace">00:42</text>
+<rect x="976" y="309" width="141" height="4" rx="2" fill="#2B4640" stroke="none" />
+<rect x="976" y="309" width="49" height="4" rx="2" fill="#2CE0B8" stroke="none" />
+<circle cx="1046" cy="348" r="21" fill="#2CE0B8" />
+<path d="M1041 340v16l13-8z" fill="#132220" />
+<g transform="translate(977 337) scale(0.68)">
+<path d="M4 5v22 M27 6L8 16L27 26Z" stroke="#87B8AC" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<g transform="translate(1091 337) scale(0.68)">
+<path d="M27 5v22 M4 6L23 16L4 26Z" stroke="#87B8AC" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<circle cx="561" cy="302" r="37" fill="#183831" stroke="#229D88" stroke-width="2"/>
+<g transform="translate(540 279) scale(1.35)">
+<path d="M1 12 Q16 -1 31 12 M6 18Q16 9 26 18 M11 24Q16 19 21 24 M16 29v.2" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+</g>
+</svg>

@@ -1,0 +1,120 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 460" width="1200" height="460" role="img" aria-labelledby="title" xml:lang="zh-CN">
+<title id="title">Media3 原画随机读与原片时间轴</title>
+<defs>
+<radialGradient id="glow" cx="73%" cy="52%" r="42%"><stop stop-color="#2CE0B8" stop-opacity=".13"/><stop offset="1" stop-color="#2CE0B8" stop-opacity="0"/></radialGradient>
+<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#16766E"/><stop offset=".5" stop-color="#7CDAC0"/><stop offset=".85" stop-color="#F7E6AD"/></linearGradient>
+<linearGradient id="lake" x2="0" y2="1"><stop stop-color="#68BCAA"/><stop offset="1" stop-color="#0C3834"/></linearGradient>
+<linearGradient id="fade" x2="0" y2="1"><stop stop-color="#08231F" stop-opacity="0"/><stop offset="1" stop-color="#08231F" stop-opacity=".95"/></linearGradient>
+<clipPath id="frame"><rect width="480" height="270" rx="12"/></clipPath>
+<g id="view" clip-path="url(#frame)">
+<path fill="url(#sky)" d="M0 0H480V178H0z"/>
+<circle cx="285" cy="106" r="65" fill="#F8F4CB" opacity=".18"/>
+<circle cx="285" cy="106" r="42" fill="#FFF2CB"/>
+<path d="M0 112L34 93 61 107 126 70 202 129 228 122 259 138 318 115 344 120 382 94 420 110 480 76V174H0Z" fill="#63AE98"/>
+<path d="M0 95L33 110 67 87 136 135 169 121 215 144 283 157 312 147 362 121 384 129 435 92 480 83V179H0Z" fill="#358D7D"/>
+<path d="M0 82L49 110 88 104 130 131 151 134 174 149 238 164H0ZM480 88L410 117 378 141 331 151 300 164H480Z" fill="#165E57"/>
+<path fill="url(#lake)" d="M0 163H480V270H0Z"/>
+<path d="M151 163H298 M251 169h63 M268 176h47 M235 179h57 M272 186h25 M259 192h38 M88 182h61 M360 177h29 M134 199h82 M285 208h32" stroke="#F7F3C8" stroke-width="2" opacity=".68"/>
+<path fill="#0B4541" d="M0 134L28 151 75 162 116 167 181 172 153 175 0 181ZM480 133L442 144 421 155 361 165 480 171Z"/>
+<path fill="#0C302F" d="M0 167L45 178 108 203 138 209 204 222 287 244 480 195V270H0Z"/>
+<g transform="translate(0 177) scale(0.34)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(11 180) scale(1.06)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(22 183) scale(0.84)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(33 186) scale(0.62)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(44 189) scale(0.40)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(55 192) scale(1.12)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(66 195) scale(0.90)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(77 198) scale(0.67)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(88 201) scale(0.45)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(99 204) scale(1.17)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(110 207) scale(0.95)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(480 198) scale(0.73)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(470 200) scale(0.51)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(460 202) scale(1.23)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(450 204) scale(1.01)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(440 206) scale(0.78)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(430 208) scale(0.56)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(420 210) scale(0.34)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(410 212) scale(1.06)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(400 214) scale(0.84)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g><g transform="translate(390 216) scale(0.62)">
+<path d="M0 2V-45L-11 -16H-6L-15 -5H-8L-17 2H17L8 -5H15L6 -16H11L0 -45Z" fill="#0C302F" />
+</g>
+<path d="M167 55q7 -1 10 5q3 -7 10 -8 M192 40q5 0 8 4q2 -6 8 -6 M216 62q4 -1 6 3q2 -5 6 -5" stroke="#0E5148" fill="none" stroke-width="2"/>
+<path d="M0 185H480V270H0Z" fill="url(#fade)"/>
+</g>
+</defs>
+<rect x="1" y="1" width="1198" height="458" rx="24" fill="#0D1615" stroke="#2B4640" />
+<g font-family="Segoe UI, Arial, Microsoft YaHei, PingFang SC, sans-serif">
+<text x="48" y="52" font-size="17" fill="#2CE0B8" font-weight="600" text-anchor="start" font-family="Consolas, monospace">02  /  视频播放</text><text x="1152" y="52" font-size="16" fill="#87B8AC" font-weight="600" text-anchor="end" font-family="Consolas, monospace">PANE   /   V1</text><path d="M48 74H1152" stroke="#2B4640" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<g transform="translate(48 100) scale(0.92)">
+<use xlink:href="#view"/>
+</g>
+<g transform="translate(72 307) scale(0.9)">
+<path d="M0 0V17L14 8Z" fill="#FFF" /><rect x="30" y="7" width="318" height="4" rx="2" fill="#7F9F9A" stroke="none" /><rect x="30" y="7" width="111" height="4" rx="2" fill="#2CE0B8" stroke="none" /><circle cx="141" cy="9" r="6" fill="#2CE0B8" /><text x="367" y="14" font-size="16" fill="#FFF" font-weight="600" text-anchor="start" font-family="Consolas, monospace">00:42</text>
+</g>
+<rect x="63" y="115" width="104" height="32" rx="8" fill="#0D1615" stroke="none" opacity=".82"/>
+<text x="115" y="137" font-size="18" fill="#E6F4F1" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">Media3</text>
+<text x="533" y="136" font-size="22" fill="#E6F4F1" font-weight="650" text-anchor="start" >原画 · 按需读取</text>
+<text x="533" y="164" font-size="17" fill="#87B8AC" font-weight="500" text-anchor="start" >字节区间与文件尾部读取</text>
+<path d="M917 142h222" stroke="#2B4640" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<rect x="917" y="130" width="30" height="25" rx="4" fill="#229D88" stroke="none" />
+<rect x="1013" y="130" width="30" height="25" rx="4" fill="#229D88" stroke="none" />
+<rect x="1109" y="130" width="30" height="25" rx="4" fill="#229D88" stroke="none" />
+<path d="M929 123q50 -24 96 0m-3 -8l3 8l-9 1" stroke="#2CE0B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<text x="533" y="218" font-size="22" fill="#E6F4F1" font-weight="650" text-anchor="start" >转码 · 顺序 fMP4</text>
+<text x="533" y="246" font-size="17" fill="#87B8AC" font-weight="500" text-anchor="start" >RTX NVENC 或软件 H.264 编码</text>
+<rect x="917" y="206" width="51" height="36" rx="7" fill="#2CE0B8" stroke="none" />
+<text x="942" y="229" font-size="15" fill="#132220" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">init</text>
+<rect x="975" y="206" width="51" height="36" rx="7" fill="#183831" stroke="none" />
+<text x="1000" y="229" font-size="15" fill="#2CE0B8" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">01</text>
+<rect x="1033" y="206" width="51" height="36" rx="7" fill="#183831" stroke="none" />
+<text x="1058" y="229" font-size="15" fill="#2CE0B8" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">02</text>
+<rect x="1091" y="206" width="51" height="36" rx="7" fill="#183831" stroke="none" />
+<text x="1116" y="229" font-size="15" fill="#2CE0B8" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">03</text>
+<text x="533" y="300" font-size="22" fill="#E6F4F1" font-weight="650" text-anchor="start" >会话 HLS · 仅列就绪片段</text>
+<text x="533" y="328" font-size="17" fill="#87B8AC" font-weight="500" text-anchor="start" >清单中的每一段都可立即下载</text>
+<rect x="917" y="288" width="51" height="36" rx="7" fill="#183831" stroke="none" />
+<g transform="translate(930 293) scale(0.8)">
+<path d="M4 16l8 8L28 7" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<rect x="975" y="288" width="51" height="36" rx="7" fill="#183831" stroke="none" />
+<g transform="translate(988 293) scale(0.8)">
+<path d="M4 16l8 8L28 7" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<rect x="1033" y="288" width="51" height="36" rx="7" fill="#183831" stroke="none" />
+<g transform="translate(1046 293) scale(0.8)">
+<path d="M4 16l8 8L28 7" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<path d="M1091 306h49" stroke="#87B8AC" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-dasharray="3 6"/>
+<rect x="48" y="368" width="1104" height="64" rx="15" fill="#183831" stroke="none" />
+<text x="72" y="407" font-size="19" fill="#E6F4F1" font-weight="650" text-anchor="start" >A3   应用与系统播控</text>
+<text x="390" y="407" font-size="16" fill="#87B8AC" font-weight="600" text-anchor="end" font-family="Consolas, monospace">00:00</text>
+<rect x="414" y="397" width="627" height="6" rx="3" fill="#2B4640" stroke="none" />
+<rect x="414" y="397" width="219" height="6" rx="3" fill="#2CE0B8" stroke="none" />
+<circle cx="633" cy="400" r="10" fill="#2CE0B8" />
+<text x="1070" y="407" font-size="16" fill="#87B8AC" font-weight="600" text-anchor="start" font-family="Consolas, monospace">02:00</text>
+<rect x="598" y="366" width="70" height="23" rx="6" fill="#2CE0B8" stroke="none" />
+<text x="633" y="383" font-size="15" fill="#132220" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">00:42</text>
+</g>
+</svg>

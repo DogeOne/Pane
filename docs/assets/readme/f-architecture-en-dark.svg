@@ -1,0 +1,51 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-labelledby="title" xml:lang="en">
+<title id="title">Windows and Android communicate directly over the offline LAN</title>
+<defs>
+<radialGradient id="glow" cx="73%" cy="52%" r="42%"><stop stop-color="#2CE0B8" stop-opacity=".13"/><stop offset="1" stop-color="#2CE0B8" stop-opacity="0"/></radialGradient>
+</defs>
+<rect x="1" y="1" width="1198" height="398" rx="24" fill="#0D1615" stroke="#2B4640" />
+<g font-family="Segoe UI, Arial, Microsoft YaHei, PingFang SC, sans-serif">
+<text x="48" y="52" font-size="17" fill="#2CE0B8" font-weight="600" text-anchor="start" font-family="Consolas, monospace">03  /  OFFLINE LAN</text><text x="1152" y="52" font-size="16" fill="#87B8AC" font-weight="600" text-anchor="end" font-family="Consolas, monospace">PANE   /   V1</text><path d="M48 74H1152" stroke="#2B4640" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<rect x="48" y="100" width="372" height="268" rx="20" fill="#132220" stroke="#2B4640" />
+<rect x="780" y="100" width="372" height="268" rx="20" fill="#132220" stroke="#2B4640" />
+<g transform="translate(78 120) scale(1)">
+<path d="M2 3h30v19H2z M17 22v6 M9 28h16" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="128" y="144" font-size="25" fill="#E6F4F1" font-weight="650" text-anchor="start" >Windows  /  paned</text>
+<g transform="translate(808 118) scale(1)">
+<path d="M9 1h14q3 0 3 3v25q0 3-3 3H9q-3 0-3-3V4q0-3 3-3 M14 5h4 M14 28h4" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="855" y="144" font-size="25" fill="#E6F4F1" font-weight="650" text-anchor="start" >Android</text>
+<rect x="64" y="164" width="340" height="85" rx="12" fill="#1B302B" stroke="none" />
+<g transform="translate(80 188) scale(1.05)">
+<path d="M3 7l10 9L3 25M16 25H30" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="134" y="199" font-size="21" fill="#E6F4F1" font-weight="650" text-anchor="start" >Pairing</text>
+<text x="134" y="227" font-size="17" fill="#87B8AC" font-weight="500" text-anchor="start" >QR via local panectl</text>
+<rect x="64" y="266" width="340" height="85" rx="12" fill="#1B302B" stroke="none" />
+<g transform="translate(80 290) scale(1.05)">
+<path d="M2 6H13L17 10H30V28H2Z M2 14H30" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="134" y="301" font-size="21" fill="#E6F4F1" font-weight="650" text-anchor="start" >Business API</text>
+<text x="134" y="329" font-size="17" fill="#87B8AC" font-weight="500" text-anchor="start" >Grant checks and media</text>
+<rect x="796" y="164" width="340" height="85" rx="12" fill="#1B302B" stroke="none" />
+<g transform="translate(812 188) scale(1.05)">
+<path d="M3 10V3H10 M22 3H29V10 M29 22V29H22 M10 29H3V22 M3 16H29" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="866" y="199" font-size="21" fill="#E6F4F1" font-weight="650" text-anchor="start" >Pane</text>
+<text x="866" y="227" font-size="17" fill="#87B8AC" font-weight="500" text-anchor="start" >Scan and compare codes</text>
+<rect x="796" y="266" width="340" height="85" rx="12" fill="#1B302B" stroke="none" />
+<g transform="translate(812 290) scale(1.05)">
+<path d="M7 3L28 16L7 29Z" stroke="#2CE0B8" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+</g>
+<text x="866" y="301" font-size="21" fill="#E6F4F1" font-weight="650" text-anchor="start" >Media3</text>
+<text x="866" y="329" font-size="17" fill="#87B8AC" font-weight="500" text-anchor="start" >Play and seek</text>
+<text x="600" y="127" font-size="19" fill="#87B8AC" font-weight="600" text-anchor="middle" >mDNS or manual IP</text>
+<text x="600" y="183" font-size="21" fill="#2CE0B8" font-weight="650" text-anchor="middle" >Pinned TLS</text>
+<text x="600" y="286" font-size="21" fill="#2CE0B8" font-weight="650" text-anchor="middle" >mTLS  /  HTTP/2</text>
+<path d="M434 206H766M444 199l-10 7 10 7M756 199l10 7-10 7" stroke="#229D88" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<text x="600" y="235" font-size="17" fill="#87B8AC" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">TCP 44772</text>
+<path d="M434 308H766M444 301l-10 7 10 7M756 301l10 7-10 7" stroke="#229D88" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<text x="600" y="337" font-size="17" fill="#87B8AC" font-weight="600" text-anchor="middle" font-family="Consolas, monospace">TCP 44771</text>
+</g>
+</svg>
