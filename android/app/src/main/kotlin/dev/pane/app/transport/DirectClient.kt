@@ -1,0 +1,184 @@
+package dev.pane.app.transport
+
+import com.google.gson.JsonElement
+import dev.pane.app.lan.Endpoint
+import dev.pane.app.netguard.DirectPathGuard
+import dev.pane.app.netguard.VerifiedPath
+import dev.pane.app.protocol.Wire
+import dev.pane.app.security.DeviceIdentity
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.Closeable
+import java.io.IOException
+import java.net.*
+import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.SocketFactory
+import javax.net.ssl.SSLPeerUnverifiedException
+import java.security.cert.X509Certificate
+
+class Reply internal constructor(val status: Int, val body: JsonElement?, val headers: Headers, val epoch: Long?)
+
+/** One trust anchor, endpoint and connection pool per client. No proxy, redirects, DNS or silent retries. */
+internal class DirectClient(
+    private val guard: DirectPathGuard, identity: DeviceIdentity, pin: String,
+    private val onEpochChanged: (Long) -> Unit = {}
+) : Closeable {
+    private val closed = AtomicBoolean()
+    private val trust = HostTrust(pin)
+    private val peer = guard.peer
+    private val epochs = WeakHashMap<Connection, Long>()
+    private class Exchange(val verified: VerifiedPath) {
+        var connection: Connection? = null
+    }
+    private val sockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val base = HttpUrl.Builder().scheme("https").host(checkNotNull(peer.address.hostAddress)).port(peer.port).build()
+
+    private fun checkPath(expected: VerifiedPath? = null): VerifiedPath {
+        if (closed.get()) throw IOException("Client closed")
+        return guard.requirePath(expected)
+    }
+
+    // Intercept creation before connect and keep raw sockets reachable even during handshakes.
+    private val socketFactory = object : SocketFactory() {
+        override fun createSocket(): Socket {
+            val verified = checkPath()
+            val socket = object : Socket(Proxy.NO_PROXY) {
+                override fun connect(endpoint: SocketAddress, timeout: Int) {
+                    checkPath(verified)
+                    if (endpoint != InetSocketAddress(peer.address, peer.port)) throw IOException("Endpoint mismatch")
+                    bind(InetSocketAddress(verified.local, 0))
+                    super.connect(endpoint, timeout)
+                    checkPath(verified)
+                }
+                override fun close() {
+                    sockets.remove(this)
+                    super.close()
+                }
+            }
+            sockets.add(socket)
+            try { checkPath(verified) } catch (e: IOException) { socket.close(); throw e }
+            return socket
+        }
+        override fun createSocket(host: String, port: Int): Socket = throw IOException()
+        override fun createSocket(host: InetAddress, port: Int): Socket = throw IOException()
+        override fun createSocket(host: String, port: Int, local: InetAddress, p: Int): Socket = throw IOException()
+        override fun createSocket(host: InetAddress, port: Int, local: InetAddress, p: Int): Socket = throw IOException()
+    }
+
+    private val http = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .dns { host -> if (host == base.host) listOf(peer.address) else throw UnknownHostException() }
+        .socketFactory(socketFactory)
+        .sslSocketFactory(tls(identity, trust).socketFactory, trust)
+        .hostnameVerifier { _, session ->
+            // Numeric hints change. The QR's full leaf SPKI is the sole host identity.
+            (session.peerCertificates.firstOrNull() as? X509Certificate)?.let(trust::matches) == true
+        }
+        .connectionSpecs(listOf(ConnectionSpec.Builder(ConnectionSpec.RESTRICTED_TLS).tlsVersions(TlsVersion.TLS_1_3).build()))
+        // OkHttp requires HTTP_1_1 in an HTTPS protocol list. Reject before writing any HTTP request.
+        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
+        .readTimeout(2, TimeUnit.MINUTES)
+        .addNetworkInterceptor { chain ->
+            val connection = chain.connection() ?: throw IOException("Missing connection")
+            val socket = connection.socket()
+            val handshake = connection.handshake()
+            if (connection.protocol() != Protocol.HTTP_2 || handshake?.tlsVersion != TlsVersion.TLS_1_3 ||
+                handshake.localCertificates.isEmpty() || connection.route().proxy.type() != Proxy.Type.DIRECT) {
+                socket.close()
+                throw SSLPeerUnverifiedException("TLS 1.3, HTTP/2 and client authentication required")
+            }
+            val request = chain.request()
+            val exchange = request.tag(Exchange::class.java) ?: throw IOException("Missing path authorization")
+            val verified = checkPath(exchange.verified)
+            exchange.connection = connection
+            if (socket.localAddress != verified.local || socket.inetAddress != peer.address || socket.port != peer.port) {
+                socket.close()
+                throw IOException("Unverified socket route")
+            }
+            val observed = Endpoint(socket.localAddress, socket.localPort)
+            val response = chain.proceed(request.newBuilder()
+                .header("Pane-Client-Endpoint", observed.authority())
+                .header("Pane-Server-Endpoint", Endpoint(socket.inetAddress, socket.port).authority())
+                .header("Pane-LAN-Permission", verified.grant.header)
+                .header("Pane-Direct-Evidence", verified.evidence)
+                .build())
+            try {
+                checkPath(verified)
+                observeEpoch(connection, response.headers)
+                response
+            } catch (e: Exception) { response.close(); throw e }
+        }.build()
+
+    private val subscription = guard.onPause { cancel() }
+
+    @Synchronized private fun observeEpoch(connection: Connection, headers: Headers) {
+        val current = epoch(headers) ?: return
+        val prior = epochs[connection]
+        if (prior != null && current < prior) throw IOException("Stale media epoch")
+        if (prior != current) {
+            epochs[connection] = current
+            onEpochChanged(current)
+        }
+    }
+
+    private fun epoch(headers: Headers): Long? {
+        val entries = headers.values("Pane-Media-Cache-Epoch")
+        if (entries.isEmpty()) return null
+        return entries.singleOrNull()?.takeIf { it.matches(Regex("0|[1-9][0-9]{0,18}")) }?.toLongOrNull()
+            ?: throw IOException("Invalid media epoch")
+    }
+
+    fun execute(method: String, path: String, body: JsonElement?, headers: Headers = Headers.EMPTY): Reply {
+        val verified = checkPath()
+        val payload = body?.let(Wire::canonical)
+        require((payload?.size ?: 0) <= if (path == "/v1/files/upload/chunk") 1500 * 1024 else 65536)
+        val url = base.newBuilder().encodedPath(path).build()
+        val exchange = Exchange(verified)
+        val call = http.newCall(Request.Builder().url(url).headers(headers)
+            .tag(Exchange::class.java, exchange)
+            .method(method, payload?.toRequestBody("application/json".toMediaType())).build())
+        try {
+            call.execute().use { response ->
+                checkPath(verified)
+                val limit = if (path.startsWith("/v1/media/") || path == "/v1/files/download/chunk") 32L shl 20 else 2L shl 20
+                val source = response.body.source()
+                if (response.body.contentLength() > limit || source.request(limit + 1)) throw IOException("Response too large")
+                val value = if (response.code == 204) null else {
+                    try { Wire.parse(source.readByteArray()) }
+                    catch (_: IllegalArgumentException) { throw IOException("Invalid response JSON") }
+                }
+                checkPath(verified)
+                val received = epoch(response.headers)
+                // An HTTP/2 stream may finish after a newer epoch on another stream.
+                synchronized(this) {
+                    if (received != null && epochs[exchange.connection] != received) throw IOException("Stale media epoch")
+                    return Reply(response.code, value, response.headers, received)
+                }
+            }
+        } catch (e: IOException) {
+            if (trust.changed) {
+                close()
+                throw HostKeyChangedException()
+            }
+            throw e
+        }
+    }
+
+    private fun cancel() {
+        sockets.forEach { runCatching { it.close() } }
+        http.dispatcher.cancelAll()
+        http.connectionPool.evictAll()
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            subscription.close()
+            cancel()
+        }
+    }
+}

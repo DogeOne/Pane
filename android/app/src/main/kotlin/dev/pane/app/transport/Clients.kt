@@ -1,0 +1,103 @@
+package dev.pane.app.transport
+
+import com.google.gson.JsonObject
+import com.google.gson.JsonPrimitive
+import dev.pane.app.auth.*
+import dev.pane.app.auth.Target
+import dev.pane.app.data.PaneRepository
+import dev.pane.app.netguard.DirectPathGuard
+import dev.pane.app.protocol.*
+import dev.pane.app.security.DeviceIdentity
+import okhttp3.Headers
+import java.io.Closeable
+import java.util.UUID
+
+/** One QR invitation per client. Only the verified, matching PC response can reach the store. */
+class PairingClient internal constructor(
+    private val phone: DeviceIdentity,
+    private val guard: DirectPathGuard,
+    invite: JsonObject,
+    private val save: (String, String, String, String, ByteArray) -> Unit
+) : Closeable {
+    constructor(repository: PaneRepository, guard: DirectPathGuard, invite: JsonObject) :
+        this(repository.identity, guard, invite, repository.enrollment())
+
+    private val exchange = PairingExchange(invite, phone)
+    private val client = DirectClient(guard, phone, exchange.pin)
+    private var started = false
+
+    @Synchronized fun pair(displayName: String, displaySas: (String) -> Unit) {
+        check(!started)
+        started = true
+        val headers = Headers.Builder().add("Pane-Phone-Id", phone.id)
+            .add("Pane-Phone-Nonce", exchange.phoneNonce).build()
+        val (challenge, reply) = post("/pair/challenge", exchange.invite, headers)
+        val signature = reply.values("Pane-Host-Signature").single()
+        val response = exchange.respond(challenge, signature)
+        displaySas(exchange.sas)
+        val (confirmation, _) = post("/pair/response", response, Headers.Builder().build())
+        exchange.finish(confirmation) { host, secret ->
+            save(host, displayName, exchange.pin, guard.peer.authority(), secret)
+        }
+    }
+
+    private fun post(path: String, value: JsonObject, headers: Headers): Pair<JsonObject, Headers> {
+        val request = UUID.randomUUID().toString()
+        val envelope = JsonObject().apply {
+            addProperty("version", 1)
+            addProperty("messageId", UUID.randomUUID().toString())
+            addProperty("requestId", request)
+            addProperty("lane", "control")
+            add("payload", value)
+        }
+        val reply = client.execute("POST", path, envelope, headers)
+        require(reply.status == 200)
+        val message = requireNotNull(reply.body).asJsonObject
+        message.exactly("version", "messageId", "requestId", "lane", "payload")
+        require(message["version"] == JsonPrimitive(1) && message.string("messageId").matches(deviceIdFormat))
+        require(message.string("lane") == "control" && message.string("requestId") == request)
+        return message.getAsJsonObject("payload") to reply.headers
+    }
+
+    override fun close() = client.close()
+}
+
+class BusinessClient private constructor(
+    private val hostId: String, private val client: DirectClient, private val detach: () -> Unit
+) : Closeable {
+    companion object {
+        fun connect(
+            repository: PaneRepository, host: String, guard: DirectPathGuard, invalidateCache: (Long) -> Unit
+        ): BusinessClient = repository.track(host) { pin, detach ->
+            BusinessClient(host, DirectClient(guard, repository.identity, pin, invalidateCache), detach)
+        }
+    }
+
+    fun diagnostics() = client.execute("GET", "/v1/diagnostics", null)
+    fun shares() = client.execute("GET", "/v1/shares", null)
+    fun post(route: String, value: JsonObject): Reply {
+        require(route in setOf("files/browse", "files/search", "files/stat", "files/organize",
+            "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/download/chunk",
+            "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
+            "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
+            "events/catch-up"))
+        return client.execute("POST", "/v1/$route", value)
+    }
+
+    fun deleteTarget(envelope: JsonObject): Target {
+        val payload = envelope.getAsJsonObject("payload")
+        require(payload.string("kind") == "recoverable_delete")
+        return Target(OperationType.DELETE_FILE, hostId, Wire.canonical(payload).sha256().hex())
+    }
+
+    fun recycle(envelope: JsonObject, gate: AuthGate, token: OperationAuthToken): Reply {
+        val snapshot = envelope.deepCopy()
+        check(gate.consume(token, deleteTarget(snapshot)))
+        return client.execute("POST", "/v1/files/recycle", snapshot)
+    }
+
+    override fun close() {
+        client.close()
+        detach()
+    }
+}
