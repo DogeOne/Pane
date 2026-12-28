@@ -161,6 +161,7 @@ func (b *orcaBridge) send(ctx context.Context, device string, q SendRequest, bod
 		view := b.view(ctx)
 		for _, updated := range mapAgents(b.list(ctx), slices.Clone(view.workspaces)) {
 			if updated.SessionID == s.SessionID {
+				updated.keepSelection(s)
 				s = updated
 				break
 			}

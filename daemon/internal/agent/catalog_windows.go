@@ -64,7 +64,8 @@ func validCreate(q CreateRequest) bool {
 		return false
 	}
 	if q.Source == "orca" {
-		return !strings.ContainsRune(q.Prompt, 0) && (q.Model != "" || q.Effort == "")
+		// Orca's launch command cannot override the configured permissions.
+		return q.PermissionMode == "" && !strings.ContainsRune(q.Prompt, 0) && (q.Model != "" || q.Effort == "")
 	}
 	if q.Source != "" && q.Source != "direct" {
 		return false

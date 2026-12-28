@@ -179,6 +179,66 @@ func TestOrcaBridge(t *testing.T) {
 	}
 }
 
+func TestOrcaSelectionSurvivesRefresh(t *testing.T) {
+	var lists atomic.Int32
+	run := func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		switch strings.Join(args[:2], " ") {
+		case "agent installed":
+			return []byte(`{"ok":true,"result":{"agents":[{"id":"codex"}]}}`), nil
+		case "agent launch":
+			return []byte(`{"ok":true,"result":{"orcaSessionId":"selected"}}`), nil
+		case "agent list":
+			n := lists.Add(1)
+			if n == 1 {
+				return []byte(`{"ok":true,"result":{"agents":[]}}`), nil
+			}
+			row := object{"orcaSessionId": "selected", "agent": "codex", "kind": "chat", "title": "Updated"}
+			if n == 4 {
+				row["model"] = "changed"
+			}
+			if n == 5 {
+				row["effort"] = "low"
+			}
+			return json.Marshal(object{"ok": true, "result": object{"agents": []object{row, {"orcaSessionId": "other", "agent": "codex", "kind": "chat"}}}})
+		default:
+			return []byte(`{"ok":true,"result":{}}`), nil
+		}
+	}
+	m := NewManager(Options{DataDir: t.TempDir(), OrcaRunner: run, Discover: func() []AgentSession { return nil }})
+	defer m.Close()
+	ctx := t.Context()
+	q := CreateRequest{Source: "orca", Provider: Codex, CWD: t.TempDir(), Model: "example", Effort: "high", IdempotencyKey: "launch"}
+	s, err := m.Create(ctx, "phone", q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh := func(model, effort string) {
+		// Expire both timestamps so view waits for the new inventory.
+		m.orca.mu.Lock()
+		m.orca.next, m.orca.check = time.Time{}, time.Time{}
+		m.orca.mu.Unlock()
+		view := m.orca.view(ctx)
+		if len(view.sessions) != 2 {
+			t.Fatal(view.sessions)
+		}
+		got, other := view.sessions[0], view.sessions[1]
+		if got.SessionID != s.SessionID || got.Title != "Updated" || got.Model != model || got.Effort != effort || other.Model != "" || other.Effort != "" {
+			t.Fatal(view.sessions)
+		}
+	}
+	send := func(key, model, effort string) {
+		got, err := m.Send(ctx, "phone", SendRequest{SessionID: s.SessionID, Message: "test", IdempotencyKey: key})
+		if err != nil || got.Model != model || got.Effort != effort {
+			t.Fatal(got, err)
+		}
+	}
+	refresh("example", "high")
+	send("send", "example", "high")
+	refresh("changed", "high")
+	send("send2", "changed", "low")
+	refresh("changed", "low")
+}
+
 func TestOrcaUnavailable(t *testing.T) {
 	var n atomic.Int32
 	m := NewManager(Options{OrcaRunner: func(context.Context, string, ...string) ([]byte, error) { n.Add(1); return nil, io.EOF }, Discover: func() []AgentSession { return nil }})

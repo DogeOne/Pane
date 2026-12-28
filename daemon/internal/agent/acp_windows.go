@@ -8,12 +8,40 @@ import (
 	"pane/daemon/internal/events"
 )
 
-func (r *rpc) newSession(cwd string) string {
+// Antigravity 1.6.4 returns the complete selection after each change.
+// Set the model first because it determines the available thought levels.
+func (r *rpc) newSession(q AgentSession) (string, int) {
 	var v struct{ SessionID string }
-	if !r.call(2, "session/new", object{"cwd": cwd, "mcpServers": []any{}}, &v) {
-		return ""
+	id := 2
+	if !r.call(id, "session/new", object{"cwd": q.CWD, "mcpServers": []any{}}, &v) || v.SessionID == "" || len(v.SessionID) > 512 {
+		return "", id
 	}
-	return v.SessionID
+	for _, option := range []struct{ key, value string }{{"model", q.Model}, {"thought_level", q.Effort}} {
+		if option.value == "" {
+			continue
+		}
+		id++
+		var result struct {
+			ConfigOptions []struct{ ID, CurrentValue string }
+		}
+		params := object{"sessionId": v.SessionID, "configId": option.key, "value": option.value}
+		if !r.call(id, "session/set_config_option", params, &result) {
+			return "", id
+		}
+		var model, effort string
+		for _, selected := range result.ConfigOptions {
+			switch selected.ID {
+			case "model":
+				model = selected.CurrentValue
+			case "thought_level":
+				effort = selected.CurrentValue
+			}
+		}
+		if q.Model != "" && model != q.Model || option.key == "thought_level" && effort != q.Effort {
+			return "", id
+		}
+	}
+	return v.SessionID, id
 }
 
 func (s *managed) prompt(text string) object {

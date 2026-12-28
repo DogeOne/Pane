@@ -329,14 +329,17 @@ func (m *Manager) start(ctx context.Context, q AgentSession, prior *managed, pro
 		return result, ErrUnavailable
 	}
 	var remote string
+	requestID := 2
 	if q.Provider == Codex {
 		var saved string
-		if prior != nil {
+		// Codex does not create a resumable rollout until the first turn.
+		// Never substitute a new thread for one with an existing transcript.
+		if prior != nil && len(prior.messages) > 0 {
 			saved = prior.remote
 		}
 		remote = r.startThread(q, saved)
 	} else {
-		remote = r.newSession(cwd)
+		remote, requestID = r.newSession(q)
 	}
 	if remote == "" || len(remote) > 512 || !timeout.Stop() || !stop() || ctx.Err() != nil || life.Err() != nil {
 		return result, ErrUnavailable
@@ -344,7 +347,7 @@ func (m *Manager) start(ctx context.Context, q AgentSession, prior *managed, pro
 	now := time.Now().UTC()
 	q.Writable, q.Resumable, q.Status = true, false, "idle"
 	s := &managed{AgentSession: q,
-		ctx: life, cancel: cancel, instance: crypto.Nonce(), remote: remote, requestID: 2, out: make(chan object, 32), deadline: now.Add(idleLimit)}
+		ctx: life, cancel: cancel, instance: crypto.Nonce(), remote: remote, requestID: requestID, out: make(chan object, 32), deadline: now.Add(idleLimit)}
 	if prior != nil {
 		s.messages, s.bytes = slices.Clone(prior.messages), prior.bytes
 	}
@@ -353,7 +356,8 @@ func (m *Manager) start(ctx context.Context, q AgentSession, prior *managed, pro
 			return result, err
 		}
 	}
-	if prior == nil && m.history.save(s.snapshot()) != nil {
+	// Commit a replacement thread ID before the writer can send its first turn.
+	if (prior == nil || prior.remote != remote) && m.history.save(s.snapshot()) != nil {
 		return result, ErrUnavailable
 	}
 	m.mu.Lock()

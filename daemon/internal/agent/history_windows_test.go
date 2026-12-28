@@ -54,6 +54,51 @@ func TestHistoryRetentionAndLinkedWorktree(t *testing.T) {
 	}
 }
 
+func TestFirstSendAfterEmptyCodexRestart(t *testing.T) {
+	dir := t.TempDir()
+	ch := make(chan events.Event, 2)
+	open := func(mode string) *Manager {
+		m := NewManager(Options{DataDir: dir, Command: func(string) *exec.Cmd { return peer.Command(mode) }, OnEvent: func(e events.Event) { ch <- e }})
+		t.Cleanup(m.Close)
+		return m
+	}
+	m := open("empty")
+	s, err := m.Create(t.Context(), "phone", CreateRequest{Provider: Codex, CWD: t.TempDir(), IdempotencyKey: "empty"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+
+	// The peer rejects resume for the draft ID just as Codex does before
+	// the first turn has materialized a rollout.
+	m = open("first-turn")
+	prior := m.sessions[s.SessionID]
+	if prior == nil || !prior.Resumable || prior.remote != "unmaterialized" || len(prior.messages) != 0 {
+		t.Fatal("missing empty session")
+	}
+	stale := prior.snapshot()
+	q := SendRequest{SessionID: s.SessionID, Message: "first", IdempotencyKey: "send"}
+	sent, err := m.Send(t.Context(), "phone", q)
+	if err != nil || sent.SessionID != s.SessionID || !sent.Writable {
+		t.Fatal(sent, err)
+	}
+	nextEvent(t, ch, TurnCompleted)
+	if err = m.history.save(stale); err != nil {
+		t.Fatal(err)
+	}
+	var saved snapshot
+	var raw []byte
+	if err = m.history.db.QueryRow("SELECT snapshot FROM sessions WHERE session_id=?", s.SessionID).Scan(&raw); err != nil || json.Unmarshal(raw, &saved) != nil || saved.RemoteThreadID != "thread" {
+		t.Fatal("replacement thread not durable", saved, err)
+	}
+	m.Close()
+	m = open("codex")
+	after, err := m.Session(s.SessionID)
+	if err != nil || !after.Session.Resumable || len(after.Messages) != 2 || after.Messages[0].Text != "first" || m.sessions[s.SessionID].remote != "thread" {
+		t.Fatal(after, err)
+	}
+}
+
 func TestPersistentCodex(t *testing.T) {
 	ctx := t.Context()
 	root, dir := t.TempDir(), t.TempDir()

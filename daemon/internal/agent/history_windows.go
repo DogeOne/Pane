@@ -92,7 +92,11 @@ func (h *history) save(v snapshot) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec("INSERT OR REPLACE INTO sessions VALUES(?,?,?)", v.Session.SessionID, v.Session.UpdatedAt.UnixNano(), raw); err != nil {
+	// A coalesced flush of a stopped session can race the first send that
+	// replaces an empty thread. Never overwrite a newer snapshot.
+	if _, err = tx.Exec(`INSERT INTO sessions VALUES(?,?,?)
+		ON CONFLICT(session_id) DO UPDATE SET updated=excluded.updated, snapshot=excluded.snapshot
+		WHERE excluded.updated >= sessions.updated`, v.Session.SessionID, v.Session.UpdatedAt.UnixNano(), raw); err != nil {
 		return err
 	}
 	if _, err = tx.Exec("DELETE FROM sessions WHERE session_id IN (SELECT session_id FROM sessions ORDER BY updated DESC LIMIT -1 OFFSET ?)", historyLimit); err != nil {

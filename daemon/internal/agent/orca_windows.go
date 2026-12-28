@@ -228,6 +228,17 @@ func (b *orcaBridge) refresh() {
 		v = orcaView{}
 	}
 	b.mu.Lock()
+	// agent list can omit both launch settings. Merge at publication so a
+	// launch or send that completed during the fetch is also considered.
+	if len(v.sessions) > 0 {
+		known := make(map[string]AgentSession, len(b.cached.sessions))
+		for _, old := range b.cached.sessions {
+			known[old.SessionID] = old
+		}
+		for i := range v.sessions {
+			v.sessions[i].keepSelection(known[v.sessions[i].SessionID])
+		}
+	}
 	if !models && v.available && len(b.cached.providers) > 0 {
 		// A model worker may have published while list was in flight.
 		v.providers = b.cached.providers
@@ -268,6 +279,11 @@ func (b *orcaBridge) refresh() {
 		}
 		wg.Wait()
 	}
+}
+
+func (s *AgentSession) keepSelection(previous AgentSession) {
+	s.Model = first(s.Model, previous.Model)
+	s.Effort = first(s.Effort, previous.Effort)
 }
 
 type orcaTime struct{ time.Time }

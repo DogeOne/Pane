@@ -36,6 +36,28 @@ func nextEvent(t *testing.T, ch <-chan events.Event, typ string) events.Event {
 	return events.Event{}
 }
 
+func TestAntigravitySelectionBeforePrompt(t *testing.T) {
+	for _, mode := range []string{"acp-config", "acp-reject", "acp-mismatch"} {
+		t.Run(mode, func(t *testing.T) {
+			ch := make(chan events.Event, 4)
+			m := NewManager(Options{DataDir: t.TempDir(), Command: func(string) *exec.Cmd { return peer.Command(mode) }, OnEvent: func(e events.Event) { ch <- e }})
+			defer m.Close()
+			q := CreateRequest{Provider: Antigravity, Source: "direct", CWD: t.TempDir(), Model: "gemini-4-carbon", Effort: "low", Prompt: "first", IdempotencyKey: "create"}
+			s, err := m.Create(t.Context(), "phone", q)
+			if mode != "acp-config" {
+				if !errors.Is(err, ErrUnavailable) || len(m.sessions) != 0 || len(ch) != 0 {
+					t.Fatal("unconfirmed selection accepted", s, err)
+				}
+				return
+			}
+			if err != nil || s.Model != q.Model || s.Effort != q.Effort {
+				t.Fatal(s, err)
+			}
+			nextEvent(t, ch, TurnCompleted)
+		})
+	}
+}
+
 func TestManagedStdio(t *testing.T) {
 	for _, provider := range []string{Codex, Antigravity} {
 		t.Run(provider, func(t *testing.T) {

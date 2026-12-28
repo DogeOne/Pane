@@ -95,9 +95,9 @@ func TestExpiredAgentApprovalHTTP2(t *testing.T) {
 
 func agentCenter(t *testing.T, provider string) {
 	root, private := t.TempDir(), t.TempDir()
-	var launches atomic.Int32
+	var launches, orcaCalls atomic.Int32
 	s, err := Start(Config{DataDir: private, PairAddr: "127.0.0.1:0", MTLSAddr: "127.0.0.1:0", DisableMDNS: true,
-		OrcaRunner:  func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF },
+		OrcaRunner:  func(context.Context, string, ...string) ([]byte, error) { orcaCalls.Add(1); return nil, io.EOF },
 		AgentRunner: func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF },
 		AgentCommand: func(p string) *exec.Cmd {
 			launches.Add(1)
@@ -126,6 +126,14 @@ func agentCenter(t *testing.T, provider string) {
 	phone, pin := pair("phone")
 	tablet, _ := pair("tablet")
 	p := connect(t, s.businessListener, phone, pin)
+
+	for _, mode := range []string{"read-only", "on-request", "workspace-write"} {
+		q := agent.CreateRequest{Source: "orca", Provider: provider, CWD: root, Prompt: "start", PermissionMode: mode, IdempotencyKey: mode}
+		p.raw("POST", "agents/session/create", q, nil, 400)
+	}
+	if orcaCalls.Load() != 0 || launches.Load() != 0 {
+		t.Fatal("unavailable permission override reached a provider")
+	}
 
 	// Direct reconnects must not depend on a preceding overview refresh.
 	if provider == agent.Antigravity {
