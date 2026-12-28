@@ -307,4 +307,24 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- **P6 公网直连与发布**：留待 P5 完成后展开（原生 IPv6 / 组网优先直连 + 可选极简信令 WebRTC P2P 打洞、换网/故障恢复、Release APK + Windows 安装包）。
+### P6 外网直连（IPv6 / 公网 IPv4 / DDNS / 组网双通道自动切换）
+
+- [ ] **T24｜电脑端外网直连引擎（opt-in WAN mTLS 校验、公网 IPv6/组网地址自动探测、自定义 DDNS/端口配置、`panectl wan` 与桌面端外网面板）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 配对端口（`44772`）保持严格仅局域网访问；业务 mTLS 端口（`44771`）新增显式开启（默认关闭）的外网直连策略（持久化于 `host.db`），支持三类经双向 TLS 1.3 公钥指纹验证的远程路径：**原生公网 IPv6 直连（`ipv6_direct`）**、**公网 IPv4 / 端口映射直连（`ipv4_direct`）**、以及独立开关控制的**私有组网直连（`overlay_direct`，如 Tailscale / ZeroTier / WireGuard）**。
+    - 自动探测本机物理网卡的全局公网 IPv6 地址与组网 IP、支持配置自定义外网地址/DDNS（`host:port`），在认证后的 `/v1/diagnostics` 附带 `remoteAccess` 供手机端在家连通时自动记忆最新外网地址；提供 Windows 防火墙入站检测与一键复制放行命令（只读探测、绝不静默提权）。
+    - 在 `pane-desktop.exe` 新增中/英双语「外网直连 / Remote」设置区（开启开关、组网开关、自定义 DDNS/地址、探测到的 IPv6/组网地址一键复制、防火墙状态提示）与 `panectl wan status|enable|disable|set` 命令。零新增 Go 依赖。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/netguard/... ./internal/store/... ./internal/server/... ./internal/admin/... ./internal/desktop/... ./cmd/panectl/..."`
+
+- [ ] **T25｜手机端外网直连与双通道无缝切换（自动学习 PC 外网地址、LAN→WAN 自动回退、5G/外网 Wi-Fi 直连守卫、自定义 DDNS 与路径诊断标识）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 保持配对与 mDNS 严格仅局域网（`Endpoint.parse` 不变）；新增 `RemoteEndpoint`（支持 `[IPv6]:port`、`IPv4:port`、`域名/DDNS:port`）与按设备 `SharedPreferences` 持久化的外网地址缓存（在家连上电脑时自动从 `/v1/diagnostics` 同步保存 PC 最新的公网 IPv6、自定义 DDNS 和组网地址，也支持在手机端手动编辑外网地址）。
+    - 扩展 `AndroidPathMonitor` / `DirectPathGuard` 支持 `PathMode`（`LAN` 严格物理网卡绑定不变；`WAN` 支持 5G/4G 移动数据与外部 Wi-Fi 直连且仍强制拒绝 Captive Portal、`OVERLAY` 允许系统 VPN/组网隧道直连），全程保持固定证书 TLS 1.3 + 双向客户端证书与撤权即断。
+    - 实现 **LAN → WAN 自动双通道选路与换网重连**：Wi-Fi 下优先直连局域网，若切至 5G/4G 流量或局域网不可达则自动按序尝试已同步/配置的外网地址（IPv6 → 自定义/IPv4 → 组网），界面顶部清晰显示当前通道类型（局域网 / IPv6 外网 / IPv4 外网 / 组网直连）与 RTT，双语全覆盖，零新增外部依赖与 Room 架构变更。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
+
+- **P6.5（可选后续）**：若后续仍需应对“无 IPv6 + 无公网 IPv4 + 无组网”的双重对称 NAT 场景，可再补充轻量自托管信令中继 `pane-signal` + WebRTC P2P 打洞；Release 签名 APK 与 Windows 安装包亦归入发布收尾阶段。
