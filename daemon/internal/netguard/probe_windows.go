@@ -18,10 +18,11 @@ import (
 type WindowsProbe struct {
 	Unredirected func(local, target netip.Addr) bool
 	// InboundLAN applies inbound same-subnet TCP listener semantics: outbound
-	// HTTP client proxy settings (WinINET/WinHTTP/HTTP_PROXY/NO_PROXY) cannot
-	// intercept an inbound TCP listener. Active TUN/Wintun/VPN adapters,
-	// off-link or non-hardware routes, detected WFP redirect filters, and
-	// socket 4-tuple mismatches still fail closed.
+	// HTTP client proxies, unrelated TUN/VPN adapters used for internet egress,
+	// and global outbound WFP connect-redirect filters cannot intercept an
+	// inbound accepted TCP socket on a hardware LAN listener. A virtual/TUN/VPN
+	// selected route to target, off-link or off-subnet peer, non-hardware
+	// interface, or Winsock 4-tuple mismatch still fails closed.
 	InboundLAN bool
 }
 
@@ -101,7 +102,18 @@ func virtual(name string) bool {
 	return false
 }
 
-func inspectAdapters(local, target netip.Addr) (o Observation) {
+func adapterIsVirtual(name, desc string, ifType, tunnelType uint32) bool {
+	return virtual(name) || virtual(desc) ||
+		ifType == windows.IF_TYPE_TUNNEL || ifType == windows.IF_TYPE_PPP || tunnelType != 0
+}
+
+func adapterIsHardwareLAN(flags uint8, operStatus, ifType uint32) bool {
+	const hardwareInterface = 1
+	return flags&hardwareInterface != 0 && operStatus == windows.IfOperStatusUp &&
+		(ifType == windows.IF_TYPE_ETHERNET_CSMACD || ifType == windows.IF_TYPE_IEEE80211)
+}
+
+func inspectAdapters(local, target netip.Addr, inboundLAN bool) (o Observation) {
 	index, found := bestInterface(target)
 	adapters, err := net.Interfaces()
 	if err != nil {
@@ -111,20 +123,24 @@ func inspectAdapters(local, target netip.Addr) (o Observation) {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
+		if inboundLAN && (!found || uint32(iface.Index) != index) {
+			continue
+		}
 		row := windows.MibIfRow2{InterfaceIndex: uint32(iface.Index)}
 		if windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &row) != nil {
 			return Observation{ProxyRisk: o.ProxyRisk}
 		}
-		if virtual(iface.Name) || virtual(windows.UTF16ToString(row.Description[:])) ||
-			row.Type == windows.IF_TYPE_TUNNEL || row.Type == windows.IF_TYPE_PPP || row.TunnelType != 0 {
+		isVirtual := adapterIsVirtual(iface.Name, windows.UTF16ToString(row.Description[:]), row.Type, row.TunnelType)
+		if !inboundLAN && isVirtual {
 			o.ProxyRisk = true
 		}
 		if !found || row.InterfaceIndex != index {
 			continue
 		}
-		const hardwareInterface = 1
-		o.InterfacesVerified = row.InterfaceAndOperStatusFlags&hardwareInterface != 0 && row.OperStatus == windows.IfOperStatusUp &&
-			(row.Type == windows.IF_TYPE_ETHERNET_CSMACD || row.Type == windows.IF_TYPE_IEEE80211)
+		if isVirtual {
+			o.ProxyRisk = true
+		}
+		o.InterfacesVerified = adapterIsHardwareLAN(row.InterfaceAndOperStatusFlags, row.OperStatus, row.Type)
 		addresses, err := iface.Addrs()
 		if err != nil {
 			return Observation{ProxyRisk: o.ProxyRisk}
@@ -188,26 +204,22 @@ func registryProxy() (risk, known bool) {
 }
 
 func (p WindowsProbe) Inspect(local, target netip.Addr) Observation {
-	o := inspectAdapters(local, target)
+	o := inspectAdapters(local, target, p.InboundLAN)
 	if p.InboundLAN {
 		o.ProxyRiskExcluded = o.InterfacesVerified && o.RoutesVerified && o.LocalSubnet && o.OnLink && !o.ProxyRisk
-	} else {
-		proxy, known := systemProxy()
-		env, exclusions := proxyEnv(os.Getenv)
-		// NO_PROXY is a hint, never proof of an application exclusion.
-		o.ProxyRisk = o.ProxyRisk || env || proxy
-		o.ProxyRiskExcluded = known && !o.ProxyRisk && !exclusions
+		// Inbound accepted sockets are cross-checked via Winsock Getsockname/Getpeername
+		// against the peer's TLS-authenticated 4-tuple and the selected hardware on-link route.
+		o.RedirectRiskExcluded = p.Unredirected != nil && p.Unredirected(local, target) &&
+			o.InterfacesVerified && o.RoutesVerified && o.LocalSubnet && o.OnLink
+		return o
 	}
+	proxy, known := systemProxy()
+	env, exclusions := proxyEnv(os.Getenv)
+	// NO_PROXY is a hint, never proof of an application exclusion.
+	o.ProxyRisk = o.ProxyRisk || env || proxy
+	o.ProxyRiskExcluded = known && !o.ProxyRisk && !exclusions
 	redirect, checked := redirectFilters()
 	o.RedirectRisk = redirect
-	if p.InboundLAN {
-		// Non-admin Windows sessions receive ERROR_ACCESS_DENIED from FwpmEngineOpen0.
-		// Fail closed whenever WFP detects a redirect filter, and require both kernel
-		// socket 4-tuple cross-checking and verified hardware on-link subnet evidence.
-		o.RedirectRiskExcluded = !redirect && p.Unredirected != nil && p.Unredirected(local, target) &&
-			o.InterfacesVerified && o.RoutesVerified && o.LocalSubnet && o.OnLink
-	} else {
-		o.RedirectRiskExcluded = checked && !redirect && p.Unredirected != nil && p.Unredirected(local, target)
-	}
+	o.RedirectRiskExcluded = checked && !redirect && p.Unredirected != nil && p.Unredirected(local, target)
 	return o
 }

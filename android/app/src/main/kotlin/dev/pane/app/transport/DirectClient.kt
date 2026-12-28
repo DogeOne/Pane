@@ -70,6 +70,7 @@ internal class DirectClient(
                 override fun connect(endpoint: SocketAddress, timeout: Int) {
                     checkPath(verified)
                     if (endpoint != InetSocketAddress(peer.address, peer.port)) throw IOException("Endpoint mismatch")
+                    verified.bindNetwork?.invoke(this)
                     bind(InetSocketAddress(verified.local, 0))
                     super.connect(endpoint, timeout)
                     checkPath(verified)

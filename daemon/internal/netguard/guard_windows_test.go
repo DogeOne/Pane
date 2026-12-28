@@ -363,4 +363,58 @@ func TestWindowsInboundLANRequiresTupleAndOnLink(t *testing.T) {
 	if noTuple.RedirectRiskExcluded {
 		t.Fatalf("missing Unredirected proof unexpectedly passed: %+v", noTuple)
 	}
+	// Virtual/tunnel selected adapters must still be classified as virtual and non-hardware.
+	if !adapterIsVirtual("Clash", "Wintun Userspace Tunnel", windows.IF_TYPE_ETHERNET_CSMACD, 0) {
+		t.Fatal("expected virtual adapter to be flagged")
+	}
+	if !adapterIsVirtual("eth0", "Tunnel", windows.IF_TYPE_TUNNEL, 0) {
+		t.Fatal("expected IF_TYPE_TUNNEL to be flagged")
+	}
+	if adapterIsHardwareLAN(0, windows.IfOperStatusUp, windows.IF_TYPE_IEEE80211) {
+		t.Fatal("non-hardware interface flag should not verify")
+	}
+	if !adapterIsHardwareLAN(1, windows.IfOperStatusUp, windows.IF_TYPE_IEEE80211) {
+		t.Fatal("active hardware Wi-Fi interface should verify")
+	}
+	// On a real Windows host with an active hardware IPv4 LAN interface, InboundLAN
+	// must coexist with active browser proxies / unrelated virtual adapters when the
+	// route to a same-subnet neighbor is direct on-link and socket 4-tuple matches.
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		row := windows.MibIfRow2{InterfaceIndex: uint32(iface.Index)}
+		if windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &row) != nil {
+			continue
+		}
+		if adapterIsVirtual(iface.Name, windows.UTF16ToString(row.Description[:]), row.Type, row.TunnelType) ||
+			!adapterIsHardwareLAN(row.InterfaceAndOperStatusFlags, row.OperStatus, row.Type) {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			p, err := netip.ParsePrefix(a.String())
+			if err != nil || !p.Addr().Is4() || !p.Addr().IsPrivate() || p.Bits() < 8 || p.Bits() > 30 {
+				continue
+			}
+			b := p.Addr().As4()
+			b[3] ^= 1
+			neighbor := netip.AddrFrom4(b)
+			if neighbor == p.Addr() || !p.Contains(neighbor) {
+				continue
+			}
+			obs := WindowsProbe{InboundLAN: true, Unredirected: func(l, r netip.Addr) bool { return l == p.Addr() && r == neighbor }}.Inspect(p.Addr(), neighbor)
+			if !obs.complete() || !obs.LocalSubnet || !obs.OnLink || obs.ProxyRisk || obs.RedirectRisk {
+				t.Fatalf("real hardware LAN %s (%s -> %s) blocked in InboundLAN mode: %+v", iface.Name, p.Addr(), neighbor, obs)
+			}
+			return
+		}
+	}
 }

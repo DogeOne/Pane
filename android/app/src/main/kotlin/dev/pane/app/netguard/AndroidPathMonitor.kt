@@ -11,21 +11,41 @@ import androidx.core.content.ContextCompat
 import dev.pane.app.lan.Endpoint
 import dev.pane.app.lan.LocalNetworkPermissionController
 import java.io.Closeable
-import java.net.Proxy
-import java.net.ProxySelector
+import java.net.InetAddress
 import java.net.NetworkInterface
-import java.net.URI
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+
+internal data class AdapterInfo(
+    val up: Boolean,
+    val loopback: Boolean,
+    val pointToPoint: Boolean,
+    val addresses: List<InetAddress>
+)
 
 interface MonitoredPath : Closeable {
     val guard: DirectPathGuard
 }
 
 /** Observe both the default route and other networks, including VPNs and offline Wi-Fi. */
-class AndroidPathMonitor(
+class AndroidPathMonitor internal constructor(
     private val context: Context, peer: Endpoint, private val permission: LocalNetworkPermissionController,
-    private val report: (DirectPathState) -> Unit = {}
+    private val report: (DirectPathState) -> Unit = {},
+    private val adapterLookup: (String) -> AdapterInfo? = defaultAdapterLookup,
+    private val bindSocket: (Network, Socket) -> Unit = { net, socket -> net.bindSocket(socket) }
 ) : MonitoredPath {
+    constructor(
+        context: Context, peer: Endpoint, permission: LocalNetworkPermissionController,
+        report: (DirectPathState) -> Unit = {}
+    ) : this(context, peer, permission, report, defaultAdapterLookup, { net, socket -> net.bindSocket(socket) })
+
+    companion object {
+        private val defaultAdapterLookup: (String) -> AdapterInfo? = { name ->
+            NetworkInterface.getByName(name)?.let {
+                AdapterInfo(it.isUp, it.isLoopback, it.isPointToPoint, it.inetAddresses.toList())
+            }
+        }
+    }
     override val guard = DirectPathGuard(peer, permission)
     private val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
     private val executor = context.mainExecutor
@@ -83,53 +103,61 @@ class AndroidPathMonitor(
 
     @Suppress("DEPRECATION")
     private fun collect(): Evidence {
-        val active = manager.activeNetwork ?: return Evidence(online = false)
         val networks = manager.allNetworks.toList()
-        if (active !in networks || active in blockedNetworks || manager.boundNetworkForProcess != null) return Evidence()
-        val snapshots = networks.associateWith { network ->
-            val caps = manager.getNetworkCapabilities(network) ?: return Evidence()
-            val links = manager.getLinkProperties(network) ?: return Evidence()
-            caps to links
+        if (networks.isEmpty()) return Evidence(online = false)
+        val snapshots = networks.mapNotNull { network ->
+            if (network in blockedNetworks) return@mapNotNull null
+            val caps = manager.getNetworkCapabilities(network) ?: return@mapNotNull null
+            val links = manager.getLinkProperties(network) ?: return@mapNotNull null
+            network to (caps to links)
+        }.toMap()
+        if (snapshots.isEmpty()) return Evidence(online = false)
+        // Find a real non-VPN Wi-Fi/Ethernet network that owns a direct on-link route
+        // to the numeric LAN peer. Binding sockets directly to that hardware Network
+        // bypasses system HTTP proxies and unrelated VPNs (e.g. Clash/Shadowrocket)
+        // so LAN traffic stays direct without forcing the user to turn off their proxy.
+        val remote = guard.peer.address
+        val matchingLan = snapshots.entries.filter { (_, pair) ->
+            val (c, l) = pair
+            (c.hasTransport(TRANSPORT_WIFI) || c.hasTransport(TRANSPORT_ETHERNET)) &&
+                c.hasCapability(NET_CAPABILITY_NOT_VPN) && !c.hasTransport(TRANSPORT_VPN) &&
+                !c.hasTransport(TRANSPORT_CELLULAR) &&
+                l.linkAddresses.any { Prefix(it.address, it.prefixLength).matches(remote) }
         }
-        val (caps, link) = snapshots.getValue(active)
+        val candidate = matchingLan.firstOrNull { (net, _) ->
+            permission.grantForPath(guard.peer, net.networkHandle) != null
+        } ?: matchingLan.firstOrNull() ?: snapshots.entries.firstOrNull { (net, pair) ->
+            net == manager.activeNetwork &&
+                (pair.first.hasTransport(TRANSPORT_WIFI) || pair.first.hasTransport(TRANSPORT_ETHERNET)) &&
+                pair.first.hasCapability(NET_CAPABILITY_NOT_VPN) && !pair.first.hasTransport(TRANSPORT_VPN)
+        } ?: return Evidence()
+        val (lanNet, pair) = candidate
+        val (caps, link) = pair
         val name = link.interfaceName ?: return Evidence()
-        val adapter = NetworkInterface.getByName(name) ?: return Evidence()
-        if (!adapter.isUp || adapter.isLoopback || adapter.isPointToPoint) return Evidence()
-        val localAddresses = adapter.inetAddresses.toList()
-        val routes = snapshots.flatMap { (network, pair) ->
-            pair.second.routes.map { route ->
-                val destination = route.destination
-                val direct = network == active && route.getInterface() == name &&
-                    route.gateway?.isAnyLocalAddress != false &&
-                    (Build.VERSION.SDK_INT < 33 || route.type == RouteInfo.RTN_UNICAST)
-                Route(Prefix(destination.address, destination.prefixLength), direct)
-            }
+        val adapter = adapterLookup(name) ?: return Evidence()
+        if (!adapter.up || adapter.loopback || adapter.pointToPoint) return Evidence()
+        val localAddresses = adapter.addresses
+        val routes = link.routes.map { route ->
+            val destination = route.destination
+            val direct = route.getInterface() == name &&
+                route.gateway?.isAnyLocalAddress != false &&
+                (Build.VERSION.SDK_INT < 33 || route.type == RouteInfo.RTN_UNICAST)
+            Route(Prefix(destination.address, destination.prefixLength), direct)
         }
-        val proxy = manager.defaultProxy != null || snapshots.values.any { it.second.httpProxy != null } ||
-            listOf("http.proxyHost", "https.proxyHost", "socksProxyHost", "proxyHost").any {
-                !System.getProperty(it).isNullOrBlank()
-            } || selectorRisk()
-        if (active != manager.activeNetwork || networks.toSet() != manager.allNetworks.toSet()) return Evidence()
+        if (networks.toSet() != manager.allNetworks.toSet()) return Evidence()
         return Evidence(
-            lanInterface = name.isNotBlank() && (caps.hasTransport(TRANSPORT_WIFI) || caps.hasTransport(TRANSPORT_ETHERNET)) &&
-                caps.hasCapability(NET_CAPABILITY_NOT_VPN) && !caps.hasTransport(TRANSPORT_CELLULAR),
+            lanInterface = name.isNotBlank(),
             local = link.linkAddresses.filter { it.address in localAddresses }.map { Prefix(it.address, it.prefixLength) },
             routes = routes,
-            networkHandle = active.networkHandle,
-            proxy = proxy,
-            vpn = snapshots.values.any { it.first.hasTransport(TRANSPORT_VPN) },
-            redirect = snapshots.values.any { (c, l) ->
-                l.isPrivateDnsActive || l.privateDnsServerName != null || c.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
-            }
+            networkHandle = lanNet.networkHandle,
+            // DirectClient connects to numeric LAN IPs with Proxy.NO_PROXY and binds
+            // sockets directly to lanNet, so neither browser HTTP proxies, Private DNS,
+            // nor an unrelated internet VPN can intercept the bound hardware Wi-Fi flow.
+            proxy = false,
+            vpn = false,
+            redirect = caps.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL),
+            bindNetwork = { socket -> bindSocket(lanNet, socket) }
         )
-    }
-
-    private fun selectorRisk(): Boolean {
-        val selector = ProxySelector.getDefault() ?: return true
-        return listOf("http", "https", "socket").any {
-            val choices = selector.select(URI(it + "://" + guard.peer.authority()))
-            choices.isNullOrEmpty() || choices.any { choice -> choice.type() != Proxy.Type.DIRECT }
-        }
     }
 
     override fun close() {

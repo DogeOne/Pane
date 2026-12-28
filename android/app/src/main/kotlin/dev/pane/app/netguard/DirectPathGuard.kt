@@ -4,6 +4,7 @@ import dev.pane.app.lan.*
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.CopyOnWriteArraySet
 
 enum class DirectPathState(val diagnostic: String) {
@@ -36,10 +37,14 @@ internal data class Evidence(
     val routes: List<Route> = emptyList(),
     val networkHandle: Long? = null,
     // null means no independent observation was possible.
-    val proxy: Boolean? = null, val vpn: Boolean? = null, val redirect: Boolean? = null
+    val proxy: Boolean? = null, val vpn: Boolean? = null, val redirect: Boolean? = null,
+    val bindNetwork: ((Socket) -> Unit)? = null
 )
 
-internal class VerifiedPath(val peer: Endpoint, val local: InetAddress, val grant: LanGrant, val networkHandle: Long?) {
+internal class VerifiedPath(
+    val peer: Endpoint, val local: InetAddress, val grant: LanGrant,
+    val networkHandle: Long?, val bindNetwork: ((Socket) -> Unit)? = null
+) {
     val evidence = "interfaces,routes,no-proxy,no-redirect"
 }
 
@@ -107,7 +112,7 @@ class DirectPathGuard internal constructor(
             source == null || matching.any { !it.onLink }) {
             return finish(ticket, DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE)
         }
-        finish(ticket, DirectPathState.VERIFIED_LAN, VerifiedPath(peer, source.address, grant, facts.networkHandle))
+        finish(ticket, DirectPathState.VERIFIED_LAN, VerifiedPath(peer, source.address, grant, facts.networkHandle, facts.bindNetwork))
     }
 
     internal fun requirePath(expected: VerifiedPath? = null): VerifiedPath {

@@ -1,5 +1,13 @@
 package dev.pane.app
 
+import android.net.ConnectivityManager
+import android.net.IpPrefix
+import android.net.LinkAddress
+import android.net.LinkProperties
+import android.net.NetworkCapabilities
+import android.net.NetworkCapabilities.*
+import android.net.ProxyInfo
+import android.net.RouteInfo
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import dev.pane.app.lan.*
@@ -10,11 +18,14 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.shadows.ShadowNetworkCapabilities
 import java.io.IOException
 import java.net.InetAddress
+import java.net.Socket
 
 internal fun verifiedEvidence(local: String = "192.168.4.7", bits: Int = 24): Evidence {
     val prefix = Prefix(InetAddress.getByName(local), bits)
@@ -345,5 +356,105 @@ class LanTest {
         assertEquals(PAUSED_INSUFFICIENT_EVIDENCE, guard.state)
         guard.changed { error("secret URL or SDP") }
         assertFalse(guard.state.diagnostic.contains("secret"))
+    }
+
+    private fun linkAddress(ip: String, prefixLen: Int): LinkAddress {
+        val ctor = LinkAddress::class.java.getDeclaredConstructor(InetAddress::class.java, Int::class.javaPrimitiveType)
+        ctor.isAccessible = true
+        return ctor.newInstance(InetAddress.getByName(ip), prefixLen)
+    }
+
+    private fun routeInfo(dest: String, prefixLen: Int, gateway: String?, iface: String): RouteInfo {
+        val ipPrefixCtor = IpPrefix::class.java.getDeclaredConstructor(InetAddress::class.java, Int::class.javaPrimitiveType)
+        ipPrefixCtor.isAccessible = true
+        val prefix = ipPrefixCtor.newInstance(InetAddress.getByName(dest), prefixLen)
+        val ctor = RouteInfo::class.java.getDeclaredConstructor(
+            IpPrefix::class.java, InetAddress::class.java, String::class.java, Int::class.javaPrimitiveType
+        )
+        ctor.isAccessible = true
+        return ctor.newInstance(prefix, gateway?.let(InetAddress::getByName), iface, RouteInfo.RTN_UNICAST)
+    }
+
+    private fun wifiLink(localIp: String, subnet: String, iface: String = "wlan0"): LinkProperties =
+        LinkProperties().apply {
+            interfaceName = iface
+            setLinkAddresses(listOf(linkAddress(localIp, 24)))
+            val addRoute = LinkProperties::class.java.getMethod("addRoute", RouteInfo::class.java)
+            addRoute.invoke(this, routeInfo(subnet, 24, null, iface))
+            addRoute.invoke(this, routeInfo("0.0.0.0", 0, "192.168.4.1", iface))
+            httpProxy = ProxyInfo.buildDirectProxy("127.0.0.1", 7897)
+        }
+
+    @Test fun androidPathMonitorCoexistsWithVpnProxyAndPrivateDnsViaHardwareBinding() {
+        val app = RuntimeEnvironment.getApplication()
+        val cm = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
+        val shadowCm = shadowOf(cm)
+        shadowCm.clearAllNetworks()
+
+        val vpnNet = ShadowNetwork.newInstance(101)
+        val vpnCaps = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_VPN)
+            shadowOf(it).removeCapability(NET_CAPABILITY_NOT_VPN)
+        }
+        val vpnLink = LinkProperties().apply { interfaceName = "tun0" }
+
+        val wifiNet = ShadowNetwork.newInstance(202)
+        val wifiCaps = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_WIFI)
+            shadowOf(it).addCapability(NET_CAPABILITY_NOT_VPN)
+        }
+        val wifiProps = wifiLink("192.168.4.7", "192.168.4.0")
+        shadowCm.addNetwork(vpnNet, null)
+        shadowCm.setNetworkCapabilities(vpnNet, vpnCaps)
+        shadowCm.setLinkProperties(vpnNet, vpnLink)
+        shadowCm.addNetwork(wifiNet, null)
+        shadowCm.setNetworkCapabilities(wifiNet, wifiCaps)
+        shadowCm.setLinkProperties(wifiNet, wifiProps)
+        shadowCm.setDefaultNetworkActive(true)
+
+        var boundNet: android.net.Network? = null
+        val adapters = mapOf(
+            "wlan0" to AdapterInfo(
+                up = true, loopback = false, pointToPoint = false,
+                addresses = listOf(InetAddress.getByName("192.168.4.7"))
+            )
+        )
+        AndroidPathMonitor(
+            app, peer, legacy,
+            adapterLookup = { adapters[it] },
+            bindSocket = { net, _ -> boundNet = net }
+        ).use { monitor ->
+            assertEquals(VERIFIED_LAN, monitor.guard.state)
+            val verified = monitor.guard.requirePath()
+            assertEquals(wifiNet.networkHandle, verified.networkHandle)
+            assertEquals(InetAddress.getByName("192.168.4.7"), verified.local)
+            checkNotNull(verified.bindNetwork).invoke(Socket())
+            assertSame(wifiNet, boundNet)
+
+            // Captive portal on Wi-Fi must still fail closed.
+            shadowOf(wifiCaps).addCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+            monitor.recheck()
+            assertEquals(PAUSED_PROXY_OR_REDIRECT_RISK, monitor.guard.state)
+            assertThrows(IOException::class.java) { monitor.guard.requirePath() }
+
+            // Wrong subnet must still fail closed even when Wi-Fi is healthy.
+            shadowOf(wifiCaps).removeCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+            shadowCm.setLinkProperties(wifiNet, wifiLink("192.168.99.7", "192.168.99.0"))
+            monitor.recheck()
+            assertEquals(PAUSED_INSUFFICIENT_EVIDENCE, monitor.guard.state)
+
+            // Cellular + VPN without Wi-Fi/Ethernet must still fail closed.
+            shadowCm.removeNetwork(wifiNet)
+            val cellNet = ShadowNetwork.newInstance(303)
+            val cellCaps = ShadowNetworkCapabilities.newInstance().also {
+                shadowOf(it).addTransportType(TRANSPORT_CELLULAR)
+                shadowOf(it).addCapability(NET_CAPABILITY_NOT_VPN)
+            }
+            shadowCm.addNetwork(cellNet, null)
+            shadowCm.setNetworkCapabilities(cellNet, cellCaps)
+            shadowCm.setLinkProperties(cellNet, wifiLink("192.168.4.7", "192.168.4.0", "rmnet0"))
+            monitor.recheck()
+            assertEquals(PAUSED_INSUFFICIENT_EVIDENCE, monitor.guard.state)
+        }
     }
 }
