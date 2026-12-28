@@ -268,4 +268,23 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
+### P4.5 体验精修（用户反馈 + 独立 UX 评审）
+
+- [ ] **T20｜电脑端原地修改共享目录权限（桌面端 + `panectl`）与 APK 真实应用图标缩略图提取**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 在 `daemon/internal/store`、`files`、`server`、`desktop` 与 `panectl` 新增 `/share/update` 原地修改已添加共享目录权限（保留软回收站标签与续播进度，立刻推进权限 epoch 生效），并在 `pane-desktop.exe` 每张共享卡片提供中/英双语「编辑权限」交互。
+    - 在 `daemon/internal/media` 扩展 `/v1/media/thumbnail` 支持通过已验证句柄安全读取 `.apk` 内嵌图标（纯 Go `archive/zip`，严禁路径直读，若仅含自适应矢量图标则干净返回 422 由手机端回退安卓安装包矢量图标）。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/store/... ./internal/files/... ./internal/media/... ./internal/server/... ./internal/desktop/... ./cmd/panectl/..."`
+
+- [ ] **T21｜手机端全格式文件图标、长按面包屑完整路径弹窗、全套零下载直开/APK流式直装、后台传输队列与记忆连通地址**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 设计全格式多色矢量文件图标（APK 绿标并优先拉取真实 App 图标、TXT/MD 笔记本、PDF/Word/Excel/PPT、压缩包、音频、代码等），以及 **长按顶部面包屑路径栏弹出独立悬浮窗**（完整不截断展示所有层级路径、点击直达任意级、复制路径、点弹窗外关闭）。
+    - 实现全套零下载直开/无感直装：TXT/MD/JSON/代码内存阅读（自动 UTF-8/GBK 防乱码）、PDF 原生 `PdfRenderer` 阅读（退出即删私有缓存）、DOCX/XLSX 纯内存轻阅读 + 复杂文档 `FileProvider` 临时移交系统 WPS/Office（退出清理，不进 Downloads）、APK 经 `PackageInstaller.Session` 流式直装（不留 Downloads 垃圾文件）、音频在线流式播放（Media3 + 锁屏控制）。
+    - 独立后台传输队列（按返回/切后台不中断，带系统进度通知与失败项一键重试）；保存最近成功连通的 IP/端口、置顶最近电脑、提供「解锁后自动连接」开关与连接失败快捷查找/改地址。双语资源全覆盖，零新增外部依赖。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
+
 - **P5–P6 远控实测与公网直连**：留到局域网全功能完成后再展开（公网 IPv6/IPv4 WebRTC 直连、换网/故障恢复、Release APK + Windows 安装包）。
