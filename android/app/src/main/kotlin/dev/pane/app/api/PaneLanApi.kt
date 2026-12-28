@@ -233,6 +233,9 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
                     }
                 }
             }
+        } catch (e: LanFailure) {
+            if (e.fileIdExpired) outcome = LedgerState.FAILED
+            throw e
         } finally {
             repository.settle(entry, outcome)
         }
@@ -287,43 +290,53 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
 
     /** Both streams refer to the same unpublished staging item. Verify the bytes read back after close. */
     suspend fun downloadFile(entry: Entry, write: () -> OutputStream, read: () -> InputStream,
+                             renew: (suspend () -> Entry)? = null,
                              progress: (Long, Long) -> Unit = { _, _ -> }) = withContext(Dispatchers.IO) {
         require(!entry.directory)
         val size = entry.version.size
-        fun JsonObject.verifySource() {
-            if (id("fileId") != entry.fileId || version() != entry.version) throw MediaVersionMismatchException()
+        val grant = FileGrant(entry, renew)
+        suspend fun download(finish: Boolean, offset: Long = 0): JsonObject = grant.withId { fileId ->
+            val body = source(fileId, entry.version)
+            if (!finish) {
+                body.addProperty("offset", offset.toString())
+                body.addProperty("length", CHUNK)
+            }
+            withCall { call -> decode {
+                val response = if (finish)
+                    send("files/download/finish", "finish_download", body, call, lane = "transfer")
+                else send("files/download/chunk", "download", body, call, lane = "transfer")
+                if (response.id("fileId") != fileId || response.version() != entry.version)
+                    throw MediaVersionMismatchException()
+                response
+            } }
         }
         var offset = 0L
         progress(offset, size)
         write().use { output ->
             while (offset < size) {
-                val fields = source(entry.fileId, entry.version).apply {
-                    addProperty("offset", offset.toString())
-                    addProperty("length", CHUNK)
-                }
-                val bytes = withCall { call -> decode {
-                    with(send("files/download/chunk", "download", fields, call, lane = "transfer")) {
+                val response = download(false, offset)
+                val bytes = decode {
+                    with(response) {
                         exactly("kind", "fileId", "fileVersion", "offset", "dataBase64Url", "sha256")
                         require(string("kind") == "download_chunk" && string("offset") == offset.toString())
-                        verifySource()
                         string("dataBase64Url").decodeUrl(minOf(size - offset, CHUNK.toLong()).toInt()).also {
                             if (it.sha256().hex() != string("sha256")) throw DigestMismatch()
                         }
                     }
-                } }
+                }
                 output.write(bytes)
                 offset += bytes.size
                 progress(offset, size)
             }
         }
-        val sum = withCall { call -> decode {
-            with(send("files/download/finish", "finish_download", source(entry.fileId, entry.version), call, lane = "transfer")) {
+        val complete = download(true)
+        val sum = decode {
+            with(complete) {
                 exactly("kind", "fileId", "fileVersion", "wholeFileSha256")
                 require(string("kind") == "download_complete")
-                verifySource()
                 string("wholeFileSha256")
             }
-        } }
+        }
         if (read().use { it.hashFile() } != (size to sum)) throw DigestMismatch()
         ensureActive()
         requireActive()

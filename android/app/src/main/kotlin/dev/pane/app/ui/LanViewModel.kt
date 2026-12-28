@@ -129,7 +129,8 @@ internal class LanViewModel @JvmOverloads constructor(
                     e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
                     e is ExpiredInvite -> note(UiMessage(R.string.invite_expired))
                     e is PairingDeniedException -> note(UiMessage(R.string.pairing_denied))
-                    e is MediaVersionMismatchException -> note(UiMessage(R.string.source_changed))
+                    e is MediaVersionMismatchException || (e is LanFailure && e.fileIdExpired) ->
+                        note(UiMessage(R.string.source_changed))
                     e is MutationFailure -> note(UiMessage(if (e.uncertain) R.string.operation_uncertain else R.string.operation_failed))
                     e is DigestMismatch || (e is LanFailure && e.code == "digest_mismatch") ->
                         note(UiMessage(R.string.digest_mismatch))
@@ -343,10 +344,16 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun restoreTrash(item: TrashItem) {
-        if (state.tab != HostTab.TRASH || item !in state.trash || !state.available) return
+        if (!state.canRestore(item) || item !in state.trash) return
         run {
             val client = checkNotNull(api)
-            withContext(Dispatchers.IO) { client.restoreTrash(item.id) }
+            try {
+                withContext(Dispatchers.IO) { client.restoreTrash(item.id) }
+            } catch (e: LanFailure) {
+                // Permissions can change after loading the list. A bare 403 still rejects the session.
+                if (!e.denied) throw e
+                return@run note(UiMessage(R.string.share_denied))
+            }
             folders.invalidate(item.path.parent)
             state = state.copy(trash = state.trash.filterNot { it.id == item.id }, message = UiMessage(R.string.restored))
         }
@@ -536,10 +543,12 @@ internal class LanViewModel @JvmOverloads constructor(
         run { repo ->
             val client = checkNotNull(api)
             val id = checkNotNull(host)
-            val live = source?.let { client.currentEntry(it, state.share?.stat == true) }
-            withContext(Dispatchers.IO) {
-                // A grant identifies the listed object even if a different file replaces its path.
-                client.organize(operation, destination, sourceId = live?.fileId)
+            suspend fun submit(fileId: String?) = withContext(Dispatchers.IO) {
+                client.organize(operation, destination, sourceId = fileId)
+            }
+            if (source == null) submit(null) else {
+                val canStat = state.share?.stat == true
+                FileGrant(source.entry) { client.freshFile(source, canStat) }.withId { submit(it) }
             }
             folders.invalidate(parent)
             if (source != null && operation != Organize.COPY) {
@@ -570,16 +579,14 @@ internal class LanViewModel @JvmOverloads constructor(
         uploadFolder = null
         if (uris.isEmpty() || state.share?.upload != true || state.directory != folder) return
         folders.invalidate(folder)
-        transfer(Transfer("", true)) { client, progress ->
+        transfer(Transfer("", true, count = uris.size)) { client, index, progress ->
             val resolver = app.contentResolver
-            uris.forEachIndexed { index, uri ->
-                currentCoroutineContext().ensureActive()
-                val name = resolver.documentName(uri)
-                val file = Transfer(name, true, index = index + 1, count = uris.size)
-                progress(file)
-                client.uploadFile(folder.child(name), { resolver.openInputStream(uri) ?: throw DocumentFailure() }) {
-                    done, size -> progress(file.copy(done = done, size = size))
-                }
+            val uri = uris[index]
+            val name = resolver.documentName(uri)
+            val file = Transfer(name, true, index = index + 1, count = uris.size)
+            progress(file)
+            client.uploadFile(folder.child(name), { resolver.openInputStream(uri) ?: throw DocumentFailure() }) {
+                done, size -> progress(file.copy(done = done, size = size))
             }
         }
     }
@@ -589,30 +596,33 @@ internal class LanViewModel @JvmOverloads constructor(
         val initial = Transfer(item.entry.name, false, size = item.entry.version.size)
         val canStat = state.share?.stat == true
         dismissSelection()
-        transfer(initial) { client, progress ->
-            val live = client.currentEntry(item, canStat)
-            client.saveDownload(app, live) { done, size -> progress(initial.copy(done = done, size = size)) }
+        transfer(initial) { client, _, progress ->
+            // Finish retires the reader's grant. Never give it the browser's grant.
+            suspend fun fresh() = client.freshFile(item, canStat)
+            client.saveDownload(app, fresh(), ::fresh) { done, size ->
+                progress(initial.copy(done = done, size = size))
+            }
         }
     }
 
-    private suspend fun PaneLanApi.currentEntry(item: Selection, canStat: Boolean): Entry {
-        if (Instant.now().plusSeconds(5) < item.entry.expiresAt) return item.entry
+    private suspend fun PaneLanApi.freshFile(item: Selection, canStat: Boolean): Entry {
         val live = if (canStat) request { stat(item.path.shareId, item.path.relativePath, it) }
             else findChild(item.path)
         if (live.directory || live.version != item.entry.version || live.name != item.entry.name)
             throw MediaVersionMismatchException()
+        if (live.fileId == item.entry.fileId) throw InvalidResponse("Expected a fresh file grant")
         return live
     }
 
     // A dedicated, guarded connection releases upload staging and download pins on every exit.
-    private fun transfer(initial: Transfer, block: suspend (PaneLanApi, (Transfer) -> Unit) -> Unit) = run { repo ->
+    private fun transfer(initial: Transfer, block: suspend (PaneLanApi, Int, (Transfer) -> Unit) -> Unit) = run { repo ->
         val id = checkNotNull(host)
         val guard = checkNotNull(monitor).guard
         state = state.copy(transfer = initial)
         val job = currentCoroutineContext().job
         withContext(Dispatchers.IO) {
-            PaneLanApi(BusinessClient.connect(repo, id, guard) {}).use { client ->
-                block(client) { progress ->
+            transferGroups(initial.count, { PaneLanApi(BusinessClient.connect(repo, id, guard) {}) }) { client, index ->
+                block(client, index) { progress ->
                     app.mainExecutor.execute {
                         if (job.isActive && state.transfer != null) state = state.copy(transfer = progress)
                     }
@@ -659,6 +669,7 @@ internal class LanViewModel @JvmOverloads constructor(
                     route != null && route != DirectPathState.VERIFIED_LAN ->
                         disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
                     thumbnail && ((e is LanFailure && e.denied) || e is MediaVersionMismatchException) -> Unit
+                    e is LanFailure && e.fileIdExpired -> note(UiMessage(R.string.source_changed))
                     e is LanFailure -> if (e.status == 401 || e.status == 403)
                         disconnect(Connection.UNVERIFIED, UiMessage(R.string.share_denied))
                     e is MediaVersionMismatchException -> thumbnails.clear()
@@ -673,12 +684,18 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     suspend fun thumbnail(entry: Entry): Preview? = preview(thumbnail = true) { computer, client ->
-        // Recursive results have no parent path. Only use their grant, never stat a guessed path.
-        val share = checkNotNull(state.share).let { if (state.query != null) it.copy(stat = false) else it }
-        val path = childPath(entry)
+        val share = checkNotNull(state.share)
+        val directory = state.directory
+        val search = state.query != null
         val key = ThumbnailKey(computer, entry.version)
-        if (!share.stat && Instant.now() >= entry.expiresAt) thumbnails[key]
-        else thumbnails.load(key) { client.preview(share, path, entry, key.maxSize) }
+        if ((!share.stat || search) && Instant.now() >= entry.expiresAt) thumbnails[key]
+        else thumbnails.load(key) {
+            client.preview(entry, key.maxSize) {
+                // A recursive result has no parent path. Never stat a guessed path.
+                val path = if (search) client.locate(directory, entry) else directory.child(entry.name)
+                client.freshFile(Selection(entry, path), share.stat)
+            }
+        }
     }
 
     // Original reads pin a grant. Close that connection as soon as this one preview is done.
@@ -736,12 +753,10 @@ internal class LanViewModel @JvmOverloads constructor(
         val (entry, path) = item
         if (entry.directory) {
             fetchFolder(repo, share, path.relativePath, null, preferredSort, preferredOrder)
-        } else if (!entry.isImage && !entry.isVideo) {
+        } else if ((!entry.isImage && !entry.isVideo) || !share.preview || !share.stat) {
             fetchFolder(repo, share, path.parent.relativePath, null, preferredSort, preferredOrder)
             state = state.copy(selection = item)
         } else {
-            if (!share.preview || !share.stat)
-                return note(UiMessage(if (entry.isImage) R.string.preview_permission else R.string.play_permission))
             val origin = state.copy(busy = false)
             if (entry.isImage) {
                 mediaOrigin = origin
@@ -761,10 +776,9 @@ internal class LanViewModel @JvmOverloads constructor(
             // The daemon pins an open reader to the probing connection. Release it
             // before loading progress, even if the service never starts playback.
             val movie = connect {}.use { probe ->
-                val live = probe.stat(share.id, path)
-                if (live.directory || live.version != entry.version) throw MediaVersionMismatchException()
-                val info = probe.probeMedia(live.fileId, live.version)
-                Movie(computer, share.id, path, live.version, info.durationMs)
+                val grant = probe.freshGrant(share.id, path, entry.version)
+                val info = grant.withId { probe.probeMedia(it, entry.version) }
+                Movie(computer, share.id, path, entry.version, info.durationMs)
             }
             val progress = ResumeProgress(movie, repository, client)
             PlaybackRequest(movie, progress.load(), progress, ::connect) { reason ->

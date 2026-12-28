@@ -77,7 +77,7 @@ import java.util.Date
                     Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         SavedLabel(item.name, item.path.shareId + "/" + item.path.relativePath + "\n" +
                             stringResource(R.string.trash_details, size, date))
-                        TextButton({ vm.restoreTrash(item) }, enabled = !state.busy) {
+                        if (state.canRestore(item)) TextButton({ vm.restoreTrash(item) }, enabled = !state.busy) {
                             Text(stringResource(R.string.restore))
                         }
                     }

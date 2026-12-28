@@ -14,7 +14,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.nio.ByteBuffer
-import java.time.Instant
 import dev.pane.app.transport.withCall
 
 internal data class ThumbnailKey(val hostId: String, val version: FileVersion, val maxSize: Int = 320)
@@ -40,10 +39,14 @@ internal class ThumbnailStore(bytes: Int = 24 shl 20) {
 
 internal suspend fun <T> request(block: (MediaCall) -> T): T = withCall(block)
 
-private suspend fun PaneLanApi.fresh(share: String, path: String, expected: FileVersion): Entry {
-    val entry = request { stat(share, path, it) }
-    if (entry.directory || entry.version != expected) throw MediaVersionMismatchException()
-    return entry
+internal suspend fun PaneLanApi.freshGrant(share: String, path: String, expected: FileVersion): FileGrant {
+    suspend fun resolve(): Entry {
+        val entry = request { stat(share, path, it) }
+        if (entry.directory || entry.version != expected || entry.name != path.substringAfterLast('/'))
+            throw MediaVersionMismatchException()
+        return entry
+    }
+    return FileGrant(resolve(), ::resolve)
 }
 
 private fun jpeg(bytes: ByteArray, width: Int, height: Int): ImageBitmap {
@@ -54,15 +57,9 @@ private fun jpeg(bytes: ByteArray, width: Int, height: Int): ImageBitmap {
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() ?: throw InvalidResponse("Invalid JPEG")
 }
 
-internal suspend fun PaneLanApi.preview(share: Share, path: String, entry: Entry, size: Int): Preview {
-    suspend fun fetch(live: Entry) = request { thumbnail(live.fileId, live.version, size, it) }
-    // The PC clock can be ahead of ours. Renew once, and only cache under the listed version.
-    val renew = share.stat && Instant.now().plusSeconds(5) >= entry.expiresAt
-    val thumb = if (renew) fetch(fresh(share.id, path, entry.version)) else try {
-        fetch(entry)
-    } catch (e: LanFailure) {
-        if (!share.stat || !e.denied || e.code != "file_id_expired") throw e
-        fetch(fresh(share.id, path, entry.version))
+internal suspend fun PaneLanApi.preview(entry: Entry, size: Int, renew: suspend () -> Entry): Preview {
+    val thumb = FileGrant(entry, renew).withId { id ->
+        request { thumbnail(id, entry.version, size, it) }
     }
     return withContext(Dispatchers.Default) {
         Preview(jpeg(thumb.bytes, thumb.width, thumb.height), thumb.durationMs)
@@ -73,8 +70,9 @@ internal data class Sprite(val bitmap: ImageBitmap, val width: Int, val height: 
                            val times: List<Long>)
 
 internal suspend fun PaneLanApi.sprite(share: String, path: String, version: FileVersion): Sprite {
-    val live = fresh(share, path, version)
-    val strip = request { filmstrip(live.fileId, version, call = it) }
+    val strip = freshGrant(share, path, version).withId { id ->
+        request { filmstrip(id, version, call = it) }
+    }
     return withContext(Dispatchers.Default) {
         val bitmap = jpeg(strip.bytes, strip.frameWidth * strip.cols, strip.frameHeight * strip.rows)
         Sprite(bitmap, strip.frameWidth, strip.frameHeight, strip.cols, strip.timestampsMs)
@@ -85,12 +83,12 @@ internal const val MAX_IMAGE_BYTES = 24L shl 20
 
 internal suspend fun PaneLanApi.image(share: String, path: String, version: FileVersion): ImageBitmap {
     require(version.size in 1..MAX_IMAGE_BYTES)
-    val live = fresh(share, path, version)
+    val grant = freshGrant(share, path, version)
     val bytes = ByteArray(version.size.toInt())
     var at = 0
     while (at < bytes.size) {
         val length = minOf(1 shl 20, bytes.size - at)
-        val chunk = request { originalRange(live.fileId, version, at.toLong(), length, it) }
+        val chunk = grant.withId { id -> request { originalRange(id, version, at.toLong(), length, it) } }
         chunk.copyInto(bytes, at)
         at += chunk.size
     }

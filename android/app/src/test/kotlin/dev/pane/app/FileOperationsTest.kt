@@ -21,6 +21,7 @@ import dev.pane.app.transport.BusinessClient
 import dev.pane.app.transport.InvalidResponse
 import dev.pane.app.ui.locate
 import dev.pane.app.ui.saveDownload
+import dev.pane.app.ui.transferGroups
 import kotlinx.coroutines.*
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
@@ -38,6 +39,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.InetAddress
 import java.time.Instant
 import java.util.concurrent.TimeUnit
@@ -82,8 +84,14 @@ class FileOperationsTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
-                envelope.add("payload", response(envelope.getAsJsonObject("payload")))
-                return MockResponse.Builder().body(envelope.toString()).build()
+                val payload = response(envelope.getAsJsonObject("payload"))
+                val result = MockResponse.Builder()
+                if (payload.string("kind") == "file_error") {
+                    envelope.addProperty("lane", "control")
+                    result.code(403)
+                }
+                envelope.add("payload", payload)
+                return result.body(envelope.toString()).build()
             }
         }
     }
@@ -212,7 +220,31 @@ class FileOperationsTest {
         assertEquals(4, server.requestCount)
     }
 
-    private fun serveDownload(bytes: ByteArray, bad: String = "") = dispatch { fields ->
+    @Test fun largeUploadBatchesRotateAndCloseClientsWithoutResettingTheFileIndex() = runBlocking {
+        val clients = mutableListOf<PaneLanApi>()
+        val counts = mutableListOf<Int>()
+        val indices = mutableListOf<Int>()
+        transferGroups(457, {
+            clients.lastOrNull()?.let { previous -> assertThrows(IOException::class.java) { previous.requireActive() } }
+            PaneLanApi(BusinessClient.connect(repo, "pc", guard) {}).also { clients.add(it); counts.add(0) }
+        }) { client, index ->
+            assertSame(clients.last(), client)
+            if (counts.last() == 0) {
+                // Exercise the real upload protocol on the first file of each group.
+                uploadServer()
+                client.uploadFile(destination, { byteArrayOf(1).inputStream() })
+            }
+            counts[counts.lastIndex]++
+            indices.add(index)
+        }
+        assertEquals((0 until 457).toList(), indices)
+        assertEquals(listOf(200, 200, 57), counts)
+        assertEquals(9, server.requestCount)
+        assertTrue(runCatching { clients.last().requireActive() }.exceptionOrNull() is IOException)
+    }
+
+    private fun serveDownload(bytes: ByteArray, bad: String = "", reject: (JsonObject) -> String? = { null }) = dispatch { fields ->
+        reject(fields)?.let { return@dispatch json("""{"kind":"file_error","code":"$it"}""") }
         val finish = fields.string("kind") == "finish_download"
         val offset = if (finish) 0 else fields.string("offset").toInt()
         val part = if (finish) bytes else bytes.copyOfRange(offset, minOf(bytes.size, offset + 524288))
@@ -244,6 +276,72 @@ class FileOperationsTest {
                 assertEquals(live.version.json(), request["fileVersion"])
             }
             assertEquals("finish_download", take("download/finish", "transfer").string("kind"))
+        }
+    }
+
+    @Test fun expiryDuringChunkAndFinishKeepsVerifiedOffsetAndHashesTheSameStage() = runBlocking {
+        val original = entry.copy(version = fileVersion(data.size.toLong()))
+        serveDownload(data) {
+            when {
+                it.string("fileId") == "grant" && it.string("offset") == "524288" -> "file_id_expired"
+                it.string("fileId") == "next1" && it.string("kind") == "finish_download" -> "file_id_expired"
+                else -> null
+            }
+        }
+        val out = ByteArrayOutputStream()
+        val progress = mutableListOf<Long>()
+        var opens = 0
+        var reads = 0
+        var renewals = 0
+        api.downloadFile(original, { opens++; out }, { reads++; out.toByteArray().inputStream() },
+            renew = { original.copy(fileId = "next${++renewals}") }) { done, _ -> progress.add(done) }
+        assertEquals(listOf(0L, 524288L, data.size.toLong()), progress)
+        assertArrayEquals(data, out.toByteArray())
+        assertEquals(1, opens)
+        assertEquals(1, reads)
+        assertEquals(2, renewals)
+        for ((id, offset) in listOf("grant" to "0", "grant" to "524288", "next1" to "524288",
+            "next1" to null, "next2" to null)) {
+            val request = take(if (offset == null) "download/finish" else "download/chunk", "transfer")
+            assertEquals(id, request.string("fileId"))
+            assertEquals(offset, request["offset"]?.asString)
+            assertEquals(original.version.json(), request["fileVersion"])
+        }
+    }
+
+    @Test fun nearExpiryRenewsBeforeReadingAndStillRejectsBadWholeFileDigest() = runBlocking {
+        serveDownload(byteArrayOf(1, 2, 3, 4), "file")
+        val out = ByteArrayOutputStream()
+        val failure = runCatching {
+            api.downloadFile(entry.copy(expiresAt = Instant.now().plusSeconds(5)), { out },
+                { out.toByteArray().inputStream() }, renew = { entry.copy(fileId = "live") })
+        }.exceptionOrNull()
+        assertTrue(failure is DigestMismatch)
+        assertEquals("live", take("download/chunk", "transfer").string("fileId"))
+        assertEquals("live", take("download/finish", "transfer").string("fileId"))
+    }
+
+    @Test fun versionMismatchNeverResumesAndExplicitExpiryRetriesOnlyOnce() = runBlocking {
+        for (scenario in listOf("version_mismatch", "changed", "expired_twice")) {
+            val before = server.requestCount
+            val out = ByteArrayOutputStream()
+            var renewals = 0
+            serveDownload(byteArrayOf(1, 2, 3, 4)) {
+                if (it.string("kind") != "finish_download") null
+                else if (scenario == "version_mismatch") scenario else "file_id_expired"
+            }
+            val failure = runCatching {
+                api.downloadFile(entry, { out }, { error("Must not verify a rejected download") }, renew = {
+                    renewals++
+                    val pinned = if (scenario == "changed") version.copy(mtimeUnixNano = 33) else version
+                    entry.copy(fileId = "fresh", version = pinned)
+                })
+            }.exceptionOrNull()
+            if (scenario == "expired_twice") assertTrue(failure is LanFailure && failure.fileIdExpired)
+            else assertTrue(failure is MediaVersionMismatchException)
+            assertEquals(if (scenario == "version_mismatch") 0 else 1, renewals)
+            assertEquals(if (scenario == "expired_twice") 3 else 2, server.requestCount - before)
+            assertEquals(4, out.size())
         }
     }
 

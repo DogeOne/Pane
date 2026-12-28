@@ -20,6 +20,21 @@ import java.nio.file.Files
 
 internal class DocumentFailure : IOException()
 
+// The daemon retains up to 256 completed upload sessions per connection. Keep the batch
+// index continuous across connections and release every group on cancellation or failure.
+internal suspend fun transferGroups(count: Int, connect: () -> PaneLanApi, send: suspend (PaneLanApi, Int) -> Unit) {
+    val groupSize = 200
+    for (first in 0 until count step groupSize) {
+        currentCoroutineContext().ensureActive()
+        connect().use { client ->
+            for (index in first until minOf(first + groupSize, count)) {
+                currentCoroutineContext().ensureActive()
+                send(client, index)
+            }
+        }
+    }
+}
+
 internal fun ContentResolver.documentName(uri: Uri): String {
     if (uri.scheme != ContentResolver.SCHEME_CONTENT) throw DocumentFailure()
     val name = query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
@@ -29,7 +44,8 @@ internal fun ContentResolver.documentName(uri: Uri): String {
 }
 
 /** No public path or visible MediaStore row until the staged bytes have passed both SHA-256 checks. */
-internal suspend fun PaneLanApi.saveDownload(context: Context, entry: Entry, progress: (Long, Long) -> Unit) {
+internal suspend fun PaneLanApi.saveDownload(context: Context, entry: Entry, renew: (suspend () -> Entry)? = null,
+                                            progress: (Long, Long) -> Unit) {
     if (!validName(entry.name)) throw DocumentFailure()
     if (Build.VERSION.SDK_INT >= 29) {
         val resolver = context.contentResolver
@@ -45,7 +61,7 @@ internal suspend fun PaneLanApi.saveDownload(context: Context, entry: Entry, pro
         var published = false
         try {
             downloadFile(entry, { resolver.openOutputStream(uri) ?: throw DocumentFailure() },
-                { resolver.openInputStream(uri) ?: throw DocumentFailure() }, progress)
+                { resolver.openInputStream(uri) ?: throw DocumentFailure() }, renew, progress)
             currentCoroutineContext().ensureActive()
             val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
             if (resolver.update(uri, ready, null, null) != 1) throw DocumentFailure()
@@ -58,7 +74,7 @@ internal suspend fun PaneLanApi.saveDownload(context: Context, entry: Entry, pro
         if (!root.isDirectory && !root.mkdirs()) throw DocumentFailure()
         val stage = File.createTempFile(".pane-", ".part", root)
         try {
-            downloadFile(entry, stage::outputStream, stage::inputStream, progress)
+            downloadFile(entry, stage::outputStream, stage::inputStream, renew, progress)
             var target = File(root, entry.name)
             var suffix = 1
             while (target.exists()) {

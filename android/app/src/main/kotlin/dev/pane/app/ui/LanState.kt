@@ -91,6 +91,9 @@ internal data class LanState(
     val image: Entry? = null
 ) {
     val available get() = connection == Connection.VERIFIED
+    fun canRestore(item: TrashItem) = available && screen == Screen.SHARES && tab == HostTab.TRASH &&
+        shares.any { it.id == item.path.shareId && it.recycle }
+
     val directory get() = SharePath(checkNotNull(share).id, path)
     val empty get() = !busy && available && message == null && nextCursor == null &&
         ((screen == Screen.SHARES && shares.isEmpty()) || (screen == Screen.FOLDER && entries.isEmpty()))

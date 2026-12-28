@@ -158,6 +158,172 @@ class LanMvpFlowTest {
         }
     }
 
+    private fun permissions(id: String, stat: Boolean = false, preview: Boolean = false, download: Boolean = false,
+                            organize: Boolean = false, recycle: Boolean = false) =
+        """{"kind":"permissions","shareId":"$id","overlapPolicy":"strictest_wins","browse":true,"search":false,"stat":$stat,"preview":$preview,"upload":false,"download":$download,"organize":$organize,"recycle":$recycle}"""
+
+    private fun Fixture.connectHost() {
+        launch()
+        vm.connect(saved, "")
+        await { watching }
+        main.idleFor(Duration.ofMillis(400))
+        await { !vm.state.busy }
+        assertEquals(Screen.SHARES, vm.state.screen)
+    }
+
+    @Test fun finishingDownloadsNeverRetiresTheListingAndRenameCanRenewAnExpiredSource() {
+        for (stat in listOf(true, false)) Fixture().use { fixture ->
+            with(fixture) {
+                val data = byteArrayOf(1, 2, 3, 4)
+                val version = fileVersion(data.size.toLong())
+                val digest = data.sha256().hex()
+                val retired = mutableSetOf<String>()
+                val sources = mutableListOf<String>()
+                val resolutions = mutableListOf<String>()
+                var name = "film.mp4"
+                server.serveMovie(version)
+                val normal = server.dispatcher
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.target == "/v1/shares") return MockResponse.Builder().body(
+                            "[${permissions("videos", stat = stat, download = true, organize = true)}]").build()
+                        if (!request.target.startsWith("/v1/files/")) return normal.dispatch(request)
+                        val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                        val fields = envelope.getAsJsonObject("payload")
+                        val response = MockResponse.Builder()
+                        val kind = fields.string("kind")
+                        fun expired(): String {
+                            response.code(403)
+                            envelope.addProperty("lane", "control")
+                            return """{"kind":"file_error","code":"file_id_expired"}"""
+                        }
+                        val body = when (kind) {
+                            "browse", "stat" -> {
+                                resolutions.add(kind)
+                                val file = """{"kind":"entry","fileId":"id${resolutions.size}","expiresAt":"2030-01-01T00:00:00Z","fileVersion":${version.canonical},"name":"$name","isDirectory":false}"""
+                                if (kind == "stat") file else """{"kind":"page","entries":[$file]}"""
+                            }
+                            "organize" -> {
+                                val source = fields.getAsJsonObject("source").string("fileId")
+                                sources.add(source)
+                                if (source in retired || (!stat && source == "id1")) expired() else {
+                                    name = fields.getAsJsonObject("destination").string("relativePath")
+                                    """{"kind":"record","binding":${fields["binding"]},"state":"succeeded"}"""
+                                }
+                            }
+                            else -> {
+                                val id = fields.string("fileId")
+                                if (id in retired) expired() else if (kind == "download") {
+                                    """{"kind":"download_chunk","fileId":"$id","fileVersion":${version.canonical},"offset":"0","dataBase64Url":"${data.base64Url()}","sha256":"$digest"}"""
+                                } else {
+                                    retired.add(id)
+                                    """{"kind":"download_complete","fileId":"$id","fileVersion":${version.canonical},"wholeFileSha256":"$digest"}"""
+                                }
+                            }
+                        }
+                        envelope.add("payload", Wire.parse(body.toByteArray()))
+                        return response.body(envelope.toString()).build()
+                    }
+                }
+                connectHost()
+                vm.open(vm.state.shares.single())
+                await { !vm.state.busy }
+                val listing = vm.state.entries
+                val scroll = vm.state.scroll
+                scroll[ViewMode.LIST] = ScrollPosition(12, 43)
+                val sdk = Build.VERSION.SDK_INT
+                try {
+                    ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 28)
+                    repeat(2) {
+                        vm.actions(listing.single())
+                        vm.download(checkNotNull(vm.state.selection))
+                        await { !vm.state.busy }
+                        assertEquals(UiMessage(R.string.downloaded_private), vm.state.message)
+                        assertSame(listing, vm.state.entries)
+                        assertSame(scroll, vm.state.scroll)
+                    }
+                } finally {
+                    ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", sdk)
+                }
+                assertEquals(setOf("id2", "id3"), retired)
+                vm.actions(listing.single())
+                vm.organize(Organize.RENAME, "new.mp4")
+                await { !vm.state.busy }
+                assertEquals(UiMessage(R.string.operation_complete), vm.state.message)
+                assertEquals(if (stat) listOf("id1") else listOf("id1", "id4"), sources)
+                assertEquals(if (stat) listOf("browse", "stat", "stat", "browse") else List(5) { "browse" }, resolutions)
+                assertEquals("new.mp4", vm.state.entries.single().name)
+                assertSame(scroll, vm.state.scroll)
+                assertEquals(ScrollPosition(12, 43), scroll[ViewMode.LIST])
+            }
+        }
+    }
+
+    @Test fun restoreRequiresRecycleOnTheMatchingShareAndPermissionLossPreservesTheList() = Fixture().use {
+        with(it) {
+            server.serveMovie()
+            val normal = server.dispatcher
+            fun tag(id: String) = """{"id":"tag-$id","shareId":"$id","relativePath":"film.mp4","name":"film.mp4","isDirectory":false,"fileVersion":${fileVersion().canonical},"taggedByDevice":"${repo.identity.id}","taggedAt":"2026-12-28T01:02:03Z"}"""
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.target) {
+                    "/v1/shares" -> MockResponse.Builder().body(
+                        "[${permissions("read")},${permissions("full", recycle = true)}]").build()
+                    "/v1/trash/list" -> MockResponse.Builder().body("[${tag("read")},${tag("full")}]").build()
+                    "/v1/trash/restore" -> MockResponse.Builder().code(403)
+                        .body("""{"kind":"file_error","code":"access_denied"}""").build()
+                    else -> normal.dispatch(request)
+                }
+            }
+            connectHost()
+            vm.selectTab(HostTab.TRASH)
+            await { !vm.state.busy }
+            val items = vm.state.trash
+            val before = server.requestCount
+            assertFalse(vm.state.canRestore(items.first()))
+            vm.restoreTrash(items.first())
+            await { !vm.state.busy }
+            assertEquals(before, server.requestCount)
+            assertTrue(vm.state.canRestore(items.last()))
+            vm.restoreTrash(items.last())
+            await { !vm.state.busy }
+            assertEquals(before + 1, server.requestCount)
+            assertEquals(UiMessage(R.string.share_denied), vm.state.message)
+            assertTrue(vm.state.available)
+            assertSame(items, vm.state.trash)
+        }
+    }
+
+    @Test fun mediaFavoritesWithoutPreviewOrStatOpenTheParentAndOfferAllowedActions() = Fixture().use {
+        with(it) {
+            val path = "series/film.mp4"
+            for (id in listOf("nostat", "nopreview")) repo.toggleFavorite(saved.id, id, path, "film.mp4")
+            server.serveMovie()
+            val normal = server.dispatcher
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target == "/v1/shares") return MockResponse.Builder().body(
+                        "[${permissions("nostat", preview = true, download = true)},${permissions("nopreview", stat = true, download = true)}]"
+                    ).build()
+                    return normal.dispatch(request)
+                }
+            }
+            connectHost()
+            for (id in listOf("nostat", "nopreview")) {
+                vm.selectTab(HostTab.FAVORITES)
+                await { !vm.state.busy }
+                vm.openFavorite(vm.state.favorites.single { favorite -> favorite.shareId == id })
+                await { !vm.state.busy }
+                assertEquals(Screen.FOLDER, vm.state.screen)
+                assertEquals(SharePath(id, "series"), vm.state.directory)
+                assertEquals(SharePath(id, path), vm.state.selection?.path)
+                assertTrue(vm.state.share!!.download)
+                assertNull(vm.state.message)
+                vm.dismissSelection()
+                vm.showShares()
+            }
+        }
+    }
+
     @Test fun selectedDocumentsWaitForUnlockAndUploadInOrderWithoutResettingScroll() = Fixture().use {
         with(it) {
             val provider = object : ContentProvider() {
@@ -560,6 +726,12 @@ class LanMvpFlowTest {
             for (code in listOf("file_id_expired", "access_denied", "version_mismatch", null)) {
                 server.dispatcher = object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.target == "/v1/files/browse") {
+                            val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                            val fresh = """{"kind":"entry","fileId":"fresh","expiresAt":"2030-01-01T00:00:00Z","fileVersion":${item.version.canonical},"name":"film.mp4","isDirectory":false}"""
+                            envelope.add("payload", Wire.parse("""{"kind":"page","entries":[$fresh]}""".toByteArray()))
+                            return MockResponse.Builder().body(envelope.toString()).build()
+                        }
                         val body = if (code == null) """{"code":"access_denied"}"""
                             else """{"kind":"file_error","code":"$code"}"""
                         return MockResponse.Builder().code(403).body(body).build()
@@ -575,7 +747,8 @@ class LanMvpFlowTest {
                     assertSame(preview, vm.thumbnails[key])
                 }
             }
-            assertEquals(requests + 4, server.requestCount)
+            // Only explicit expiry triggers the additional parent browse and single retry.
+            assertEquals(requests + 6, server.requestCount)
             assertEquals(Connection.UNVERIFIED, vm.state.connection)
             assertFalse(watching)
             assertTrue(vm.state.entries.isEmpty())

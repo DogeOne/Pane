@@ -29,13 +29,6 @@ internal data class PlaybackRequest(
     val finished: (PlaybackCloseReason) -> Unit
 )
 
-/** The PC grants 120 seconds. Count from before stat, including time spent waiting for
- * the response, and reserve 30 seconds even if the phone's clock runs behind the PC. */
-internal class GrantRenewal(private val statStartedMs: Long, private val expiresAt: Instant) {
-    fun due(elapsedMs: Long, wall: Instant) =
-        elapsedMs - statStartedMs >= 90_000L || wall.plusSeconds(15) >= expiresAt
-}
-
 /** Service-owned. Only the loader, grant acquisition and persistence use worker threads. */
 internal class PlaybackController(context: Context) : Player.Listener {
     private val main = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)

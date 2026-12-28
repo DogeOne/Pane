@@ -78,6 +78,7 @@ data class Playlist(override val sessionId: String, override val timeline: Timel
 /** Only a structured file_error carries a code. A bare 403 rejects the session. */
 class LanFailure(val status: Int, val code: String? = null) : IOException("LAN request failed ($status)") {
     val denied get() = status == 403 && code != null
+    val fileIdExpired get() = denied && code == "file_id_expired"
 }
 class MediaVersionMismatchException : IOException("Media version mismatch")
 
