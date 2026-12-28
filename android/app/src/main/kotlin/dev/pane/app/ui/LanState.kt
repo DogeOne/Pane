@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import com.google.gson.JsonObject
 import dev.pane.app.R
 import dev.pane.app.api.*
+import dev.pane.app.data.FavoriteEntity
 import dev.pane.app.netguard.DirectPathState
 import dev.pane.app.protocol.*
 import java.time.Instant
@@ -50,6 +51,16 @@ internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int
 
 internal data class Computer(val id: String, val name: String, val revoked: Boolean)
 
+internal enum class HostTab(@param:StringRes @get:StringRes val label: Int) {
+    SHARES(R.string.shares), FAVORITES(R.string.favorites), TRASH(R.string.trash)
+}
+
+internal data class Selection(val entry: Entry, val path: SharePath)
+internal data class Destination(val operation: Organize, val folder: SharePath? = null,
+                                val children: List<Entry> = emptyList(), val cursor: String? = null)
+internal data class Transfer(val name: String, val upload: Boolean, val done: Long = 0, val size: Long = -1,
+                             val index: Int = 1, val count: Int = 1)
+
 internal data class LanState(
     val screen: Screen = Screen.COMPUTERS,
     val connection: Connection = Connection.OFFLINE,
@@ -60,6 +71,15 @@ internal data class LanState(
     val lastSyncUtc: Long? = null,
     val diagnostics: Diagnostics? = null,
     val shares: List<Share> = emptyList(),
+    val tab: HostTab = HostTab.SHARES,
+    val favorites: List<FavoriteEntity> = emptyList(),
+    val trash: List<TrashItem> = emptyList(),
+    val transfer: Transfer? = null,
+    val selection: Selection? = null,
+    val destination: Destination? = null,
+    val query: String? = null,
+    val pages: Int = 1,
+    val cursorStale: Boolean = false,
     val share: Share? = null,
     val path: String = "",
     val entries: List<Entry> = emptyList(),
@@ -71,6 +91,10 @@ internal data class LanState(
     val image: Entry? = null
 ) {
     val available get() = connection == Connection.VERIFIED
+    fun canRestore(item: TrashItem) = available && screen == Screen.SHARES && tab == HostTab.TRASH &&
+        shares.any { it.id == item.path.shareId && it.recycle }
+
+    val directory get() = SharePath(checkNotNull(share).id, path)
     val empty get() = !busy && available && message == null && nextCursor == null &&
         ((screen == Screen.SHARES && shares.isEmpty()) || (screen == Screen.FOLDER && entries.isEmpty()))
 
@@ -91,12 +115,13 @@ internal data class LanState(
             entries
         }
         return copy(screen = Screen.FOLDER, share = folder, path = relative, entries = previous + result.entries,
+            pages = if (cursor == null) 1 else pages + 1, query = null, selection = null, cursorStale = false,
             nextCursor = result.nextCursor, scroll = if (cursor == null) ScrollMemory() else scroll,
             busy = false, message = null)
     }
 
     fun denied() = copy(busy = false, message = UiMessage(R.string.share_denied),
-        entries = emptyList(), nextCursor = null)
+        entries = emptyList(), nextCursor = null, selection = null, destination = null, trash = emptyList())
 
     /** Keep the last sync time and a safe in-app destination, never an intent or a fallback URL. */
     fun disconnected(reason: Connection, note: UiMessage?) = LanState(

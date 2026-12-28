@@ -2,6 +2,8 @@ package dev.pane.app.ui
 
 import android.app.Application
 import android.content.*
+import android.net.Uri
+import android.os.Build
 import android.os.IBinder
 import androidx.compose.runtime.*
 import androidx.core.content.edit
@@ -9,6 +11,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pane.app.R
 import dev.pane.app.api.*
+import dev.pane.app.auth.AuthGate
 import dev.pane.app.data.*
 import dev.pane.app.lan.*
 import dev.pane.app.netguard.AndroidPathMonitor
@@ -64,6 +67,10 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
     private var host: String? = null
+    val computerName get() = state.computers.firstOrNull { it.id == host }?.name
+    private var mediaOrigin: LanState? = null
+    private var uploadFolder: SharePath? = null
+    private var picked: List<Uri>? = null
     private var monitor: MonitoredPath? = null
     private var api: PaneLanApi? = null
     private var pairing: PairingClient? = null
@@ -122,11 +129,18 @@ internal class LanViewModel @JvmOverloads constructor(
                     e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
                     e is ExpiredInvite -> note(UiMessage(R.string.invite_expired))
                     e is PairingDeniedException -> note(UiMessage(R.string.pairing_denied))
-                    e is MediaVersionMismatchException -> note(UiMessage(R.string.source_changed))
+                    e is MediaVersionMismatchException || (e is LanFailure && e.fileIdExpired) ->
+                        note(UiMessage(R.string.source_changed))
+                    e is MutationFailure -> note(UiMessage(if (e.uncertain) R.string.operation_uncertain else R.string.operation_failed))
+                    e is DigestMismatch || (e is LanFailure && e.code == "digest_mismatch") ->
+                        note(UiMessage(R.string.digest_mismatch))
+                    e is DocumentFailure -> note(UiMessage(R.string.document_unavailable))
+                    e is IllegalArgumentException && state.available && state.share != null -> note(UiMessage(R.string.invalid_name))
                     e is IllegalArgumentException -> note(UiMessage(R.string.invalid_invite))
                     e is LanFailure && e.denied -> {
                         clearPreviews()
                         folders.clear()
+                        mediaOrigin = null
                         state = state.denied()
                     }
                     e is LanFailure && (e.status == 401 || e.status == 403) ->
@@ -134,10 +148,12 @@ internal class LanViewModel @JvmOverloads constructor(
                     route != null && route != DirectPathState.VERIFIED_LAN ->
                         disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
                     e is LanFailure -> note(UiMessage(R.string.request_failed, e.status))
+                    state.transfer != null -> note(UiMessage(R.string.transfer_failed))
+                    e is InvalidResponse -> note(UiMessage(R.string.operation_failed))
                     else -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
                 }
             } finally {
-                if (isActive) state = state.copy(busy = false, sas = null)
+                if (isActive) state = state.copy(busy = false, sas = null, transfer = null)
             }
         }
     }
@@ -147,6 +163,9 @@ internal class LanViewModel @JvmOverloads constructor(
         routeGeneration++
         clearPreviews()
         folders.clear()
+        mediaOrigin = null
+        picked = null
+        uploadFolder = null
         pairing?.close()
         pairing = null
         ready = null
@@ -254,12 +273,15 @@ internal class LanViewModel @JvmOverloads constructor(
         val (summary, shares, sync) = withContext(Dispatchers.IO) {
             Triple(client.diagnostics(), client.shares(), repository.synced(id))
         }
+        val favorites = withContext(Dispatchers.IO) { repository.favorites(id) }
         folders.clear()
         clearPreviews()
         state = state.copy(screen = Screen.SHARES, connection = Connection.VERIFIED, diagnostics = summary,
+            tab = HostTab.SHARES, favorites = favorites, trash = emptyList(), query = null,
             shares = shares.sortedWith { a, b -> WindowsNaturalComparator.compareNames(a.id, b.id) },
             lastSyncUtc = sync, share = null, path = "", entries = emptyList(), nextCursor = null,
-            scroll = ScrollMemory(), sortBy = preferredSort, sortOrder = preferredOrder, viewMode = preferredView)
+            scroll = if (state.screen == Screen.SHARES) state.scroll else ScrollMemory(),
+            sortBy = preferredSort, sortOrder = preferredOrder, viewMode = preferredView)
         folders.save(state)
     }
 
@@ -269,29 +291,178 @@ internal class LanViewModel @JvmOverloads constructor(
         else if (state.available) run { loadShares(checkNotNull(api), it) }
     }
 
+    fun selectTab(tab: HostTab) {
+        if (state.busy || !state.available || state.screen != Screen.SHARES) return
+        state = state.copy(tab = tab, message = null, trash = emptyList())
+        when (tab) {
+            HostTab.SHARES -> Unit
+            HostTab.FAVORITES -> run { reloadFavorites(it) }
+            HostTab.TRASH -> run {
+                val client = checkNotNull(api)
+                val items = withContext(Dispatchers.IO) { client.listTrash() }
+                state = state.copy(trash = items)
+            }
+        }
+    }
+
+    private suspend fun reloadFavorites(repository: PaneRepository) {
+        val id = checkNotNull(host)
+        val items = withContext(Dispatchers.IO) { repository.favorites(id) }
+        state = state.copy(favorites = items)
+    }
+
+    fun toggleFavorite(item: Selection) {
+        val id = host ?: return
+        if (state.selection != item) return
+        dismissSelection()
+        run { repo ->
+            withContext(Dispatchers.IO) {
+                repo.toggleFavorite(id, item.path.shareId, item.path.relativePath, item.entry.name)
+            }
+            reloadFavorites(repo)
+        }
+    }
+
+    fun unfavorite(item: FavoriteEntity) {
+        if (item.hostId != host || item !in state.favorites) return
+        run { repo ->
+            withContext(Dispatchers.IO) { repo.unfavorite(item.hostId, item.shareId, item.relativePath) }
+            reloadFavorites(repo)
+        }
+    }
+
+    fun openFavorite(item: FavoriteEntity) {
+        if (item.hostId != host || item !in state.favorites || !state.available) return
+        val share = state.shares.find { it.id == item.shareId && it.browse } ?: return note(UiMessage(R.string.share_denied))
+        run { repo ->
+            val client = checkNotNull(api)
+            val path = SharePath(item.shareId, item.relativePath)
+            val entry = if (share.stat) request { client.stat(share.id, path.relativePath, it) }
+                else client.findChild(path)
+            openLocated(repo, share, Selection(entry, path))
+        }
+    }
+
+    fun restoreTrash(item: TrashItem) {
+        if (!state.canRestore(item) || item !in state.trash) return
+        run {
+            val client = checkNotNull(api)
+            try {
+                withContext(Dispatchers.IO) { client.restoreTrash(item.id) }
+            } catch (e: LanFailure) {
+                // Permissions can change after loading the list. A bare 403 still rejects the session.
+                if (!e.denied) throw e
+                return@run note(UiMessage(R.string.share_denied))
+            }
+            folders.invalidate(item.path.parent)
+            state = state.copy(trash = state.trash.filterNot { it.id == item.id }, message = UiMessage(R.string.restored))
+        }
+    }
+
+    fun tagTrash(item: Selection, gate: AuthGate) {
+        val client = api ?: return
+        if (!foreground || state.busy || state.selection != item || state.share?.recycle != true) return
+        dismissSelection()
+        val snapshot = state
+        gate.authorize(client.trashTarget(item.path, item.entry.version)) { token ->
+            if (!foreground || api !== client || state !== snapshot) return@authorize
+            if (token == null) return@authorize note(UiMessage(R.string.trash_auth_failed))
+            run { repo ->
+                val tagged = withContext(Dispatchers.IO) {
+                    client.tagTrash(item.path, item.entry.version, gate, token)
+                }
+                folders.invalidate(item.path.parent)
+                state = state.copy(entries = state.entries.filterNot {
+                    it.version == item.entry.version && it.name == item.entry.name
+                }, cursorStale = state.nextCursor != null,
+                    trash = listOf(tagged) + state.trash.filterNot { it.id == tagged.id },
+                    message = UiMessage(R.string.trashed))
+                folders.save(state)
+                // Recursive search may also contain children of a newly hidden directory.
+                if (state.query != null && item.entry.directory) {
+                    reloadFolder(repo)
+                    note(UiMessage(R.string.trashed))
+                }
+            }
+        }
+    }
+
     fun open(folder: Share, path: String = "", cursor: String? = null) {
         if (state.busy || !state.available || folder !in state.shares) return
         if (!folder.browse) return note(UiMessage(R.string.share_denied))
         if (cursor == null) {
-            folders.visit(FolderKey(folder.id, path))?.let {
-                state = it.restore(state, folder, path)
+            folders.visit(FolderKey(folder.id, path))?.let { snapshot ->
+                if (snapshot.invalidated) run {
+                    fetchFolder(it, folder, path, null, snapshot.sortBy, snapshot.sortOrder, restore = snapshot)
+                } else state = snapshot.restore(state, folder, path)
                 return
             }
-            loadFolder(folder, path, null, preferredSort, preferredOrder)
+            loadFolder(folder, path, preferredSort, preferredOrder)
         } else if (folder == state.share && path == state.path && cursor == state.nextCursor) {
-            loadFolder(folder, path, cursor, state.sortBy, state.sortOrder)
+            more()
         }
     }
 
-    private fun loadFolder(folder: Share, path: String, cursor: String?, by: SortBy, order: SortOrder) = run { repository ->
+    private fun loadFolder(folder: Share, path: String, by: SortBy, order: SortOrder) = run { repository ->
+        fetchFolder(repository, folder, path, null, by, order)
+    }
+
+    private suspend fun fetchFolder(repository: PaneRepository, folder: Share, path: String, cursor: String?,
+                                    by: SortBy, order: SortOrder, query: String? = null,
+                                    restore: FolderSnapshot? = null, extraPage: Boolean = false) {
         val client = checkNotNull(api)
         val id = checkNotNull(host)
-        val (page, sync) = withContext(Dispatchers.IO) {
-            client.browse(folder.id, path, cursor, by, order) to repository.synced(id)
-        }
-        val mode = if (state.share == folder && state.path == path) state.viewMode else preferredView
-        state = state.page(folder, path, page, cursor).copy(lastSyncUtc = sync, sortBy = by, sortOrder = order, viewMode = mode)
+        var token = cursor
+        val pages = (restore?.pages ?: 1) + if (extraPage) 1 else 0
+        val all = mutableListOf<Entry>()
+        var loaded = 0
+        do {
+            val page = request {
+                if (query == null) client.browse(folder.id, path, token, by, order, it)
+                else client.search(folder.id, path, query, token, it)
+            }
+            all.addAll(page.entries)
+            token = page.nextCursor
+            loaded++
+        } while (token != null && loaded < pages)
+        val sync = withContext(Dispatchers.IO) { repository.synced(id) }
+        val mode = restore?.viewMode ?: if (state.share == folder && state.path == path) state.viewMode else preferredView
+        val before = state
+        state = before.page(folder, path, Page(all, token), cursor).copy(lastSyncUtc = sync, sortBy = by,
+            sortOrder = order, viewMode = mode, query = query, busy = true,
+            pages = if (cursor == null) loaded else before.pages + loaded,
+            scroll = restore?.scroll ?: if (cursor != null) before.scroll else ScrollMemory())
         folders.save(state)
+    }
+
+    fun search(text: String) {
+        val folder = state.share ?: return
+        if (!folder.search || text.isBlank() || state.busy) return
+        run { fetchFolder(it, folder, state.path, null, state.sortBy, state.sortOrder, text.trim()) }
+    }
+
+    fun more() {
+        val folder = state.share ?: return
+        val cursor = state.nextCursor ?: return
+        run {
+            // The daemon cursor counts visible entries. After tagging, the next unseen item may have
+            // moved onto a loaded page. Rebuild the prefix once, preserving both scroll anchors.
+            if (state.cursorStale) reloadFolder(it, extraPage = true)
+            else fetchFolder(it, folder, state.path, cursor, state.sortBy, state.sortOrder, state.query)
+        }
+    }
+
+    private suspend fun reloadFolder(repository: PaneRepository, extraPage: Boolean = false) {
+        fetchFolder(repository, checkNotNull(state.share), state.path, null, state.sortBy, state.sortOrder,
+            state.query, restore = FolderSnapshot(state), extraPage = extraPage)
+    }
+
+    fun refreshVisible() {
+        when {
+            state.share != null -> run { reloadFolder(it) }
+            state.tab != HostTab.SHARES -> selectTab(state.tab)
+            else -> refresh()
+        }
     }
 
     fun sort(by: SortBy, order: SortOrder) {
@@ -303,7 +474,7 @@ internal class LanViewModel @JvmOverloads constructor(
             putString("sort", by.name)
             putString("order", order.name)
         }
-        loadFolder(folder, state.path, null, by, order)
+        loadFolder(folder, state.path, by, order)
     }
 
     fun toggleView() {
@@ -315,8 +486,161 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun refresh() {
-        if (state.screen == Screen.FOLDER) loadFolder(checkNotNull(state.share), state.path, null, state.sortBy, state.sortOrder)
+        if (state.screen == Screen.FOLDER) loadFolder(checkNotNull(state.share), state.path, state.sortBy, state.sortOrder)
         else run { loadShares(checkNotNull(api), it) }
+    }
+
+    fun actions(entry: Entry) {
+        if (!state.available || state.busy || entry !in state.entries) return
+        if (state.query == null) state = state.copy(selection = Selection(entry, state.directory.child(entry.name)))
+        else run {
+            val path = checkNotNull(api).locate(state.directory, entry)
+            state = state.copy(selection = Selection(entry, path))
+        }
+    }
+
+    fun dismissSelection() {
+        if (!state.busy) state = state.copy(selection = null, destination = null)
+    }
+
+    fun pickDestination(operation: Organize) {
+        if (state.share?.organize == true && state.selection?.entry?.directory == false &&
+            operation in setOf(Organize.COPY, Organize.MOVE))
+            state = state.copy(destination = Destination(operation), message = null)
+    }
+
+    fun browseDestination(path: SharePath?, more: Boolean = false) {
+        val picker = state.destination ?: return
+        if (state.busy) return
+        if (path == null) {
+            state = state.copy(destination = Destination(picker.operation), message = null)
+            return
+        }
+        if (state.shares.none { it.id == path.shareId && it.organize && it.browse }) return
+        val cursor = if (more) picker.cursor ?: return else null
+        run {
+            val client = checkNotNull(api)
+            val page = request { client.browse(path.shareId, path.relativePath, cursor, call = it) }
+            val children = if (more) picker.children else emptyList()
+            state = state.copy(destination = Destination(picker.operation, path,
+                children + page.entries.filter { it.directory }, page.nextCursor))
+        }
+    }
+
+    fun organize(operation: Organize, name: String) {
+        if (state.busy || !state.available || state.share?.organize != true) return
+        if (!validName(name)) return note(UiMessage(R.string.invalid_name))
+        val source = if (operation == Organize.MKDIR) null else state.selection?.takeUnless { it.entry.directory } ?: return
+        val parent = when (operation) {
+            Organize.MKDIR -> state.directory
+            Organize.RENAME -> checkNotNull(source).path.parent
+            else -> state.destination?.takeIf { it.operation == operation }?.folder ?: return
+        }
+        if (state.shares.none { it.id == parent.shareId && it.organize && it.browse }) return
+        val destination = parent.child(name)
+        if (source?.path == destination) return note(UiMessage(R.string.same_destination))
+        dismissSelection()
+        run { repo ->
+            val client = checkNotNull(api)
+            val id = checkNotNull(host)
+            suspend fun submit(fileId: String?) = withContext(Dispatchers.IO) {
+                client.organize(operation, destination, sourceId = fileId)
+            }
+            if (source == null) submit(null) else {
+                val canStat = state.share?.stat == true
+                FileGrant(source.entry) { client.freshFile(source, canStat) }.withId { submit(it) }
+            }
+            folders.invalidate(parent)
+            if (source != null && operation != Organize.COPY) {
+                folders.invalidate(source.path.parent)
+                withContext(Dispatchers.IO) {
+                    repo.relocateFavorite(id, source.path, destination)
+                }
+                reloadFavorites(repo)
+            }
+            reloadFolder(repo)
+            note(UiMessage(R.string.operation_complete))
+        }
+    }
+
+    fun prepareUpload(): Boolean {
+        if (state.busy || !state.available || state.share?.upload != true) return false
+        uploadFolder = state.directory
+        return true
+    }
+
+    fun documentsPicked(uris: List<Uri>) {
+        val folder = uploadFolder ?: return
+        if (uris.isNotEmpty() && !foreground) {
+            picked = uris
+            return
+        }
+        picked = null
+        uploadFolder = null
+        if (uris.isEmpty() || state.share?.upload != true || state.directory != folder) return
+        folders.invalidate(folder)
+        transfer(Transfer("", true, count = uris.size)) { client, index, progress ->
+            val resolver = app.contentResolver
+            val uri = uris[index]
+            val name = resolver.documentName(uri)
+            val file = Transfer(name, true, index = index + 1, count = uris.size)
+            progress(file)
+            client.uploadFile(folder.child(name), { resolver.openInputStream(uri) ?: throw DocumentFailure() }) {
+                done, size -> progress(file.copy(done = done, size = size))
+            }
+        }
+    }
+
+    fun download(item: Selection) {
+        if (state.selection != item || state.share?.download != true || item.entry.directory) return
+        val initial = Transfer(item.entry.name, false, size = item.entry.version.size)
+        val canStat = state.share?.stat == true
+        dismissSelection()
+        transfer(initial) { client, _, progress ->
+            // Finish retires the reader's grant. Never give it the browser's grant.
+            suspend fun fresh() = client.freshFile(item, canStat)
+            client.saveDownload(app, fresh(), ::fresh) { done, size ->
+                progress(initial.copy(done = done, size = size))
+            }
+        }
+    }
+
+    private suspend fun PaneLanApi.freshFile(item: Selection, canStat: Boolean): Entry {
+        val live = if (canStat) request { stat(item.path.shareId, item.path.relativePath, it) }
+            else findChild(item.path)
+        if (live.directory || live.version != item.entry.version || live.name != item.entry.name)
+            throw MediaVersionMismatchException()
+        if (live.fileId == item.entry.fileId) throw InvalidResponse("Expected a fresh file grant")
+        return live
+    }
+
+    // A dedicated, guarded connection releases upload staging and download pins on every exit.
+    private fun transfer(initial: Transfer, block: suspend (PaneLanApi, Int, (Transfer) -> Unit) -> Unit) = run { repo ->
+        val id = checkNotNull(host)
+        val guard = checkNotNull(monitor).guard
+        state = state.copy(transfer = initial)
+        val job = currentCoroutineContext().job
+        withContext(Dispatchers.IO) {
+            transferGroups(initial.count, { PaneLanApi(BusinessClient.connect(repo, id, guard) {}) }) { client, index ->
+                block(client, index) { progress ->
+                    app.mainExecutor.execute {
+                        if (job.isActive && state.transfer != null) state = state.copy(transfer = progress)
+                    }
+                }
+            }
+        }
+        state = state.copy(transfer = null)
+        if (initial.upload) {
+            reloadFolder(repo)
+            note(UiMessage(R.string.uploaded))
+        } else note(UiMessage(if (Build.VERSION.SDK_INT >= 29) R.string.downloaded else R.string.downloaded_private))
+    }
+
+    fun cancelTransfer() {
+        val current = state.transfer ?: return
+        action?.cancel()
+        state = state.copy(transfer = null, busy = false, message = UiMessage(
+            if (current.upload) R.string.upload_cancelled else R.string.transfer_cancelled))
     }
 
     private fun clearPreviews() {
@@ -345,6 +669,7 @@ internal class LanViewModel @JvmOverloads constructor(
                     route != null && route != DirectPathState.VERIFIED_LAN ->
                         disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
                     thumbnail && ((e is LanFailure && e.denied) || e is MediaVersionMismatchException) -> Unit
+                    e is LanFailure && e.fileIdExpired -> note(UiMessage(R.string.source_changed))
                     e is LanFailure -> if (e.status == 401 || e.status == 403)
                         disconnect(Connection.UNVERIFIED, UiMessage(R.string.share_denied))
                     e is MediaVersionMismatchException -> thumbnails.clear()
@@ -360,10 +685,17 @@ internal class LanViewModel @JvmOverloads constructor(
 
     suspend fun thumbnail(entry: Entry): Preview? = preview(thumbnail = true) { computer, client ->
         val share = checkNotNull(state.share)
-        val path = childPath(entry)
+        val directory = state.directory
+        val search = state.query != null
         val key = ThumbnailKey(computer, entry.version)
-        if (!share.stat && Instant.now() >= entry.expiresAt) thumbnails[key]
-        else thumbnails.load(key) { client.preview(share, path, entry, key.maxSize) }
+        if ((!share.stat || search) && Instant.now() >= entry.expiresAt) thumbnails[key]
+        else thumbnails.load(key) {
+            client.preview(entry, key.maxSize) {
+                // A recursive result has no parent path. Never stat a guessed path.
+                val path = if (search) client.locate(directory, entry) else directory.child(entry.name)
+                client.freshFile(Selection(entry, path), share.stat)
+            }
+        }
     }
 
     // Original reads pin a grant. Close that connection as soon as this one preview is done.
@@ -398,6 +730,15 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun choose(entry: Entry) {
         val share = state.share ?: return
+        if (state.busy || entry !in state.entries) return
+        if (!entry.directory && !entry.isImage && !entry.isVideo) return actions(entry)
+        if (state.query != null) {
+            run { repo ->
+                val path = checkNotNull(api).locate(state.directory, entry)
+                openLocated(repo, share, Selection(entry, path))
+            }
+            return
+        }
         val path = childPath(entry)
         if (entry.directory) return open(share, path)
         if (!share.preview || !share.stat) return note(UiMessage(if (entry.isImage) R.string.preview_permission else R.string.play_permission))
@@ -405,34 +746,59 @@ internal class LanViewModel @JvmOverloads constructor(
             state = state.copy(screen = Screen.IMAGE, image = entry, message = null)
             return
         }
-        run { repository ->
-            val computer = checkNotNull(host)
-            val client = checkNotNull(api)
-            val guard = checkNotNull(monitor).guard
-            val request = withContext(Dispatchers.IO) {
-                fun connect(onEpoch: (Long) -> Unit) =
-                    PaneLanApi(BusinessClient.connect(repository, computer, guard, onEpoch))
-                // The daemon pins an open reader to the probing connection. Release it
-                // before loading progress, even if the service never starts playback.
-                val movie = connect {}.use { probe ->
-                    val live = probe.stat(share.id, path)
-                    if (live.directory || live.version != entry.version) throw MediaVersionMismatchException()
-                    val info = probe.probeMedia(live.fileId, live.version)
-                    Movie(computer, share.id, path, live.version, info.durationMs)
-                }
-                val progress = ResumeProgress(movie, repository, client)
-                PlaybackRequest(movie, progress.load(), progress, ::connect) { reason ->
-                    if (api === client) playbackClosed(reason)
-                }
-            }
-            ready = request
-            if (!bound) {
-                bound = app.bindService(Intent(app, PanePlaybackService::class.java).setAction(PanePlaybackService.LOCAL),
-                    this, Context.BIND_AUTO_CREATE)
-                check(bound)
-            }
-            launchPlayer()
+        run { play(it, share, path, entry) }
+    }
+
+    private suspend fun openLocated(repo: PaneRepository, share: Share, item: Selection) {
+        val (entry, path) = item
+        if (entry.directory) {
+            fetchFolder(repo, share, path.relativePath, null, preferredSort, preferredOrder)
+        } else if ((!entry.isImage && !entry.isVideo) || !share.preview || !share.stat) {
+            fetchFolder(repo, share, path.parent.relativePath, null, preferredSort, preferredOrder)
+            state = state.copy(selection = item)
+        } else {
+            val origin = state.copy(busy = false)
+            if (entry.isImage) {
+                mediaOrigin = origin
+                state = state.copy(screen = Screen.IMAGE, share = share, path = path.parent.relativePath,
+                    entries = listOf(entry), image = entry, nextCursor = null, query = null)
+            } else play(repo, share, path.relativePath, entry, origin)
         }
+    }
+
+    private suspend fun play(repository: PaneRepository, share: Share, path: String, entry: Entry, origin: LanState? = null) {
+        val computer = checkNotNull(host)
+        val client = checkNotNull(api)
+        val guard = checkNotNull(monitor).guard
+        val request = withContext(Dispatchers.IO) {
+            fun connect(onEpoch: (Long) -> Unit) =
+                PaneLanApi(BusinessClient.connect(repository, computer, guard, onEpoch))
+            // The daemon pins an open reader to the probing connection. Release it
+            // before loading progress, even if the service never starts playback.
+            val movie = connect {}.use { probe ->
+                val grant = probe.freshGrant(share.id, path, entry.version)
+                val info = grant.withId { probe.probeMedia(it, entry.version) }
+                Movie(computer, share.id, path, entry.version, info.durationMs)
+            }
+            val progress = ResumeProgress(movie, repository, client)
+            PlaybackRequest(movie, progress.load(), progress, ::connect) { reason ->
+                if (api === client) playbackClosed(reason)
+            }
+        }
+        ready = request
+        if (!bound) {
+            bound = app.bindService(Intent(app, PanePlaybackService::class.java).setAction(PanePlaybackService.LOCAL),
+                this, Context.BIND_AUTO_CREATE)
+            check(bound)
+        }
+        mediaOrigin = origin
+        launchPlayer()
+    }
+
+    private fun returnFromMedia(message: UiMessage? = null) {
+        val browser = mediaOrigin ?: state.copy(screen = Screen.FOLDER, image = null)
+        mediaOrigin = null
+        state = browser.copy(message = message)
     }
 
     private fun playbackClosed(reason: PlaybackCloseReason) {
@@ -444,11 +810,9 @@ internal class LanViewModel @JvmOverloads constructor(
                 disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
             PlaybackCloseReason.ACCESS_DENIED ->
                 disconnect(Connection.UNVERIFIED, UiMessage(R.string.play_denied))
-            PlaybackCloseReason.MEDIA_INVALIDATED ->
-                state = state.copy(screen = Screen.FOLDER, message = UiMessage(R.string.source_changed))
-            PlaybackCloseReason.UNAVAILABLE ->
-                state = state.copy(screen = Screen.FOLDER, message = UiMessage(R.string.play_unavailable))
-            PlaybackCloseReason.VOLUNTARY_CLOSE -> state = state.copy(screen = Screen.FOLDER, message = null)
+            PlaybackCloseReason.MEDIA_INVALIDATED -> returnFromMedia(UiMessage(R.string.source_changed))
+            PlaybackCloseReason.UNAVAILABLE -> returnFromMedia(UiMessage(R.string.play_unavailable))
+            PlaybackCloseReason.VOLUNTARY_CLOSE -> returnFromMedia()
         }
     }
 
@@ -457,7 +821,7 @@ internal class LanViewModel @JvmOverloads constructor(
         val request = ready ?: return
         ready = null
         controller.play(request)
-        state = state.copy(screen = Screen.PLAYER)
+        state = state.copy(screen = Screen.PLAYER, share = state.shares.first { it.id == request.movie.share })
     }
 
     override fun onServiceConnected(name: ComponentName, binder: IBinder) {
@@ -484,14 +848,17 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun back() {
         ready = null
+        if (state.transfer != null) return cancelTransfer()
         if (state.busy && state.screen != Screen.PAIR) {
             action?.cancel()
             state = state.copy(busy = false)
         }
         when (state.screen) {
             Screen.PLAYER -> playback?.finish()
-            Screen.IMAGE -> state = state.copy(screen = Screen.FOLDER, image = null)
-            Screen.FOLDER -> if (state.path.isEmpty()) {
+            Screen.IMAGE -> returnFromMedia()
+            Screen.FOLDER -> if (state.query != null) {
+                open(checkNotNull(state.share), state.path)
+            } else if (state.path.isEmpty()) {
                 showShares()
             } else open(checkNotNull(state.share), state.path.substringBeforeLast('/', ""))
             Screen.PAIR -> {
@@ -502,14 +869,18 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
-    fun foreground() { foreground = true }
+    fun foreground() {
+        foreground = true
+        picked?.let(::documentsPicked)
+    }
 
     fun background() {
         foreground = false
         clearPreviews()
         ready = null
+        if (state.transfer != null) cancelTransfer()
         // A pending stat/probe must not start a new movie after the gate has closed.
-        if (state.screen == Screen.FOLDER && state.busy) {
+        if ((state.screen == Screen.FOLDER || state.screen == Screen.SHARES) && state.busy) {
             action?.cancel()
             state = state.copy(busy = false)
         }

@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -35,6 +36,25 @@ class MainActivity : FragmentActivity() {
     private val lan by viewModels<LanViewModel>()
     private var pip by mutableStateOf(false)
 
+    // Keep launchers registered while the document picker backgrounds and locks Pane.
+    private val document = registerForActivityResult(ActivityResultContracts.OpenDocument()) {
+        lan.documentsPicked(listOfNotNull(it))
+    }
+    private val documents = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
+        lan.documentsPicked(it)
+    }
+
+    internal fun pickDocument(multiple: Boolean) {
+        if (unlocked && lan.prepareUpload()) {
+            try {
+                (if (multiple) documents else document).launch(arrayOf("*/*"))
+            } catch (_: android.content.ActivityNotFoundException) {
+                lan.documentsPicked(emptyList())
+                lan.note(UiMessage(R.string.document_unavailable))
+            }
+        }
+    }
+
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         pip = isInPictureInPictureMode
@@ -51,7 +71,7 @@ class MainActivity : FragmentActivity() {
             )) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     if (unlocked) {
-                        LanApp(lan, this@MainActivity, pip)
+                        LanApp(lan, this@MainActivity, pip, checkNotNull(auth))
                     } else Column(
                         Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(28.dp),
                         verticalArrangement = Arrangement.spacedBy(20.dp)

@@ -16,6 +16,16 @@ import androidx.compose.ui.unit.dp
 
 /** Small 24-unit vectors shared by the browser and the fullscreen controls. */
 internal enum class Glyph(path: String, solid: Boolean = false) {
+    Search("M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 M16 16 L22 22"),
+    Add("M12 4 V20 M4 12 H20"),
+    More("M5 12 H5.5 M11.75 12 H12.25 M18.5 12 H19"),
+    Close("M6 6 L18 18 M18 6 L6 18"),
+    Star("M12 2 L15 9 L22 9 L16.5 14 L18.5 21 L12 17 L5.5 21 L7.5 14 L2 9 L9 9 Z", true),
+    Download("M12 3 V16 M6 10 L12 16 L18 10 M3 17 V21 H21 V17"),
+    Rename("M4 16 L16 4 L20 8 L8 20 L3 21 Z M13 7 L17 11"),
+    Copy("M5 16 H3 V3 H16 V5 M8 8 H21 V21 H8 Z"),
+    Move("M4 6 V4 H20 V20 H4 V18 M2 12 H15 M10 7 L15 12 L10 17"),
+    Trash("M3 6 H21 M9 3 H15 M5 6 L6 21 H18 L19 6 M10 10 V17 M14 10 V17"),
     Folder("M2 6 Q2 4 4 4 H9 L12 7 H20 Q22 7 22 9 V18 Q22 20 20 20 H4 Q2 20 2 18 Z M2 10 H22"),
     Picture("M5 3 H19 Q21 3 21 5 V19 Q21 21 19 21 H5 Q3 21 3 19 V5 Q3 3 5 3 Z M3 17 L9 11 L14 16 L17 13 L21 17 M16 8 H16.3"),
     Video("M5 4 H19 Q22 4 22 7 V17 Q22 20 19 20 H5 Q2 20 2 17 V7 Q2 4 5 4 Z M10 9 L15 12 L10 15 Z"),

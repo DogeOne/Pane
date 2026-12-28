@@ -71,18 +71,20 @@ class PairingClient internal constructor(
 }
 
 class BusinessClient internal constructor(
-    private val hostId: String, private val client: DirectClient, private val detach: () -> Unit
+    internal val hostId: String, private val client: DirectClient,
+    internal val repository: PaneRepository? = null, private val detach: () -> Unit
 ) : Closeable {
     companion object {
         fun connect(
             repository: PaneRepository, host: String, guard: DirectPathGuard, invalidateCache: (Long) -> Unit
         ): BusinessClient = repository.track(host) { pin, detach ->
-            BusinessClient(host, DirectClient(guard, repository.identity, pin, invalidateCache), detach)
+            BusinessClient(host, DirectClient(guard, repository.identity, pin, invalidateCache), repository, detach)
         }
     }
 
     fun diagnostics() = client.execute("GET", "/v1/diagnostics", null)
     fun shares() = client.execute("GET", "/v1/shares", null)
+    fun listTrash() = client.execute("GET", "/v1/trash/list", null)
     val mediaRevision get() = client.mediaRevision
     fun requireActive() = client.requireActive()
 
@@ -103,13 +105,24 @@ class BusinessClient internal constructor(
     }
 
     fun post(route: String, value: JsonObject, call: MediaCall? = null,
-             query: Map<String, String> = emptyMap()): Reply {
+             query: Map<String, String> = emptyMap(), gate: AuthGate? = null, token: OperationAuthToken? = null): Reply {
         require(route in setOf("files/browse", "files/search", "files/stat", "files/organize",
             "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/download/chunk",
             "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
             "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
-            "media/thumbnail", "media/filmstrip", "events/catch-up"))
+            "media/thumbnail", "media/filmstrip", "events/catch-up", "trash/tag", "trash/restore"))
+        if (route == "trash/tag") {
+            val snapshot = value.deepCopy()
+            check(gate != null && token != null && gate.consume(token, trashTarget(snapshot)))
+            return client.execute("POST", "/v1/trash/tag", snapshot, mediaCall = call)
+        }
         return client.execute("POST", "/v1/$route", value, query = query, mediaCall = call)
+    }
+
+    internal fun trashTarget(value: JsonObject): Target {
+        value.exactly("shareId", "relativePath", "fileVersion")
+        val label = hostId + " / " + value.string("shareId") + "/" + value.string("relativePath")
+        return Target(OperationType.DELETE_FILE, label, Wire.canonical(value).sha256().hex())
     }
 
     fun deleteTarget(envelope: JsonObject): Target {

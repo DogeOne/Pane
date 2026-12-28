@@ -55,6 +55,26 @@ class RoomTest {
         context.deleteDatabase("pane.db")
     }
 
+    @Test fun favoritesTogglePersistAndRespectPairingBoundaries() {
+        val name = "电影/二.mp4"
+        repo.paired("other", "Laptop", pin, null, secret)
+        assertTrue(repo.toggleFavorite("pc", "movies", name, "二.mp4"))
+        assertTrue(repo.toggleFavorite("other", "movies", name, "二.mp4"))
+        assertFalse(repo.isFavorite("pc", "other", name))
+        db.close()
+        open()
+        assertEquals(FavoriteEntity("pc", "movies", name, "二.mp4", now), repo.favorites("pc").single())
+        assertFalse(repo.toggleFavorite("pc", "movies", name, "二.mp4"))
+        assertFalse(repo.isFavorite("pc", "movies", name))
+        assertTrue(repo.toggleFavorite("pc", "movies", name, "二.mp4"))
+        repo.revoke("pc")
+        assertTrue(repo.favorites("pc").isEmpty())
+        assertTrue(repo.isFavorite("other", "movies", name))
+        assertThrows(IllegalStateException::class.java) { repo.toggleFavorite("pc", "movies", name, "二.mp4") }
+        repo.rotateIdentity()
+        assertTrue(repo.favorites("other").isEmpty())
+    }
+
     @Test fun offlineRestartKeepsSyncAndProgress() {
         val movie = Movie("pc", "movies", "nested/test.mp4", fileVersion(), 60000)
         fun resume(target: Movie) = ResumeProgress(target, { throw IOException() },

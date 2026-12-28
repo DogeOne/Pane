@@ -65,6 +65,8 @@ internal interface StateDao {
     @Upsert fun save(value: FavoriteEntity)
     @Query("SELECT * FROM FavoriteEntity WHERE hostId=:host ORDER BY createdAtUtc DESC")
     fun favorites(host: String): List<FavoriteEntity>
+    @Query("SELECT EXISTS(SELECT 1 FROM FavoriteEntity WHERE hostId=:host AND shareId=:share AND relativePath=:path)")
+    fun isFavorite(host: String, share: String, path: String): Boolean
     @Query("DELETE FROM FavoriteEntity WHERE hostId=:host AND (:share IS NULL OR shareId=:share) AND (:path IS NULL OR relativePath=:path)")
     fun removeFavorites(host: String, share: String?, path: String?)
     @Upsert fun save(value: PlaybackProgressEntity)
