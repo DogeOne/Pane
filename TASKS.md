@@ -171,6 +171,30 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1`
 
+### P1 体验打磨（用户追加）
+
+- [ ] **T11｜Android 端全面中文化与双语资源化（跟随系统语言自动切换中文/英文）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 在 `android/app/src/main/res/values/strings.xml`（英文）与 `android/app/src/main/res/values-zh-rCN/strings.xml`（自然地道的简体中文）抽离全部用户可见文案，覆盖指纹锁屏与生物识别弹窗、连接状态徽章与诊断、Android 17 局域网权限引导、扫码/手动配对与 6 位核对码界面、共享目录与文件浏览、撤权与轮换身份确认弹窗、Media3 播放器控制/画质/手势/画中画提示。
+    - 严禁修改底层协议字段、HTTP 头、错误枚举语义或安全边界；保留并新增中文 locale（`zh-CN`）下的 Robolectric UI/资源回归测试，确保 `testDebugUnitTest lintDebug assembleDebug` 全绿。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
+
+- [ ] **T12｜Windows 轻量桌面端 `pane-desktop.exe`（系统托盘 + Edge WebView2 图形控制台 + 原生文件夹选择器）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 新增 `daemon/internal/desktop` 与 `daemon/cmd/pane-desktop`（零 CGO `CGO_ENABLED=0`，无终端黑框 `-ldflags="-H=windowsgui"`），单程序内托管 `paned` 服务，同时完全兼容现有 `paned.exe` 与 `panectl.exe` CLI。
+    - 原生 Windows 系统托盘（`Shell_NotifyIconW` 图标、悬停状态、右键菜单：打开面板/配对新手机/退出 Pane；关闭主窗最小化到托盘不断播）。
+    - 基于 Windows 11 自带 Edge WebView2 运行时构建本地独立桌面窗口（进程内绑定/受保护本地桥接，不向局域网暴露任何控制台端口），提供简洁现代的中/英双语界面（默认跟随系统语言，支持一键切换中文/English）：
+      - 服务运行总览（局域网 IP、44771/44772 端口、mDNS 状态、活跃连接/电源防休眠状态、脱敏直连诊断）；
+      - 共享目录管理（调用原生 Windows `IFileOpenDialog` 文件夹选择器挑选目录、可视化勾选浏览/搜索/信息/预览/下载/上传/整理权限开关、移除共享）；
+      - 图形配对中心（一键生成高清矢量二维码 + `pane://pair?...` 链接、收到手机连接后自动弹窗显示 6 位核对码并由用户鼠标点击「确认配对 / 拒绝」——严禁自动跳过核对码）；
+      - 已配对设备管理（查看已配对/已撤权手机、一键立即撤权）。
+    - 补齐 `daemon/internal/desktop` 单元测试，验证零 CGO 构建、无终端窗口运行逻辑与优雅退出零泄漏。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 -v ./internal/desktop/... ./cmd/pane-desktop/...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go build -ldflags='-H=windowsgui' -o ../build/pane-desktop.exe ./cmd/pane-desktop"`
+
 ---
 
 ## 五、后续阶段路线图（P2–P6，待 P0/P1 真机验收通过后展开子任务）
