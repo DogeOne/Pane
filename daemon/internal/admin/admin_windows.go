@@ -36,6 +36,11 @@ type Share struct {
 	Permissions files.Permissions `json:"permissions"`
 }
 
+type ShareUpdate struct {
+	ID          string            `json:"shareId"`
+	Permissions files.Permissions `json:"permissions"`
+}
+
 type ID struct {
 	ID string `json:"id"`
 }

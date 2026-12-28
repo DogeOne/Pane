@@ -56,6 +56,40 @@ func TestEmbeddedPageAndBridge(t *testing.T) {
 	}
 }
 
+func TestSharePermissionEditor(t *testing.T) {
+	for _, label := range []string{"编辑权限", "Edit permissions", "保存", "Save", "取消", "Cancel", "share.update", "editPermissions", "saveEdit"} {
+		if !strings.Contains(page("test", true), label) {
+			t.Errorf("missing permission editor asset %q", label)
+		}
+	}
+	dir, root := t.TempDir(), t.TempDir()
+	c := launch(t, dir)
+	check(t, c.AddShare("music", root, files.Permissions{Browse: true}))
+	recycle := files.Permissions{Recycle: true}
+	if c.UpdateShare("bad/id", recycle) != errInvalidID || c.UpdateShare("music", files.Permissions{}) != errPermissions ||
+		c.UpdateShare("missing", recycle) != errAdmin {
+		t.Fatal("accepted invalid edit")
+	}
+	check(t, c.UpdateShare("music", recycle))
+	list, err := c.ListShares()
+	check(t, err)
+	if len(list) != 1 || list[0].Permissions != recycle {
+		t.Fatal("recycle-only edit failed", list)
+	}
+	req, ok := parseRequest(`{"key":"test","id":1,"method":"share.update","target":"music","permissions":{"preview":true,"stat":true}}`, "test")
+	if !ok {
+		t.Fatal("bridge rejected valid edit")
+	}
+	_, err = c.handle(req)
+	check(t, err)
+	check(t, c.Close())
+	list, err = launch(t, dir).ListShares()
+	check(t, err)
+	if len(list) != 1 || list[0].ID != "music" || list[0].Path != root || list[0].Permissions != (files.Permissions{Stat: true, Preview: true}) {
+		t.Fatal("bridge edit not retained across restart", list)
+	}
+}
+
 func TestIconAndQRCode(t *testing.T) {
 	if binary.LittleEndian.Uint32(iconData) != 65536 || binary.LittleEndian.Uint16(iconData[4:]) < 4 {
 		t.Fatal("invalid ico")
@@ -241,6 +275,9 @@ func TestNativeWebView(t *testing.T) {
 	}
 	cfg := loopback(t.TempDir())
 	cfg.StartMinimized = true
+	seed := launch(t, cfg.DataDir)
+	check(t, seed.AddShare("sample", t.TempDir(), files.Permissions{Preview: true}))
+	check(t, seed.Close())
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
 	original := javascript
@@ -248,7 +285,7 @@ func TestNativeWebView(t *testing.T) {
 	// Exercise actual DOM events, both languages, status and the QR renderer.
 	// Never trigger an approval or open an interactive dialog in a test.
 	javascript += `
- const testTimer = setInterval(() => {
+ const testTimer = setInterval(async () => {
    if (!document.querySelector('#ports').textContent.includes('/')) return;
    clearInterval(testTimer);
    document.querySelector('.langs button[lang="zh-CN"]').click();
@@ -260,6 +297,26 @@ func TestNativeWebView(t *testing.T) {
    if (document.querySelector('#title').textContent !== '回收站') return;
    document.querySelector('.langs button[lang="en"]').click();
    if (document.querySelector('#title').textContent !== 'Trash' || recycle.nextSibling.textContent !== 'Tag for trash (PC review)') return;
+   const find = selector => document.querySelector(selector);
+   const pause = () => new Promise(resolve => setTimeout(resolve, 100));
+   find('[data-tab="shares"]').click();
+   while (!find('#shareList article button')) await pause();
+   const edit = find('#shareList article button');
+   if (edit.textContent !== 'Edit permissions') return;
+   edit.click();
+   const preview = find('#editPermissions input[name="preview"]'), save = find('#saveEdit');
+   if (!find('#shareEditor').open || !preview.checked || save.disabled) return;
+   preview.click();
+   if (!save.disabled) return;
+   find('#cancelEdit').click();
+   if (find('#shareEditor').open) return;
+   edit.click();
+   if (!preview.checked) return;
+   preview.click();
+   find('#editPermissions input[name="recycle"]').click();
+   if (save.disabled) return;
+   save.click();
+   while (find('#shareEditor').open || find('#shareList article p')?.textContent !== 'Tag for trash (PC review)') await pause();
    document.querySelector('[data-tab="home"]').click();
    if (document.querySelector('#title').textContent !== 'Overview') return;
    document.querySelector('[data-tab="pair"]').click();

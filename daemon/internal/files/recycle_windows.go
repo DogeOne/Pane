@@ -357,7 +357,8 @@ func (r *Registry) Restore(device string, dest Target, rec *Receipt) error {
 	if err != nil {
 		return err
 	}
-	if d.owner != rec.owner || !d.perms.Organize || !d.perms.Recycle ||
+	// Permission edits keep the same pinned root, removal and re-addition do not.
+	if rec.owner == nil || d.owner.anchor != rec.owner.anchor || !d.perms.Organize || !d.perms.Recycle ||
 		d.parent.path+`\`+d.name != `\\?\`+volume(rec.data.path)+rec.original[2:] {
 		return AccessDenied
 	}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json/v2"
@@ -56,6 +57,106 @@ func TestBrowseQueryAndPages(t *testing.T) {
 	x.p.call("files/browse?sortBy=size&sortOrder=desc", req, &last)
 	if len(last.Entries) != 2 || last.Next != "" || last.Entries[0].Name != "第2集.mp4" || last.Entries[1].Name != "第1集.mp4" {
 		t.Fatal("unexpected last page")
+	}
+}
+
+func TestAPKThumbnailAndShareUpdateHTTP(t *testing.T) {
+	x := setupPhone(t, false)
+	const path = "media/thumbnail"
+	var pngData bytes.Buffer
+	must(t, png.Encode(&pngData, image.NewRGBA(image.Rect(0, 0, 384, 192))))
+	makeArchive := func(name, icon string, data []byte, manifest bool) media.Source {
+		t.Helper()
+		var buf bytes.Buffer
+		z := zip.NewWriter(&buf)
+		if manifest {
+			m, err := z.Create("AndroidManifest.xml")
+			must(t, err)
+			_, err = m.Write([]byte("<manifest/>"))
+			must(t, err)
+		}
+		f, err := z.Create(icon)
+		must(t, err)
+		_, err = f.Write(data)
+		must(t, err)
+		must(t, z.Close())
+		must(t, os.WriteFile(filepath.Join(x.share.Path, name), buf.Bytes(), 0600))
+		return x.p.statFile(name)
+	}
+	const launcher = "res/mipmap-xxxhdpi-v4/ic_launcher.png"
+	src := makeArchive("app.apk", launcher, pngData.Bytes(), true)
+	x.p.raw("POST", path, makeArchive("ordinary.zip", launcher, pngData.Bytes(), false), nil, 422)
+	x.p.raw("POST", path, makeArchive("vector.apk", "res/mipmap-anydpi-v26/ic_launcher.xml", []byte("<adaptive-icon/>"), true), nil, 422)
+	x.p.raw("POST", path, makeArchive("corrupt.apk", launcher, []byte("bad"), true), nil, 422)
+	req := media.ThumbnailRequest{Source: src, MaxSize: 96}
+	data, err := json.Marshal(req)
+	must(t, err)
+	raw, _ := x.p.do("POST", "/v1/"+path, data, nil, 200)
+	got, err := crypto.DecodeWire[media.Preview](raw)
+	must(t, err)
+	if got.Source != src || got.ContentType != "image/jpeg" || got.Width != 96 || got.Height != 48 || bytes.Contains(raw, []byte("durationMs")) {
+		t.Fatal("incorrect APK preview metadata")
+	}
+	jpg, err := crypto.Decode(got.Data)
+	must(t, err)
+	im, err := jpeg.Decode(bytes.NewReader(jpg))
+	must(t, err)
+	if im.Bounds() != image.Rect(0, 0, 96, 48) || color.GrayModel.Convert(im.At(48, 24)).(color.Gray).Y < 250 {
+		t.Fatal("incorrect APK dimensions or alpha background", im.Bounds())
+	}
+	stale := req
+	stale.Version.Size++
+	var denied files.Rejection
+	x.p.raw("POST", path, stale, &denied, 403)
+	if denied != files.Reject(files.VersionMismatch) {
+		t.Fatal(denied)
+	}
+
+	update := admin.ShareUpdate{ID: x.share.ID, Permissions: files.Permissions{Stat: true}}
+	epoch := x.s.registry.PolicyFor("phone")
+	for _, bad := range []any{
+		admin.ShareUpdate{ID: x.share.ID}, admin.ShareUpdate{Permissions: update.Permissions},
+		admin.ShareUpdate{ID: "missing", Permissions: update.Permissions}, x.share,
+	} {
+		if x.a.Call(t.Context(), "share/update", bad, nil) == nil {
+			t.Fatal("accepted bad share edit", bad)
+		}
+	}
+	x.p.raw("POST", "share/update", update, nil, 404)
+	x.p.do("POST", "/share/update", data, nil, 404)
+	if epoch.Err() != nil {
+		t.Fatal("rejected edit affected live permissions")
+	}
+	must(t, x.a.Call(t.Context(), "share/update", update, nil))
+	if epoch.Err() == nil {
+		t.Fatal("share edit did not change policy")
+	}
+	x.p.raw("POST", path, req, nil, 403)
+	req.Source = x.p.statFile("app.apk")
+	x.p.raw("POST", path, req, &denied, 403)
+	if denied != files.Reject(files.AccessDenied) {
+		t.Fatal(denied)
+	}
+	update.Permissions.Preview = true
+	must(t, x.a.Call(t.Context(), "share/update", update, nil))
+	req.Source = x.p.statFile("app.apk")
+	var again media.Preview
+	x.p.raw("POST", path, req, &again, 200)
+	if again.Source != req.Source || again.Data != got.Data {
+		t.Fatal("incorrect rendition after granting preview")
+	}
+	// Revoke the device grants while keeping the transport alive to check
+	// the HTTP denial. Unpairing also closes the mTLS connection.
+	x.s.registry.RevokeDevice("phone")
+	x.p.raw("POST", path, req, &denied, 403)
+	if denied != files.Reject(files.FileIDExpired) {
+		t.Fatal(denied)
+	}
+	req.Source = x.p.statFile("app.apk")
+	must(t, os.WriteFile(filepath.Join(x.share.Path, "app.apk"), []byte("changed"), 0600))
+	x.p.raw("POST", path, req, &denied, 403)
+	if denied != files.Reject(files.VersionMismatch) {
+		t.Fatal(denied)
 	}
 }
 

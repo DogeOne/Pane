@@ -267,6 +267,17 @@ func (c *Controller) AddShare(id, path string, perms files.Permissions) error {
 	}
 	return nil
 }
+
+func (c *Controller) UpdateShare(id string, perms files.Permissions) error {
+	if !crypto.ValidID(id) {
+		return errInvalidID
+	}
+	if perms == (files.Permissions{}) {
+		return errPermissions
+	}
+	return c.call("share/update", admin.ShareUpdate{ID: id, Permissions: perms}, nil)
+}
+
 func (c *Controller) RemoveShare(id string) error {
 	return c.call("share/remove", admin.ID{ID: id}, nil)
 }

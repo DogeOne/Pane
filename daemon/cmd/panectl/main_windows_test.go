@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"pane/daemon/internal/admin"
+	"pane/daemon/internal/files"
 	"pane/daemon/internal/server"
 )
 
@@ -44,6 +45,21 @@ func TestLocalCommands(t *testing.T) {
 	runCmd("share", "add", "music", root, "--browse", "--search", "--stat", "--preview", "--download", "--upload", "--organize", "--recycle")
 	var shares []admin.Share
 	if err = json.Unmarshal([]byte(runCmd("share", "list")), &shares); err != nil || len(shares) != 1 || !shares[0].Permissions.Recycle || !shares[0].Permissions.Download || shares[0].Path != root {
+		t.Fatal(err, shares)
+	}
+	for _, args := range [][]string{{}, {"--browse=false"}, {"--unknown"}, {root, "--stat"}} {
+		if run(t.Context(), append([]string{"--data-dir", dir, "share", "update", "music"}, args...), nil, io.Discard) == nil {
+			t.Fatal("accepted invalid permission update", args)
+		}
+	}
+	runCmd("share", "update", "music", "--recycle")
+	want := admin.Share{ID: "music", Path: root, Permissions: files.Permissions{Recycle: true}}
+	if err = json.Unmarshal([]byte(runCmd("share", "list")), &shares); err != nil || len(shares) != 1 || shares[0] != want {
+		t.Fatal(err, shares)
+	}
+	runCmd("share", "update", "music", "--browse", "--search", "--stat", "--preview", "--upload", "--download", "--organize")
+	want.Permissions = files.Permissions{Browse: true, Search: true, Stat: true, Preview: true, Upload: true, Download: true, Organize: true}
+	if err = json.Unmarshal([]byte(runCmd("share", "list")), &shares); err != nil || len(shares) != 1 || shares[0] != want {
 		t.Fatal(err, shares)
 	}
 	runCmd("share", "remove", "music")

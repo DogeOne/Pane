@@ -48,6 +48,7 @@
     approve:['确认配对','Confirm Pairing'], reject:['拒绝','Reject'], succeeded:['配对成功','Phone paired'], rejected:['已拒绝配对','Pairing rejected'],
     expired:['二维码已过期，请重新生成。','This code expired. Generate a new one.'], error:['配对已中断，请重试。','Pairing interrupted. Try again.'],
     shareID:['共享 ID','Share ID'], path:['本地文件夹','Local folder'], pick:['选择文件夹','Pick Folder'], add:['添加共享','Add Share'],
+    editPermissions:['编辑权限','Edit permissions'], save:['保存','Save'], updated:['已保存共享权限','Share permissions saved'],
     permissions:['允许手机执行的操作','Phone permissions'], browse:['浏览','Browse'], stat:['信息','Info'], preview:['预览','Preview'],
     search:['搜索','Search'], download:['下载','Download'], upload:['上传','Upload'], organize:['整理','Organize'], recycle:['标记回收（桌面端复核）','Tag for trash (PC review)'],
     trash:['回收站','Trash'], emptyTrash:['没有待复核的项目','No items to review'],
@@ -85,13 +86,18 @@
     if (className) el.className = className;
     return el;
   }
-  permissions.forEach((name, i) => {
-    const label = node('label'), box = node('input'), caption = node('span');
-    caption.dataset.t = name;
-    Object.assign(box, {type:'checkbox', name, checked:i < 3});
-    label.append(box, caption);
-    $('permissions').append(label);
-  });
+  for (const field of ['permissions','editPermissions']) {
+    permissions.forEach((name, i) => {
+      const label = node('label'), box = node('input'), caption = node('span');
+      caption.dataset.t = name;
+      Object.assign(box, {type:'checkbox', name, defaultChecked:i < 3});
+      label.append(box, caption);
+      $(field).append(label);
+    });
+  }
+  function selectedPermissions(field) {
+    return Object.fromEntries([...field.elements].map(box => [box.name,box.checked]));
+  }
   let toastTimer;
   function notice(name, detail = '') {
     set('toast', t(name) + detail);
@@ -246,6 +252,38 @@
     dialog.showModal();
     return new Promise(resolve => { dialog.onclose = () => resolve(dialog.returnValue === 'yes'); });
   }
+  const editor = $('shareEditor'), options = $('editPermissions'), save = $('saveEdit');
+  function validateEdit() {
+    save.disabled = options.disabled || !options.querySelector('input:checked');
+  }
+  function editShare(item) {
+    set('editShareID', item.shareId);
+    set('editPath', item.path);
+    set('editError', '');
+    for (const box of options.elements) box.checked = item.permissions[box.name];
+    validateEdit();
+    editor.showModal();
+  }
+  options.onchange = validateEdit;
+  $('cancelEdit').onclick = () => editor.close();
+  editor.oncancel = event => { if (options.disabled) event.preventDefault(); };
+  $('editForm').onsubmit = async event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const target = $('editShareID').textContent;
+    const permissions = selectedPermissions(options);
+    options.disabled = $('cancelEdit').disabled = save.disabled = true;
+    try {
+      await call('share.update', {target, permissions});
+      editor.close();
+      notice('updated');
+      refresh();
+    } catch (err) { set('editError', t(err)); }
+    finally {
+      options.disabled = $('cancelEdit').disabled = false;
+      validateEdit();
+    }
+  };
   function renderList(list, items, isShares) {
     if (!items) return;
     const content = document.createDocumentFragment();
@@ -264,6 +302,9 @@
       card.append(info);
       if (isShares) {
         info.append(node('code', item.path), node('p', permissions.filter(k => item.permissions[k]).map(t).join(' · ')));
+        const edit = node('button', t('editPermissions'));
+        edit.onclick = () => editShare(item);
+        card.append(edit);
       } else {
         title.append(node('span', t(item.status), item.status === 'active' ? 'badge' : 'badge off'));
         const pin = node('code', 'SPKI  ' + item.fingerprint.slice(0,16));
@@ -371,11 +412,10 @@
     event.preventDefault();
     if ($('add').disabled) return;
     $('add').disabled = true;
-    const granted = Object.fromEntries([...all('#permissions input')].map(b => [b.name,b.checked]));
+    const granted = selectedPermissions($('permissions'));
     try {
       await call('add', {target:$('shareID').value.trim(), path:$('path').value, permissions:granted});
       $('shareForm').reset();
-      all('#permissions input').forEach((box,i) => { box.checked = i < 3; });
       notice('added');
       refresh();
     } catch (err) { notice(err); }

@@ -58,3 +58,76 @@ func TestA4VerifiedStreamAndRange(t *testing.T) {
 		t.Fatalf("got %q", data)
 	}
 }
+
+func TestUpdatePermissions(t *testing.T) {
+	r, root := fixture(t)
+	sub := filepath.Join(root, "sub")
+	must(t, os.Mkdir(sub, 0700))
+	must(t, os.WriteFile(filepath.Join(sub, "clip"), []byte("data"), 0600))
+	must(t, r.Add("inner", sub, Permissions{Stat: true}))
+	must(t, r.Protect(t.TempDir()))
+	target := Path("main", "sub/clip")
+	inner := Path("inner", "clip")
+	for _, id := range []string{"", "unknown"} {
+		want(t, r.UpdatePermissions(id, full, func() error {
+			t.Fatal("persisted invalid share")
+			return nil
+		}), AccessDenied)
+	}
+	denied := func() {
+		t.Helper()
+		for _, path := range []Target{target, inner} {
+			_, err := r.OpenVerifiedReader(t.Context(), device, path, Preview, nil)
+			want(t, err, AccessDenied)
+		}
+	}
+	denied()
+	old := r.begin(device)
+	defer old.close()
+	var saved bool
+	must(t, r.UpdatePermissions("inner", full, func() error { saved = true; return nil }))
+	if !saved || old.current() || old.shares["inner"].Preview || r.PolicyFor(device).Err() != nil {
+		t.Fatal("failed to publish an independent policy snapshot")
+	}
+	entry, err := r.Stat(device, target)
+	must(t, err)
+	active, err := r.OpenVerifiedReader(t.Context(), device, ID(entry.FileID), Preview, &entry.Version)
+	must(t, err)
+	defer active.Close()
+	snapshot, err := r.OpenVerifiedReader(t.Context(), device, SnapshotID(entry.FileID), Preview, &entry.Version)
+	must(t, err)
+	defer snapshot.Close()
+	epoch := r.PolicyFor(device)
+	if err = r.UpdatePermissions("inner", Permissions{Stat: true}, func() error { return io.ErrShortWrite }); err != io.ErrShortWrite {
+		t.Fatal(err)
+	}
+	if epoch.Err() != nil || r.PolicyFor(device) != epoch {
+		t.Fatal("failed persistence changed policy")
+	}
+	_, err = active.ReadAt(make([]byte, 4), 0)
+	must(t, err)
+	must(t, r.UpdatePermissions("inner", Permissions{Stat: true}, nil))
+	if epoch.Err() == nil {
+		t.Fatal("stale epoch")
+	}
+	for _, reader := range []*VerifiedReader{active, snapshot} {
+		select {
+		case <-reader.Done():
+		default:
+			t.Fatal("reader survived overlapping policy change")
+		}
+		_, err = reader.ReadAt(make([]byte, 1), 0)
+		want(t, err, AccessDenied)
+	}
+	_, err = r.Stat(device, ID(entry.FileID))
+	want(t, err, FileIDExpired)
+	denied()
+	must(t, r.UpdatePermissions("main", Permissions{Stat: true}, nil))
+	must(t, r.UpdatePermissions("inner", full, nil))
+	denied()
+	for _, s := range r.Shares() {
+		if s.Preview {
+			t.Fatal("overlap did not restrict share listing", s)
+		}
+	}
+}
