@@ -123,6 +123,27 @@ type route struct {
 	nodes []*node
 }
 
+// PinWorkspace validates a local working directory against the private tree
+// by volume and normalized long name. Hold the route until the CLI exits so
+// a replacement directory cannot redirect later tool calls.
+func PinWorkspace(path, private string) (release func(), err error) {
+	var pins route
+	defer func() {
+		if err != nil {
+			pins.close()
+		}
+	}()
+	d, err := pins.root(path)
+	if err != nil {
+		return nil, err
+	}
+	host, err := pins.root(private)
+	if err != nil || within(d.path, host.path) {
+		return nil, AccessDenied
+	}
+	return pins.close, nil
+}
+
 func (r *route) close() {
 	for i := len(r.nodes) - 1; i >= 0; i-- {
 		r.nodes[i].Close()

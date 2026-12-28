@@ -15,10 +15,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
-	"golang.org/x/sys/windows"
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/files"
@@ -81,29 +79,6 @@ type encoderStatus struct {
 	HEVC bool `json:"hevc"`
 }
 
-// The daemon's optional CLI capability probes must never create consoles.
-func hiddenProbe(ctx context.Context, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	cmd.WaitDelay = time.Second
-	var out limitedOutput
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Run(); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-type limitedOutput []byte
-
-func (b *limitedOutput) Write(p []byte) (int, error) {
-	if len(*b)+len(p) > 64<<10 {
-		return 0, errors.New("probe output too large")
-	}
-	*b = append(*b, p...)
-	return len(p), nil
-}
-
 func hasTools(dir string) bool {
 	for _, name := range []string{"ffmpeg.exe", "ffprobe.exe"} {
 		info, err := os.Stat(filepath.Join(dir, name))
@@ -139,7 +114,7 @@ func Start(cfg Config) (*Controller, error) {
 	dir, found := mediaDir(cfg.FFmpegDir, exe)
 	host, err := server.Start(server.Config{
 		DataDir: cfg.DataDir, MTLSAddr: cfg.MTLSAddr, PairAddr: cfg.PairAddr,
-		AdminAddr: "127.0.0.1:0", DisableMDNS: cfg.DisableMDNS, FFmpegDir: dir, AgentRunner: hiddenProbe,
+		AdminAddr: "127.0.0.1:0", DisableMDNS: cfg.DisableMDNS, FFmpegDir: dir,
 	})
 	if err != nil {
 		return nil, errStart
@@ -188,25 +163,28 @@ func (c *Controller) call(method string, input, output any) error {
 }
 
 type Status struct {
-	HostDeviceID      string               `json:"hostDeviceId"`
-	Fingerprint       string               `json:"hostKeyFingerprint"`
-	ShortFingerprint  string               `json:"shortFingerprint"`
-	PairPort          uint16               `json:"pairPort"`
-	MTLSPort          uint16               `json:"mtlsPort"`
-	LAN               []string             `json:"lan"`
-	LANHint           string               `json:"lanHint"`
-	BusinessAddress   string               `json:"businessAddress"`
-	PairedDevices     int                  `json:"pairedDevices"`
-	ActiveShares      int                  `json:"activeShares"`
-	TrashCount        int                  `json:"trashCount"`
-	ActiveConnections int                  `json:"activeConnections"`
-	MDNS              bool                 `json:"mdns"`
-	PowerLeases       int                  `json:"powerLeases"`
-	Lifecycle         lifecycle.Diagnostic `json:"lifecycle"`
-	Netguard          string               `json:"netguard"`
-	Direct            bool                 `json:"direct"`
-	FFmpeg            bool                 `json:"ffmpeg"`
-	NVENC             *encoderStatus       `json:"nvenc"`
+	HostDeviceID        string               `json:"hostDeviceId"`
+	Fingerprint         string               `json:"hostKeyFingerprint"`
+	ShortFingerprint    string               `json:"shortFingerprint"`
+	PairPort            uint16               `json:"pairPort"`
+	MTLSPort            uint16               `json:"mtlsPort"`
+	LAN                 []string             `json:"lan"`
+	LANHint             string               `json:"lanHint"`
+	BusinessAddress     string               `json:"businessAddress"`
+	PairedDevices       int                  `json:"pairedDevices"`
+	ActiveShares        int                  `json:"activeShares"`
+	TrashCount          int                  `json:"trashCount"`
+	ActiveAgentSessions int                  `json:"activeAgentSessions"`
+	PendingApprovals    int                  `json:"pendingApprovals"`
+	SunshineRunning     bool                 `json:"sunshineRunning"`
+	ActiveConnections   int                  `json:"activeConnections"`
+	MDNS                bool                 `json:"mdns"`
+	PowerLeases         int                  `json:"powerLeases"`
+	Lifecycle           lifecycle.Diagnostic `json:"lifecycle"`
+	Netguard            string               `json:"netguard"`
+	Direct              bool                 `json:"direct"`
+	FFmpeg              bool                 `json:"ffmpeg"`
+	NVENC               *encoderStatus       `json:"nvenc"`
 }
 
 func (c *Controller) Status() (Status, error) {
@@ -229,7 +207,7 @@ func (c *Controller) Status() (Status, error) {
 		}
 		s.Netguard, s.Direct = conn.State, conn.TransmissionAllowed
 	}
-	s.LAN = lanAddresses()
+	s.LAN = netguard.LANAddresses()
 	s.LANHint = suggest(c.pairAddr, s.PairPort, s.LAN)
 	s.BusinessAddress = suggest(c.businessAddr, s.MTLSPort, s.LAN)
 	s.FFmpeg, s.NVENC = c.ffmpeg, c.encoder.Load()

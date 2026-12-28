@@ -61,6 +61,8 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	// playback nor bulk writes can take a control or cancellation slot.
 	var slots chan struct{}
 	switch {
+	case strings.HasPrefix(op, "agents/"):
+		slots = c.server.agentSlots
 	case strings.HasPrefix(op, "files/download/") || strings.HasPrefix(op, "files/upload/") || op == "files/organize":
 		slots = c.server.bulk
 	case op == "media/thumbnail" || op == "media/subtitle":
@@ -99,7 +101,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(400)
 			return
 		}
-	} else if op != "playback/progress" && r.URL.RawQuery != "" {
+	} else if op != "playback/progress" && op != "agents/session" && r.URL.RawQuery != "" {
 		w.WriteHeader(400)
 		return
 	}
@@ -142,6 +144,13 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			<-finished
 		}
 	}()
+	if strings.HasPrefix(op, "agents/") {
+		if epoch.Err() != nil || ctx.Err() != nil {
+			panic(http.ErrAbortHandler)
+		}
+		c.agentRequest(w, r.WithContext(ctx), op, raw)
+		return
+	}
 	if op == "shares" && r.Method == "GET" {
 		send(w, 200, c.server.registry.Shares())
 		return
@@ -389,7 +398,7 @@ func (c *client) catchUp(w http.ResponseWriter, r *http.Request, m scheduler.Mes
 		w.WriteHeader(500)
 		return
 	}
-	b, err := feed.CatchUp(r.Context(), req.SinceSeq, nil)
+	b, err := feed.CatchUp(r.Context(), req.SinceSeq, c.server.agents.CheckApproval)
 	if err != nil {
 		failure(w, m.RequestID, err)
 		return

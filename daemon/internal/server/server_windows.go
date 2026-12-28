@@ -32,17 +32,22 @@ type Config struct {
 	DataDir, MTLSAddr, PairAddr, AdminAddr, FFmpegDir string
 	DisableMDNS                                       bool
 	AgentRunner                                       agent.Runner
+	AgentCommand                                      agent.Command
+	AgentDiscover                                     func() []agent.AgentSession
+	AgentApprovalTTL                                  time.Duration
 }
 
 type Server struct {
-	dir      string
-	db       *store.Store
-	registry *files.Registry
-	ledger   *idempotency.Ledger
-	channels *signaling.Channels
-	power    *lifecycle.PowerGuard
-	engine   *media.Engine
-	matrix   agent.Matrix
+	dir        string
+	db         *store.Store
+	registry   *files.Registry
+	ledger     *idempotency.Ledger
+	channels   *signaling.Channels
+	power      *lifecycle.PowerGuard
+	engine     *media.Engine
+	matrix     agent.Matrix
+	agents     *agent.Manager
+	agentSlots chan struct{}
 
 	pairing                        *admin.Pairing
 	pair                           *http.Server
@@ -143,6 +148,11 @@ func Start(c Config) (*Server, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	s.matrix = agent.Probe(ctx, c.AgentRunner)
 	cancel()
+	s.agentSlots = make(chan struct{}, 8)
+	s.agents = agent.NewManager(agent.Options{
+		DataDir: dir, Ledger: s.ledger, DefaultDir: s.agentWorkspace, Command: c.AgentCommand,
+		Discover: c.AgentDiscover, ApprovalTTL: c.AgentApprovalTTL, OnEvent: s.agentEvent,
+	})
 	s.pairing = admin.NewPairing(pairing.NewHost(s.db))
 	s.pair, err = s.pairing.Host.LANServerWithResult(s.pairing.Approve, s.pairing.Finished)
 	if err != nil {
@@ -243,6 +253,11 @@ func (s *Server) ActiveConnections() int {
 
 func (s *Server) close() error {
 	s.closed.Store(true)
+	// Cancel even a pending CLI handshake. Drain event producers before
+	// taking handlers exclusively or closing per-device feeds.
+	if s.agents != nil {
+		s.agents.Close()
+	}
 	var result error
 	add := func(err error) { result = errors.Join(result, err) }
 	if s.pairing != nil {

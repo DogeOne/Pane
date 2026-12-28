@@ -33,6 +33,11 @@ func TestEmbeddedPageAndBridge(t *testing.T) {
 		if strings.Contains(data, `<html lang="zh-CN">`) != zh || !strings.Contains(data, "确认配对") || !strings.Contains(data, "Confirm Pairing") {
 			t.Fatal("missing localization")
 		}
+		for _, label := range []string{"智能体中心", "Agent Center", "待审批", "Pending approvals", "Sunshine"} {
+			if !strings.Contains(data, label) {
+				t.Errorf("missing overview label %s", label)
+			}
+		}
 		good := `{"id":1,"method":"state","key":"` + key + `"}`
 		if _, ok := parseRequest(good, key); !ok {
 			t.Fatal("valid request rejected")
@@ -191,6 +196,13 @@ func TestBridgePublicFields(t *testing.T) {
 		check(t, err)
 		raw, err := json.Marshal(answer(1, value, nil))
 		check(t, err)
+		if method == "status" {
+			for _, field := range []string{`"activeAgentSessions":0`, `"pendingApprovals":0`, `"sunshineRunning":`} {
+				if !bytes.Contains(raw, []byte(field)) {
+					t.Errorf("missing desktop status %s", field)
+				}
+			}
+		}
 		for _, s := range []string{"token", "bearer", "secret", "dpapi", "private", "grant", "admin.json"} {
 			if strings.Contains(strings.ToLower(string(raw)), `"`+s+`":`) {
 				t.Fatal("unsafe response field")

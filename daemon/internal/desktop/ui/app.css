@@ -77,6 +77,9 @@ article,.counts button,dialog { background:var(--surface); border:1px solid var(
 .counts { grid-template-columns:repeat(3,minmax(0,1fr)) }
 .counts button { justify-content:start; padding:14px 16px; white-space:normal; text-align:left }
 .counts strong { margin-left:auto; font-size:22px }
+.agents { margin-top:15px; padding:12px 16px; flex-wrap:wrap; justify-content:space-between; font-size:13px }
+.agents > span { color:var(--muted); white-space:nowrap }
+.agents strong { color:var(--teal); margin-left:4px; font-variant-numeric:tabular-nums }
 dl { margin:16px 0 0; display:grid; grid-template-columns:auto minmax(0,1fr); gap:12px 8px }
 dd { font-weight:550; margin:0; text-align:right; font-size:13px; white-space:pre-line; overflow-wrap:anywhere }
 .fingerprint { justify-content:center; gap:12px; padding-top:14px; flex-wrap:wrap }

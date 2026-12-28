@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"net"
 	"net/http"
 
 	"pane/daemon/internal/admin"
+	"pane/daemon/internal/agent"
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/lifecycle"
@@ -45,6 +47,8 @@ func (s *Server) adminStatus() (map[string]any, error) {
 		return nil, err
 	}
 	status["trashCount"] = paths.Count()
+	status["activeAgentSessions"], status["pendingApprovals"] = s.agents.Counts()
+	status["sunshineRunning"] = agent.ProbeRemote(context.Background()).SunshineRunning
 	return status, nil
 }
 
