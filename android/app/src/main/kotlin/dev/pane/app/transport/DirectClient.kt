@@ -20,6 +20,8 @@ import javax.net.SocketFactory
 import javax.net.ssl.SSLPeerUnverifiedException
 import java.security.cert.X509Certificate
 
+internal class InvalidResponse(message: String) : IOException(message)
+
 class Reply internal constructor(val status: Int, val body: JsonElement?, val headers: Headers, val epoch: Long?)
 
 /** Cancellation may race construction of the HTTP/2 stream. Remember it even before attach. */
@@ -173,13 +175,18 @@ internal class DirectClient(
         try {
             call.execute().use { response ->
                 checkPath(verified)
-                val limit = if (path.startsWith("/v1/media/") || path == "/v1/files/download/chunk") 32L shl 20 else 2L shl 20
+                val limit = when {
+                    path == "/v1/media/thumbnail" -> 3L shl 20
+                    path == "/v1/media/filmstrip" -> 7L shl 20
+                    path.startsWith("/v1/media/") || path == "/v1/files/download/chunk" -> 32L shl 20
+                    else -> 2L shl 20
+                }
                 val source = response.body.source()
                 if (response.body.contentLength() > limit || source.request(limit + 1)) throw IOException("Response too large")
                 val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
                     try { Wire.parse(source.readByteArray()) }
                     catch (_: IllegalArgumentException) {
-                        if (response.isSuccessful) throw IOException("Invalid response JSON")
+                        if (response.isSuccessful) throw InvalidResponse("Invalid response JSON")
                         // paned may send only a status or a plain-text denial. Never expose its text.
                         null
                     }

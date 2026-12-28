@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.*
 import android.os.IBinder
 import androidx.compose.runtime.*
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pane.app.R
@@ -16,6 +17,7 @@ import dev.pane.app.netguard.MonitoredPath
 import dev.pane.app.player.*
 import dev.pane.app.transport.*
 import kotlinx.coroutines.*
+import java.io.IOException
 import java.time.Instant
 
 internal class LanViewModel @JvmOverloads constructor(
@@ -36,6 +38,16 @@ internal class LanViewModel @JvmOverloads constructor(
     var playback by mutableStateOf<PlaybackController?>(null)
         private set
 
+    private val prefs = app.getSharedPreferences("browser", Context.MODE_PRIVATE)
+    private var preferredSort = SortBy.entries.firstOrNull { it.name == prefs.getString("sort", null) } ?: SortBy.NAME
+    private var preferredOrder = SortOrder.entries.firstOrNull { it.name == prefs.getString("order", null) } ?: SortOrder.ASC
+    private var preferredView = ViewMode.entries.firstOrNull { it.name == prefs.getString("view", null) } ?: ViewMode.LIST
+    private val folders = FolderHistory()
+    val thumbnails = ThumbnailStore()
+    private val previewJobs = mutableSetOf<Job>()
+    private var foreground = true
+    var sprite by mutableStateOf<Sprite?>(null)
+        private set
     private var saved = emptyMap<String, Endpoint>()
     // Local startup belongs to the ViewModel. A permission prompt or a route change may
     // cancel an action waiting for it, but must never cancel opening Room or loading PCs.
@@ -112,8 +124,12 @@ internal class LanViewModel @JvmOverloads constructor(
                     e is PairingDeniedException -> note(UiMessage(R.string.pairing_denied))
                     e is MediaVersionMismatchException -> note(UiMessage(R.string.source_changed))
                     e is IllegalArgumentException -> note(UiMessage(R.string.invalid_invite))
-                    e is LanFailure && e.denied -> state = state.denied()
-                    e is LanFailure && e.status == 403 ->
+                    e is LanFailure && e.denied -> {
+                        clearPreviews()
+                        folders.clear()
+                        state = state.denied()
+                    }
+                    e is LanFailure && (e.status == 401 || e.status == 403) ->
                         disconnect(Connection.UNVERIFIED, UiMessage(R.string.direct_unverified))
                     route != null && route != DirectPathState.VERIFIED_LAN ->
                         disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
@@ -129,6 +145,8 @@ internal class LanViewModel @JvmOverloads constructor(
     private fun disconnect(reason: Connection, message: UiMessage?) {
         action?.cancel()
         routeGeneration++
+        clearPreviews()
+        folders.clear()
         pairing?.close()
         pairing = null
         ready = null
@@ -236,31 +254,157 @@ internal class LanViewModel @JvmOverloads constructor(
         val (summary, shares, sync) = withContext(Dispatchers.IO) {
             Triple(client.diagnostics(), client.shares(), repository.synced(id))
         }
+        folders.clear()
+        clearPreviews()
         state = state.copy(screen = Screen.SHARES, connection = Connection.VERIFIED, diagnostics = summary,
-            shares = shares, lastSyncUtc = sync, share = null, path = "", entries = emptyList(), nextCursor = null)
+            shares = shares.sortedWith { a, b -> WindowsNaturalComparator.compareNames(a.id, b.id) },
+            lastSyncUtc = sync, share = null, path = "", entries = emptyList(), nextCursor = null,
+            scroll = ScrollMemory(), sortBy = preferredSort, sortOrder = preferredOrder, viewMode = preferredView)
+        folders.save(state)
     }
 
-    fun open(folder: Share, path: String = "", cursor: String? = null) = run { repository ->
-        if (!folder.browse) {
-            state = state.denied()
-            return@run
+    fun showShares() {
+        val snapshot = folders.visit(FolderKey(null))
+        if (snapshot != null) state = snapshot.restore(state, null, "")
+        else if (state.available) run { loadShares(checkNotNull(api), it) }
+    }
+
+    fun open(folder: Share, path: String = "", cursor: String? = null) {
+        if (state.busy || !state.available || folder !in state.shares) return
+        if (!folder.browse) return note(UiMessage(R.string.share_denied))
+        if (cursor == null) {
+            folders.visit(FolderKey(folder.id, path))?.let {
+                state = it.restore(state, folder, path)
+                return
+            }
+            loadFolder(folder, path, null, preferredSort, preferredOrder)
+        } else if (folder == state.share && path == state.path && cursor == state.nextCursor) {
+            loadFolder(folder, path, cursor, state.sortBy, state.sortOrder)
         }
+    }
+
+    private fun loadFolder(folder: Share, path: String, cursor: String?, by: SortBy, order: SortOrder) = run { repository ->
         val client = checkNotNull(api)
         val id = checkNotNull(host)
-        val (page, sync) = withContext(Dispatchers.IO) { client.browse(folder.id, path, cursor) to repository.synced(id) }
-        state = state.page(folder, path, page, cursor).copy(lastSyncUtc = sync)
+        val (page, sync) = withContext(Dispatchers.IO) {
+            client.browse(folder.id, path, cursor, by, order) to repository.synced(id)
+        }
+        val mode = if (state.share == folder && state.path == path) state.viewMode else preferredView
+        state = state.page(folder, path, page, cursor).copy(lastSyncUtc = sync, sortBy = by, sortOrder = order, viewMode = mode)
+        folders.save(state)
+    }
+
+    fun sort(by: SortBy, order: SortOrder) {
+        val folder = state.share ?: return
+        if (state.busy || (by == state.sortBy && order == state.sortOrder)) return
+        preferredSort = by
+        preferredOrder = order
+        prefs.edit {
+            putString("sort", by.name)
+            putString("order", order.name)
+        }
+        loadFolder(folder, state.path, null, by, order)
+    }
+
+    fun toggleView() {
+        preferredView = if (state.viewMode == ViewMode.LIST) ViewMode.GRID else ViewMode.LIST
+        state = state.copy(viewMode = preferredView)
+        val key = FolderKey(state.share?.id, state.path)
+        if (key in folders) folders.save(state)
+        prefs.edit { putString("view", preferredView.name) }
     }
 
     fun refresh() {
-        if (state.screen == Screen.FOLDER) open(checkNotNull(state.share), state.path)
+        if (state.screen == Screen.FOLDER) loadFolder(checkNotNull(state.share), state.path, null, state.sortBy, state.sortOrder)
         else run { loadShares(checkNotNull(api), it) }
     }
 
+    private fun clearPreviews() {
+        previewJobs.toList().forEach { it.cancel() }
+        thumbnails.clear()
+        sprite = null
+    }
+
+    // UI and cache publication run on Main. Cancel before eviction so a late decode cannot repopulate the cache.
+    private suspend fun <T> preview(thumbnail: Boolean = false, block: suspend (String, PaneLanApi) -> T): T? = coroutineScope {
+        val computer = host ?: return@coroutineScope null
+        val client = api ?: return@coroutineScope null
+        if (!foreground || !state.available || state.share?.preview != true) return@coroutineScope null
+        val job = coroutineContext.job
+        previewJobs.add(job)
+        try {
+            block(computer, client)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ensureActive()
+            if (client === api) {
+                val route = monitor?.guard?.state
+                when {
+                    e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
+                    route != null && route != DirectPathState.VERIFIED_LAN ->
+                        disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
+                    thumbnail && ((e is LanFailure && e.denied) || e is MediaVersionMismatchException) -> Unit
+                    e is LanFailure -> if (e.status == 401 || e.status == 403)
+                        disconnect(Connection.UNVERIFIED, UiMessage(R.string.share_denied))
+                    e is MediaVersionMismatchException -> thumbnails.clear()
+                    e is InvalidResponse || e is android.graphics.ImageDecoder.DecodeException -> Unit
+                    e is IOException -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
+                }
+            }
+            null
+        } finally {
+            previewJobs.remove(job)
+        }
+    }
+
+    suspend fun thumbnail(entry: Entry): Preview? = preview(thumbnail = true) { computer, client ->
+        val share = checkNotNull(state.share)
+        val path = childPath(entry)
+        val key = ThumbnailKey(computer, entry.version)
+        if (!share.stat && Instant.now() >= entry.expiresAt) thumbnails[key]
+        else thumbnails.load(key) { client.preview(share, path, entry, key.maxSize) }
+    }
+
+    // Original reads pin a grant. Close that connection as soon as this one preview is done.
+    private suspend fun <T> withReader(block: suspend (PaneLanApi) -> T): T? = preview { computer, _ ->
+        check(state.share?.stat == true)
+        val guard = checkNotNull(monitor).guard
+        val repository = checkNotNull(local.await())
+        withContext(Dispatchers.IO) {
+            PaneLanApi(BusinessClient.connect(repository, computer, guard) {}).use { block(it) }
+        }
+    }
+
+    suspend fun imagePage(cursor: String): Page? = preview { _, client ->
+        val folder = state
+        val share = checkNotNull(folder.share)
+        request { client.browse(share.id, folder.path, cursor, folder.sortBy, folder.sortOrder, it) }
+    }
+
+    suspend fun loadImage(entry: Entry): androidx.compose.ui.graphics.ImageBitmap? {
+        val share = state.share ?: return null
+        val path = childPath(entry)
+        return withReader { it.image(share.id, path, entry.version) }
+    }
+
+    suspend fun loadFilmstrip(movie: Movie) {
+        if (sprite != null) return
+        val result = withReader { it.sprite(movie.share, movie.path, movie.version) }
+        if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER) sprite = result
+    }
+
+    private fun childPath(entry: Entry) = listOf(state.path, entry.name).filter { it.isNotEmpty() }.joinToString("/")
+
     fun choose(entry: Entry) {
         val share = state.share ?: return
-        val path = listOf(state.path, entry.name).filter { it.isNotEmpty() }.joinToString("/")
+        val path = childPath(entry)
         if (entry.directory) return open(share, path)
-        if (!share.preview || !share.stat) return note(UiMessage(R.string.play_permission))
+        if (!share.preview || !share.stat) return note(UiMessage(if (entry.isImage) R.string.preview_permission else R.string.play_permission))
+        if (entry.isImage) {
+            state = state.copy(screen = Screen.IMAGE, image = entry, message = null)
+            return
+        }
         run { repository ->
             val computer = checkNotNull(host)
             val client = checkNotNull(api)
@@ -292,6 +436,7 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     private fun playbackClosed(reason: PlaybackCloseReason) {
+        sprite = null
         when (reason) {
             PlaybackCloseReason.CONNECTION_LOST ->
                 disconnect(Connection.OFFLINE, UiMessage(R.string.connection_lost))
@@ -345,8 +490,9 @@ internal class LanViewModel @JvmOverloads constructor(
         }
         when (state.screen) {
             Screen.PLAYER -> playback?.finish()
+            Screen.IMAGE -> state = state.copy(screen = Screen.FOLDER, image = null)
             Screen.FOLDER -> if (state.path.isEmpty()) {
-                state = state.copy(screen = Screen.SHARES, share = null, entries = emptyList(), nextCursor = null, message = null)
+                showShares()
             } else open(checkNotNull(state.share), state.path.substringBeforeLast('/', ""))
             Screen.PAIR -> {
                 disconnect(Connection.OFFLINE, null)
@@ -356,7 +502,11 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
+    fun foreground() { foreground = true }
+
     fun background() {
+        foreground = false
+        clearPreviews()
         ready = null
         // A pending stat/probe must not start a new movie after the gate has closed.
         if (state.screen == Screen.FOLDER && state.busy) {

@@ -51,6 +51,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
         .build()
     val player = UnifiedTimelinePlayer(exo, ::seek) { finish() }
     private var current: PlaybackRequest? = null
+    val movie get() = current?.movie
     private var opening: Job? = null
     private var starting: Pair<PaneLanApi, MediaCall>? = null
     private var loads: MediaLoads? = null

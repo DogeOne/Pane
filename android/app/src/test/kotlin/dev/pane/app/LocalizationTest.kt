@@ -32,6 +32,7 @@ class LocalizationTest {
 
     private fun checkText(context: Context, id: Int, expectChinese: Boolean) {
         val text = when (id) {
+            R.string.quality_choice, R.string.speed_choice -> context.getString(id, "2×")
             R.string.request_failed -> UiMessage(id, 503).resolve(context)
             R.string.last_sync -> context.getString(id, context.getString(R.string.never_synced))
             R.string.diagnostics -> context.getString(id, 2, context.getString(R.string.mdns_on))
@@ -92,6 +93,21 @@ class LocalizationTest {
         for (tag in listOf("zh", "zh-Hans-CN", "zh-SG")) {
             checkCatalog(Locale.forLanguageTag(tag), true)
         }
+    }
+
+    @Test fun browserViewerAndPlayerUseTranslatedLabelsAndArguments() {
+        val zh = localized(Locale.SIMPLIFIED_CHINESE)
+        val en = localized(Locale.US)
+        assertEquals("修改日期", zh.getString(R.string.sort_modified))
+        assertEquals("24 items", en.resources.getQuantityString(R.plurals.item_count, 24, 24))
+        assertEquals("已加载 24 项", zh.resources.getQuantityString(R.plurals.loaded_items, 24, 24))
+        assertEquals("1 item", en.resources.getQuantityString(R.plurals.item_count, 1, 1))
+        assertEquals("Grid view", en.getString(R.string.grid_view))
+        assertEquals("下一张图片", zh.getString(R.string.image_next))
+        assertEquals("Seek in video", en.getString(R.string.scrub))
+        assertEquals("2× 快进中", zh.getString(R.string.speed_boost))
+        assertEquals("Playback speed, 1.5×", en.getString(R.string.speed_choice, "1.5×"))
+        assertEquals("解除锁定", zh.getString(R.string.unlock_controls))
     }
 
     @Test fun retainedMessagesFollowTheLocaleAndWireQualityDoesNot() {

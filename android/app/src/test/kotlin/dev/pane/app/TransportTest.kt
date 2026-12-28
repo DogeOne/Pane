@@ -6,6 +6,12 @@ import dev.pane.app.netguard.Evidence
 import dev.pane.app.protocol.*
 import dev.pane.app.security.DeviceIdentity
 import dev.pane.app.transport.*
+import dev.pane.app.ui.request
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.Dispatcher
@@ -48,7 +54,9 @@ class TransportTest {
             assertEquals("256", page.nextCursor)
             assertTrue(lan.browse("videos", "", page.nextCursor).entries.isEmpty())
             assertEquals(page.entries.single(), lan.stat("videos", "film.mp4"))
-            assertTrue(assertThrows(LanFailure::class.java) { lan.browse("blocked", "") }.denied)
+            val blocked = assertThrows(LanFailure::class.java) { lan.browse("blocked", "") }
+            assertTrue(blocked.denied)
+            assertEquals("access_denied", blocked.code)
             assertEquals(1234, lan.probeMedia("grant", version).durationMs)
             server.takeRequest()
             val browse = Wire.parse(server.takeRequest().body!!.toByteArray()).asJsonObject
@@ -57,6 +65,81 @@ class TransportTest {
             repeat(3) { server.takeRequest() }
             val probe = Wire.parse(server.takeRequest().body!!.toByteArray()).asJsonObject
             probe.exactly("fileId", "fileVersion")
+        }
+    }
+
+    @Test fun browseUsesDefaultTargetAndKeepsSortingOutsideTheEnvelopeAcrossPages() {
+        start()
+        server.serveMovie()
+        api().use { lan ->
+            lan.browse("videos", "")
+            assertEquals("/v1/files/browse", server.takeRequest().target)
+            for (by in SortBy.entries) {
+                val path = "/v1/files/browse?sortBy=${by.name.lowercase()}&sortOrder=desc"
+                val first = lan.browse("videos", "第2集 +%", sortBy = by, sortOrder = SortOrder.DESC)
+                lan.browse("videos", "第2集 +%", first.nextCursor, by, SortOrder.DESC)
+                repeat(2) { page ->
+                    val request = server.takeRequest()
+                    assertEquals(path, request.target)
+                    val body = Wire.parse(request.body!!.toByteArray()).asJsonObject.getAsJsonObject("payload")
+                    assertEquals("第2集 +%", body.getAsJsonObject("target").string("relativePath"))
+                    assertFalse(body.has("sortBy") || body.has("sortOrder"))
+                    assertEquals(page == 1, body.has("cursor"))
+                }
+            }
+            lan.browse("videos", "", sortBy = SortBy.SIZE)
+            assertEquals("/v1/files/browse?sortBy=size&sortOrder=asc", server.takeRequest().target)
+        }
+    }
+
+    @Test fun previewRoutesArePlainVersionBoundAndStrictlyBase64UrlEncoded() {
+        start()
+        val version = fileVersion()
+        val data = byteArrayOf(-1, -40, -5, -1, -39)
+        val common = """"fileId":"grant","fileVersion":${version.canonical},"contentType":"image/jpeg","dataBase64Url":"${data.base64Url()}""""
+        val dimensions = """"width":320,"height":180"""
+        val still = """{$common,$dimensions}"""
+        val video = """{$common,$dimensions,"durationMs":5412000}"""
+        val sheet = """{$common,"durationMs":5412000,"frameWidth":160,"frameHeight":90,"cols":6,"rows":4,"timestampsMs":[0,500,9000,45000]}"""
+        for (body in listOf(still, video, sheet, still.replace("grant", "other"),
+            sheet.replace(version.canonical, fileVersion(22).canonical),
+            still.replace(data.base64Url(), data.base64Url() + "="),
+            sheet.replace("[0,500,9000,45000]", "[0,25,1]"),
+            sheet.replace("\"cols\":6", "\"cols\":0"), video.replace("image/jpeg", "image/png"))) enqueue("1", body)
+        server.enqueue(MockResponse.Builder().code(403).build())
+        server.enqueue(MockResponse.Builder().code(409).body("""{"code":"version_mismatch"}""").build())
+        api().use { lan ->
+            val image = lan.thumbnail("grant", version)
+            assertNull(image.durationMs)
+            assertArrayEquals(data, image.bytes)
+            assertEquals(5412000L, lan.thumbnail("grant", version).durationMs)
+            val strip = lan.filmstrip("grant", version)
+            assertArrayEquals(data, strip.bytes)
+            assertEquals(listOf(0L, 500L, 9000L, 45000L), strip.timestampsMs)
+            assertEquals(6, strip.cols)
+            repeat(3) { i ->
+                val call = server.takeRequest()
+                val body = Wire.parse(call.body!!.toByteArray()).asJsonObject
+                assertEquals("grant", body.string("fileId"))
+                assertEquals(version.json(), body["fileVersion"])
+                if (i < 2) {
+                    assertEquals("/v1/media/thumbnail", call.target)
+                    body.exactly("fileId", "fileVersion", "maxSize")
+                    assertEquals(320, body["maxSize"].asInt)
+                } else {
+                    assertEquals("/v1/media/filmstrip", call.target)
+                    body.exactly("fileId", "fileVersion", "frameCount", "frameWidth")
+                    assertEquals(24, body["frameCount"].asInt)
+                    assertEquals(160, body["frameWidth"].asInt)
+                }
+            }
+            assertThrows(MediaVersionMismatchException::class.java) { lan.thumbnail("grant", version) }
+            assertThrows(MediaVersionMismatchException::class.java) { lan.filmstrip("grant", version) }
+            assertThrows(IOException::class.java) { lan.thumbnail("grant", version) }
+            repeat(2) { assertThrows(IOException::class.java) { lan.filmstrip("grant", version) } }
+            assertThrows(IOException::class.java) { lan.thumbnail("grant", version) }
+            assertEquals(403, assertThrows(LanFailure::class.java) { lan.thumbnail("grant", version) }.status)
+            assertThrows(MediaVersionMismatchException::class.java) { lan.filmstrip("grant", version) }
         }
     }
 
@@ -82,6 +165,27 @@ class TransportTest {
             assertEquals(345, payload["positionMs"].asLong)
             assertThrows(LanFailure::class.java) { it.savePlaybackProgress("movie", path, version, 222, 999) }
             assertNull(it.getPlaybackProgress("movie", path))
+        }
+    }
+
+    @Test fun cancellingPreviewCoroutinesInterruptsBlockingStreamsAndKeepsBrowserUsable() {
+        start()
+        api().use { api ->
+            for (route in listOf("thumbnail", "filmstrip")) {
+                server.enqueue(MockResponse.Builder().body("{}").bodyDelay(6, TimeUnit.SECONDS).build())
+                runBlocking {
+                    val fetch = launch(Dispatchers.Default) {
+                        request { call ->
+                            if (route == "thumbnail") api.thumbnail("id", fileVersion(), call = call)
+                            else api.filmstrip("id", fileVersion(), call = call)
+                        }
+                    }
+                    assertEquals("/v1/media/$route", server.takeRequest(4, TimeUnit.SECONDS)?.target)
+                    withTimeout(2_000) { fetch.cancelAndJoin() }
+                }
+            }
+            enqueue("1", """{"activeShares":1,"mdns":false}""")
+            assertEquals(Diagnostics(1, false), api.diagnostics())
         }
     }
 

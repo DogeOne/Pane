@@ -10,6 +10,13 @@ data class Share(val id: String, val browse: Boolean, val stat: Boolean, val pre
 data class Entry(val fileId: String, val version: FileVersion, val name: String,
                  val directory: Boolean, val expiresAt: Instant)
 data class Page(val entries: List<Entry>, val nextCursor: String?)
+enum class SortBy { NAME, MODIFIED, SIZE, TYPE }
+enum class SortOrder { ASC, DESC }
+
+data class Thumbnail(val width: Int, val height: Int, val durationMs: Long?, val bytes: ByteArray)
+data class Filmstrip(val durationMs: Long, val frameWidth: Int, val frameHeight: Int, val cols: Int,
+                     val rows: Int, val timestampsMs: List<Long>, val bytes: ByteArray)
+
 data class Probe(val durationMs: Long, val container: String, val bitrate: Long, val tracks: List<Track>)
 data class Track(val index: Long, val type: String, val codec: String)
 data class SavedProgress(val version: FileVersion, val positionMs: Long, val durationMs: Long, val updatedAt: Instant)
@@ -37,7 +44,10 @@ data class ReadySegment(val id: String, val start: Long, val duration: Long)
 data class Playlist(override val sessionId: String, override val timeline: Timeline,
                     val segments: List<ReadySegment>) : Delivery
 
-class LanFailure(val status: Int, val denied: Boolean = false) : IOException("LAN request failed ($status)")
+/** Only a structured file_error carries a code. A bare 403 rejects the session. */
+class LanFailure(val status: Int, val code: String? = null) : IOException("LAN request failed ($status)") {
+    val denied get() = status == 403 && code != null
+}
 class MediaVersionMismatchException : IOException("Media version mismatch")
 
 interface RangeApi {

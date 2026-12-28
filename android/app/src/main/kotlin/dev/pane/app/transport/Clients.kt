@@ -102,13 +102,14 @@ class BusinessClient internal constructor(
         })
     }
 
-    fun post(route: String, value: JsonObject, call: MediaCall? = null): Reply {
+    fun post(route: String, value: JsonObject, call: MediaCall? = null,
+             query: Map<String, String> = emptyMap()): Reply {
         require(route in setOf("files/browse", "files/search", "files/stat", "files/organize",
             "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/download/chunk",
             "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
             "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
-            "events/catch-up"))
-        return client.execute("POST", "/v1/$route", value, mediaCall = call)
+            "media/thumbnail", "media/filmstrip", "events/catch-up"))
+        return client.execute("POST", "/v1/$route", value, query = query, mediaCall = call)
     }
 
     fun deleteTarget(envelope: JsonObject): Target {
