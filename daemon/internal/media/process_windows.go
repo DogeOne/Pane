@@ -18,17 +18,31 @@ var ErrLimit = errors.New("media response too large")
 
 type output func(io.Reader) error
 
+// FFmpegAvailable uses the same explicit tool directory or PATH as playback.
+func (e *Engine) FFmpegAvailable() bool {
+	_, err := exec.LookPath(e.executable("ffmpeg"))
+	return err == nil
+}
+
+func (e *Engine) executable(program string) string {
+	if e.config.FFmpegDir != "" {
+		return filepath.Join(e.config.FFmpegDir, program+".exe")
+	}
+	return program
+}
+
+// RunFFmpeg shares playback's suspended job launch and cancellation handling.
+func (e *Engine) RunFFmpeg(ctx context.Context, args []string, consume func(io.Reader) error) error {
+	return e.run(ctx, "ffmpeg", args, consume)
+}
+
 // Never return stderr, the authenticated input URL or a local path to a peer.
 // All callbacks must stop on ctx cancellation, including under backpressure.
 func (e *Engine) run(ctx context.Context, program string, args []string, consume output) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	executable := program
-	if e.config.FFmpegDir != "" {
-		executable = filepath.Join(e.config.FFmpegDir, program+".exe")
-	}
-	cmd := exec.Command(executable, args...)
+	cmd := exec.Command(e.executable(program), args...)
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(key) {

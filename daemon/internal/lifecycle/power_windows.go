@@ -12,12 +12,14 @@ import (
 type Reason string
 
 const (
-	Transfer  Reason = "transfer"
-	Playback  Reason = "playback"
-	Transcode Reason = "transcode"
+	Transfer      Reason = "transfer"
+	Playback      Reason = "playback"
+	Transcode     Reason = "transcode"
+	RemoteDesktop Reason = "remote-desktop"
 
-	continuous     uint32 = 0x80000000
-	systemRequired uint32 = 0x00000001
+	continuous      uint32 = 0x80000000
+	systemRequired  uint32 = 0x00000001
+	displayRequired uint32 = 0x00000002
 )
 
 var (
@@ -38,6 +40,7 @@ func execute(flags uint32) error {
 type PowerGuard struct {
 	mu       sync.Mutex
 	leases   int
+	displays int
 	closed   bool
 	closeErr error
 	requests chan uint32
@@ -77,7 +80,7 @@ func (l *Lease) Release() error { return l.release() }
 
 func (g *PowerGuard) Acquire(reason Reason) (*Lease, error) {
 	switch reason {
-	case Transfer, Playback, Transcode:
+	case Transfer, Playback, Transcode, RemoteDesktop:
 	default:
 		return nil, errors.New("invalid activity for power request")
 	}
@@ -86,25 +89,41 @@ func (g *PowerGuard) Acquire(reason Reason) (*Lease, error) {
 	if g.closed {
 		return nil, ErrClosed
 	}
-	if g.leases == 0 {
-		g.requests <- continuous | systemRequired
+	display := reason == RemoteDesktop
+	if g.leases == 0 || display && g.displays == 0 {
+		flags := continuous | systemRequired
+		if display {
+			flags |= displayRequired
+		}
+		g.requests <- flags
 		if err := <-g.replies; err != nil {
 			return nil, err
 		}
 	}
 	g.leases++
-	return &Lease{release: sync.OnceValue(g.release)}, nil
+	if display {
+		g.displays++
+	}
+	return &Lease{release: sync.OnceValue(func() error { return g.release(display) })}, nil
 }
 
-func (g *PowerGuard) release() error {
+func (g *PowerGuard) release(display bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
 		return g.closeErr
 	}
 	g.leases--
+	if display {
+		g.displays--
+	}
 	if g.leases == 0 {
 		if err := g.reset(); err != nil {
+			return g.stop(err)
+		}
+	} else if display && g.displays == 0 {
+		g.requests <- continuous | systemRequired
+		if err := <-g.replies; err != nil {
 			return g.stop(err)
 		}
 	}
@@ -133,6 +152,7 @@ func (g *PowerGuard) Close() error {
 	if g.leases > 0 {
 		err = g.reset()
 		g.leases = 0
+		g.displays = 0
 	}
 	return g.stop(err)
 }

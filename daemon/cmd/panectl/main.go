@@ -32,6 +32,8 @@ panectl [--data-dir DIR] wan status | disable
 panectl [--data-dir DIR] wan enable [--overlay] [--endpoint host:port]
 panectl [--data-dir DIR] wan set [--overlay=true|false] [--endpoint host:port]
 panectl [--data-dir DIR] remote status | disable
+panectl [--data-dir DIR] remote-control status | disable | stop
+panectl [--data-dir DIR] remote-control enable [--no-input] [--no-clipboard]
 panectl [--data-dir DIR] remote [enable | set] [--signal-url HTTPS_ORIGIN | --clear-signal-url] [--stun host:port,...]
 Use --stun= to clear all STUN servers. The same options are available under wan.
 panectl [--data-dir DIR] share list | remove SHARE
@@ -85,6 +87,30 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case len(args) == 2 && cmd == "revoke":
 		body = admin.ID{ID: args[1]}
 	case cmd == "pair", cmd == "wan" && len(args) >= 2:
+	case cmd == "remote-control" && len(args) >= 2:
+		switch args[1] {
+		case "status", "disable", "stop":
+			if len(args) != 2 {
+				return errors.New(usage)
+			}
+			cmd += "/" + args[1]
+		case "enable":
+			v := store.RemoteControlSettings{Enabled: true, AllowInput: true, AllowClipboard: true}
+			for _, flag := range args[2:] {
+				switch flag {
+				case "--no-input":
+					v.AllowInput = false
+				case "--no-clipboard":
+					v.AllowClipboard = false
+				default:
+					return errors.New(usage)
+				}
+			}
+			cmd += "/update"
+			body = v
+		default:
+			return errors.New(usage)
+		}
 	case cmd == "trash" && len(args) >= 2:
 		switch {
 		case len(args) == 2 && (args[1] == "list" || args[1] == "prune"):

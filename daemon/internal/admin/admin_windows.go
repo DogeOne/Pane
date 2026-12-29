@@ -44,6 +44,30 @@ type ShareUpdateRequest struct {
 
 type ShareUpdate = ShareUpdateRequest
 
+type RemoteControlStatus struct {
+	Settings      store.RemoteControlSettings `json:"settings"`
+	ActiveSession bool                        `json:"activeSession"`
+}
+
+// A stale permission checkbox must never re-enable a disabled host.
+type RemoteControlUpdate struct {
+	Enabled        *bool `json:"enabled,omitzero"`
+	AllowInput     *bool `json:"allowInput,omitzero"`
+	AllowClipboard *bool `json:"allowClipboard,omitzero"`
+}
+
+func (u RemoteControlUpdate) Apply(v *store.RemoteControlSettings) {
+	if u.Enabled != nil {
+		v.Enabled = *u.Enabled
+	}
+	if u.AllowInput != nil {
+		v.AllowInput = *u.AllowInput
+	}
+	if u.AllowClipboard != nil {
+		v.AllowClipboard = *u.AllowClipboard
+	}
+}
+
 type WANStatus struct {
 	NATType         string                    `json:"natType"`
 	SignalConnected bool                      `json:"signalConnected"`

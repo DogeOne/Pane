@@ -47,14 +47,50 @@ func (s *Server) adminStatus(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 	status["trashCount"] = paths.Count()
+	status["remoteControl"] = s.remoteControlStatus()
 	status["sunshineRunning"] = remotedesktop.ProbeRemote(ctx).SunshineRunning
 	return status, nil
 }
+
+func (s *Server) remoteControlStatus() admin.RemoteControlStatus {
+	v, active := s.remote.Status()
+	return admin.RemoteControlStatus{Settings: v, ActiveSession: active}
+}
+
+func (s *Server) RemoteControlActive() bool {
+	_, active := s.remote.Status()
+	return active
+}
+
+// StopRemoteControl lets the tray interrupt capture even if the WebView or
+// the local admin connection is unavailable.
+func (s *Server) StopRemoteControl() { s.remote.StopLocal("") }
 
 func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	var err error
 	var result any = struct{}{}
 	switch r.URL.Path {
+	case "/remote-control/status", "/remote-control/stop", "/remote-control/disable", "/remote-control/update":
+		if r.Method != http.MethodPost || r.URL.RawQuery != "" {
+			err = admin.ErrAdmin
+		} else if r.URL.Path == "/remote-control/update" {
+			var v admin.RemoteControlUpdate
+			if v, err = admin.Read[admin.RemoteControlUpdate](r); err == nil {
+				if v == (admin.RemoteControlUpdate{}) {
+					err = admin.ErrAdmin
+				} else {
+					err = s.remote.Update(v.Apply)
+				}
+			}
+		} else if _, err = admin.Read[struct{}](r); err == nil {
+			switch r.URL.Path {
+			case "/remote-control/stop":
+				s.StopRemoteControl()
+			case "/remote-control/disable":
+				err = s.remote.Update(admin.RemoteControlUpdate{Enabled: new(false)}.Apply)
+			}
+		}
+		result = s.remoteControlStatus()
 	case "/wan/status":
 		if r.Method != http.MethodGet || r.ContentLength != 0 || r.URL.RawQuery != "" {
 			err = admin.ErrAdmin
@@ -150,6 +186,7 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			err = s.business.RevokeDevice(req.ID)
 			if err == nil {
+				s.remote.StopLocal(req.ID)
 				s.registry.BlockDevice(req.ID)
 				s.closeClients(req.ID)
 			}

@@ -169,28 +169,29 @@ func (c *Controller) call(method string, input, output any) error {
 }
 
 type Status struct {
-	HostDeviceID       string               `json:"hostDeviceId"`
-	Fingerprint        string               `json:"hostKeyFingerprint"`
-	ShortFingerprint   string               `json:"shortFingerprint"`
-	PairPort           uint16               `json:"pairPort"`
-	MTLSPort           uint16               `json:"mtlsPort"`
-	LAN                []string             `json:"lan"`
-	LANHint            string               `json:"lanHint"`
-	BusinessAddress    string               `json:"businessAddress"`
-	PairedDevices      int                  `json:"pairedDevices"`
-	ActiveShares       int                  `json:"activeShares"`
-	TrashCount         int                  `json:"trashCount"`
-	SunshineRunning    bool                 `json:"sunshineRunning"`
-	ActiveConnections  int                  `json:"activeConnections"`
-	MDNS               bool                 `json:"mdns"`
-	Autostart          bool                 `json:"autostart"`
-	AutostartAvailable bool                 `json:"autostartAvailable"`
-	PowerLeases        int                  `json:"powerLeases"`
-	Lifecycle          lifecycle.Diagnostic `json:"lifecycle"`
-	Netguard           string               `json:"netguard"`
-	Direct             bool                 `json:"direct"`
-	FFmpeg             bool                 `json:"ffmpeg"`
-	NVENC              *encoderStatus       `json:"nvenc"`
+	HostDeviceID       string                    `json:"hostDeviceId"`
+	Fingerprint        string                    `json:"hostKeyFingerprint"`
+	ShortFingerprint   string                    `json:"shortFingerprint"`
+	PairPort           uint16                    `json:"pairPort"`
+	MTLSPort           uint16                    `json:"mtlsPort"`
+	LAN                []string                  `json:"lan"`
+	LANHint            string                    `json:"lanHint"`
+	BusinessAddress    string                    `json:"businessAddress"`
+	PairedDevices      int                       `json:"pairedDevices"`
+	ActiveShares       int                       `json:"activeShares"`
+	TrashCount         int                       `json:"trashCount"`
+	SunshineRunning    bool                      `json:"sunshineRunning"`
+	RemoteControl      admin.RemoteControlStatus `json:"remoteControl"`
+	ActiveConnections  int                       `json:"activeConnections"`
+	MDNS               bool                      `json:"mdns"`
+	Autostart          bool                      `json:"autostart"`
+	AutostartAvailable bool                      `json:"autostartAvailable"`
+	PowerLeases        int                       `json:"powerLeases"`
+	Lifecycle          lifecycle.Diagnostic      `json:"lifecycle"`
+	Netguard           string                    `json:"netguard"`
+	Direct             bool                      `json:"direct"`
+	FFmpeg             bool                      `json:"ffmpeg"`
+	NVENC              *encoderStatus            `json:"nvenc"`
 }
 
 func (c *Controller) Status() (Status, error) {

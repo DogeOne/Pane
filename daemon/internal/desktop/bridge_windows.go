@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"pane/daemon/internal/admin"
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/store"
 )
@@ -28,18 +29,19 @@ func page(key string, chinese bool) string {
 }
 
 type request struct {
-	Key         string             `json:"key"`
-	ID          uint32             `json:"id"`
-	Method      string             `json:"method"`
-	Chinese     bool               `json:"chinese"`
-	Enabled     *bool              `json:"enabled"`
-	Hint        string             `json:"hint"`
-	Digest      string             `json:"digest"`
-	Target      string             `json:"target"`
-	IDs         []string           `json:"ids"`
-	Path        string             `json:"path"`
-	Permissions files.Permissions  `json:"permissions"`
-	WAN         *store.WANSettings `json:"wan"`
+	Key           string                     `json:"key"`
+	ID            uint32                     `json:"id"`
+	Method        string                     `json:"method"`
+	Chinese       bool                       `json:"chinese"`
+	Enabled       *bool                      `json:"enabled"`
+	Hint          string                     `json:"hint"`
+	Digest        string                     `json:"digest"`
+	Target        string                     `json:"target"`
+	IDs           []string                   `json:"ids"`
+	Path          string                     `json:"path"`
+	Permissions   files.Permissions          `json:"permissions"`
+	WAN           *store.WANSettings         `json:"wan"`
+	RemoteControl *admin.RemoteControlUpdate `json:"remoteControl"`
 }
 type reply struct {
 	ID    uint32 `json:"id"`
@@ -68,6 +70,17 @@ func (c *Controller) handle(r request) (any, error) {
 	switch r.Method {
 	case "status":
 		return c.Status()
+	case "remoteControl.update", "remoteControl.stop":
+		var status admin.RemoteControlStatus
+		var err error
+		if r.Method == "remoteControl.stop" {
+			err = c.call("remote-control/stop", nil, &status)
+		} else if r.RemoteControl != nil {
+			err = c.call("remote-control/update", r.RemoteControl, &status)
+		} else {
+			return nil, errAdmin
+		}
+		return status, err
 	case "setAutostart":
 		if r.Enabled == nil {
 			return nil, errAdmin

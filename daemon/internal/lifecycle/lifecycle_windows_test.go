@@ -176,3 +176,22 @@ func TestDesktopProbe(t *testing.T) {
 	}
 	t.Log(string(raw))
 }
+
+func TestDisplayLease(t *testing.T) {
+	g, calls := trace(t, nil)
+	transfer, _ := g.Acquire(Transfer)
+	a, _ := g.Acquire(RemoteDesktop)
+	b, _ := g.Acquire(RemoteDesktop)
+	for _, l := range []*Lease{a, b, transfer} {
+		if err := l.Release(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var flags []uint32
+	for _, c := range *calls {
+		flags = append(flags, c.flags)
+	}
+	if !slices.Equal(flags, []uint32{0x80000001, 0x80000003, 0x80000001, 0x80000000}) {
+		t.Fatal(flags)
+	}
+}

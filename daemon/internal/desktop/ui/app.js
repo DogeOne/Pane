@@ -31,6 +31,12 @@
     autostart:['随 Windows 登录静默托盘自启','Start minimized in tray on Windows sign-in'],
     autostartHelp:['默认关闭；开启后开机直接后台常驻托盘，不弹出主窗口','Off by default; runs quietly in the tray without opening a window'],
     autostartFailed:['无法访问 Windows 启动设置。','Could not access Windows startup settings.'],
+    remoteEnabled:['允许远程控制本机桌面','Allow remote desktop control'],
+    remoteHelp:['默认关闭。开启后，已配对的手机可以查看本机屏幕。关闭会立即结束当前会话。','Off by default. Paired phones can see your screen when enabled. Turning this off ends the current session.'],
+    remoteInput:['允许键盘和鼠标输入','Allow keyboard and mouse input'],
+    remoteClipboard:['允许双向同步剪贴板文本','Allow two-way clipboard text sharing'],
+    remoteActive:['远程控制中','Remote session active'],
+    remoteStop:['停止远程控制','Stop remote control'],
     wan:['外网直连','Remote Access'],
     wanEnable:['开启外网直连 (仅已配对设备 mTLS)','Enable remote direct access (paired devices only)'],
     wanSecurity:['配对仍需连接同一局域网。关闭后会立即断开所有外网连接。','Pairing still requires the same LAN. Turning this off disconnects all remote devices immediately.'],
@@ -147,6 +153,8 @@
 
   let tab = 'home', status, connected, shares, devices, trash;
   let autostartBusy = false;
+  let remoteBusy = false;
+  const remoteFields = {remoteEnabled:'enabled',remoteInput:'allowInput',remoteClipboard:'allowClipboard'};
   let trashBusy = false;
   let state = {state:'idle'}, invite, polling = false, refreshing = false, refreshAgain = false;
   function navigate(next) {
@@ -177,6 +185,11 @@
     $('live').classList.toggle('off', !connected);
     if (!status) return;
     const s = status;
+    $('remoteSession').hidden = !s.remoteControl.activeSession;
+    for (const [id, field] of Object.entries(remoteFields)) {
+      $(id).disabled = remoteBusy || !connected;
+      if (!remoteBusy) $(id).checked = s.remoteControl.settings[field];
+    }
     if (!autostartBusy) {
       $('autostart').checked = s.autostart;
       $('autostart').disabled = !connected || !s.autostartAvailable;
@@ -222,6 +235,24 @@
       renderStatus();
     }
   };
+
+  for (const [id, field] of Object.entries(remoteFields)) {
+    $(id).onchange = async () => {
+      if (remoteBusy || !status) return;
+      remoteBusy = true;
+      renderStatus();
+      try {
+        const updated = await call('remoteControl.update', {remoteControl:{[field]:$(id).checked}});
+        status.remoteControl = updated;
+      } catch (err) { notice(err); }
+      finally { remoteBusy = false; renderStatus(); }
+    };
+  }
+  action($('remoteStop'), async () => {
+    const updated = await call('remoteControl.stop');
+    status.remoteControl = updated;
+    renderStatus();
+  });
 
   let wan, wanBusy = false, endpointEdited = false;
   const endpoint = $('wanEndpoint');
