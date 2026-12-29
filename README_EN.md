@@ -1,0 +1,167 @@
+<p align="center">
+  <a href="README.md">简体中文</a> · <strong>English</strong> · <a href="docs/README.md">Docs</a> · <a href="https://github.com/DogeOne/Pane/releases">Download</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-en-dark.svg">
+    <img src="docs/assets/readme/hero-en-light.svg" alt="Pane · Watch films from a Windows PC on an Android phone over the local network" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <img alt="Pane v1.1.0" src="https://img.shields.io/badge/Pane-v1.1.0-006b59?style=flat-square&color=006b59&labelColor=172d29">
+  <img alt="Windows Go 1.27" src="https://img.shields.io/badge/Windows-Go%201.27-006b59?style=flat-square&color=006b59&labelColor=172d29">
+  <img alt="Android API 28+" src="https://img.shields.io/badge/Android-API%2028%2B-006b59?style=flat-square&color=006b59&labelColor=172d29">
+  <img alt="Player Media3" src="https://img.shields.io/badge/Player-Media3-006b59?style=flat-square&color=006b59&labelColor=172d29">
+  <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
+</p>
+
+**Pane v1.1.0** lets you browse Windows shares, open documents, stream media and optionally control your Windows desktop from an Android phone. Pair once on your LAN. Files stay on the PC until you choose to transfer them.
+
+- **Explorer on Android.** Browse in Windows natural order, search, pin favorites and rename or move folders atomically. Multi-color file icons distinguish formats, including app icons extracted from compiled APKs. Long-press a breadcrumb to see the full path. Soft trash hides items until you restore them or confirm recycling on the PC.
+- **Open without a separate download.** Read TXT and Markdown (including GBK), PDF, DOCX and XLSX. Stream APKs into Android’s package installer, listen to original audio or queue background transfers with selective retries.
+- **Video.** Seek with a two-level adaptive filmstrip centered on the current frame. Long titles scroll in a marquee. Switch audio tracks, select WebVTT captions or use PGS subtitle burn-in.
+- **Stay connected.** Windows shares mDNS port 5353 with other responders and refreshes advertisements after DHCP changes. Android automatically recovers stale IPs via mDNS, lets you edit LAN settings on each computer card and reconnects when you return from the background. Windows tray autostart (`--minimized`) is off by default.
+- **Away from home.** Opt in to direct WAN over public IPv6, public IPv4 with DDNS, or a Tailscale/WireGuard overlay. LAN and direct WAN can coexist with proxies and VPNs when a physical route is available. Pairing stays LAN-only and both paths use pinned TLS 1.3 mutual authentication.
+- **Changing addresses.** The optional [self-hosted `pane-signal` mailbox](docs/p6/SIGNALING-SELF-HOST.md) enables A1 encrypted dynamic rendezvous. This zero-knowledge relay holds short-lived ciphertext and can see connection metadata. Files and media travel directly between paired devices.
+- **Native remote desktop (opt-in).** Enable remote control on the PC (strictly off by default, with separate input/clipboard toggles and one-click emergency stop in the desktop app, tray and `panectl remote-control`). Windows captures physical monitors via DXGI `ddagrab` (automatic `gdigrab` fallback) and streams low-latency H.264 (`h264_nvenc` / `libx264`) over pinned TLS 1.3 mTLS; Android decodes with hardware `MediaCodec` behind strong biometric confirmation, with Touch and Trackpad modes, pinch-to-zoom, sticky hotkeys, monitor/quality switching and two-way clipboard sync. The Moonlight shortcut for Sunshine hosts stays available right alongside it.
+- **Optional controls.** App Lock and Screenshot protection are separate Android settings, both off by default.
+
+## Quick start
+
+### Download
+
+Choose your files on [GitHub Releases](https://github.com/DogeOne/Pane/releases).
+
+- **Windows Full (recommended for new installs)** · Run `Pane-Setup-v1.1.0-windows-amd64-full.exe` for an offline installation with FFmpeg and FFprobe included.
+- **Windows Slim** · Run `Pane-Setup-v1.1.0-windows-amd64.exe` for a smaller download. If FFmpeg is missing, setup can install it through winget with an internet connection.
+- **Windows portable** · Extract `pane-windows-amd64-v1.1.0.zip` and open `Pane.exe`.
+- **Android** · Install `pane-v1.1.0-release.apk` on your phone.
+- **Linux relay** · Use `pane-signal-linux-amd64-v1.1.0` only if you [host signaling yourself](docs/p6/SIGNALING-SELF-HOST.md).
+
+Both installers support optional Desktop and Start Menu shortcuts, upgrades and removal from Windows Settings. For video transcoding and remote desktop on Slim or portable installations, you can also run `winget install Gyan.FFmpeg` or put `ffmpeg.exe` and `ffprobe.exe` in `ffmpeg\bin` under the Pane folder. If you downloaded the apps, skip to step 2.
+
+Silent setup skips winget by default. Use `--install-ffmpeg` to opt in or `--no-ffmpeg` to skip winget explicitly. Full always includes both tools.
+
+**1 · Build from source (optional)**
+
+Run Windows PowerShell 5.1 from the repository root. The reference setup uses Go 1.27.5, FFmpeg and FFprobe 9.1, JDK 17 and Android SDK 37 (Build Tools 36.0.0). For a first checkout, run the development checks with network access to populate the dependency caches.
+
+```powershell
+# Development verification and debug builds
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
+
+# Offline v1.1.0 release with a reusable local signing key
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
+```
+
+The development script writes the Windows tools and `pane-debug.apk` to `build/`. The release script runs Go vet and tests, Android unit tests and lint, then packages both Windows installers, four versioned Windows programs, the Linux amd64 relay and an R8-minified APK. Find these outputs in `build/release/` or set `-OutputDir`.
+
+| Release file | Use |
+| --- | --- |
+| `Pane-Setup-v1.1.0-windows-amd64-full.exe` | Full offline installer with FFmpeg and FFprobe. Recommended for new installs. |
+| `Pane-Setup-v1.1.0-windows-amd64.exe` | Lightweight Slim installer with optional automatic FFmpeg installation via winget. |
+| `pane-windows-amd64-v1.1.0.zip` | Extract to a permanent folder. Run `Pane.exe` there, or use the CLI. |
+| `pane-v1.1.0-release.apk` | Install on Android. Updates require the same signing key. |
+| `pane-signal-linux-amd64-v1.1.0` | Optional Linux relay. Follow the [self-hosting guide](docs/p6/SIGNALING-SELF-HOST.md). |
+| `SHA256SUMS.txt` | Check each file with `Get-FileHash`. The manifest includes sizes, tool versions and the Git commit. |
+
+**Signing.** The release builder prefers the complete set of `PANE_KEYSTORE_PATH`, `PANE_KEYSTORE_PASSWORD`, `PANE_KEY_ALIAS` and `PANE_KEY_PASSWORD`. Alternatively, set `storeFile`, `storePassword`, `keyAlias` and `keyPassword` in the ignored `android/keystore.properties`. Relative paths start at `android/`. Incomplete credentials fail the build.
+
+Without either source, `-GenerateLocalKeystore` creates or reuses a PKCS12 key and plaintext password file in `build/release-signing/`. Back up both privately before cleaning `build/`. Never distribute them. Omitting the flag with no credentials yields `pane-v1.1.0-release-unsigned.apk`, which requires signing before installation.
+
+The release builder accepts `PANE_GO_BIN`, `PANE_FFMPEG_BIN`, `JAVA_HOME` and `ANDROID_HOME` or `ANDROID_SDK_ROOT`. It also searches `PATH` and the reference tool locations. Use `-SkipTests` only after verification. The examples below use the development output paths. For a release, substitute your extracted Windows folder.
+
+**2 · Option A: Double-click the Windows desktop app (recommended)**
+
+Connect both devices to the same private LAN. You do not need to disable Clash / browser system proxies on Windows, nor everyday phone VPNs or Android Private DNS.
+
+1. Open Pane from Start or run the portable `Pane.exe`. For a development build, run `.\build\pane-desktop.exe`.
+2. In the bilingual desktop panel, click **Add share** to pick a folder with the native Windows dialog and select its permissions (for video playback, grant browse, stat and preview).
+3. Click **Generate pairing QR** (automatically filters out virtual/VPN adapters and embeds the physical LAN IP). On Android, open Pane → **Pair a computer** → **Scan QR code** → **Verify invitation**.
+4. Compare **all six digits** on both screens and click **Approve** on the PC only when they match. Closing the window minimizes Pane to the system tray without interrupting playback.
+
+**3 · Option B: Headless CLI (optional)**
+
+If you prefer terminals, open two PowerShell windows under the same Windows account at the repository root:
+
+```powershell
+# Window 1: start the daemon
+.\build\paned.exe --ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'
+
+# Window 2: share a folder and create a pairing invite (replace folder and IP)
+.\build\panectl.exe share add movies 'D:\Movies' --browse --stat --preview
+.\build\panectl.exe pair --ttl 5m --lan-hint 192.168.1.10:44772
+```
+
+Android also supports mDNS discovery (**Find computers**) and manual numeric IP entry (default ports: pairing `44772`, business `44771`). [Connection guide](android/README.md)
+
+> [!IMPORTANT]
+> **Security boundaries and proxy coexistence**<br>
+> Windows browser proxies / Clash (including TUN mode with LAN direct) and Android VPNs / Private DNS can remain enabled: Android binds LAN sockets directly to the physical Wi-Fi/Ethernet `Network`, while Windows verifies hardware interface status, on-link subnet routing, kernel Winsock 4-tuples, and pinned TLS 1.3 mTLS. On the LAN, traffic routed into a virtual/VPN interface, off-subnet hop or captive portal still fails closed.<br>
+> Discovery grants no access; keep invitations private and revoke devices anytime from Pane Desktop or `panectl revoke DEVICE_ID`. On Android 17 (API 37), general discovery and manual IP require `ACCESS_LOCAL_NETWORK`, while the system picker grants access only to the selected service.
+
+> [!WARNING]
+> Overlapping shares use the strictest permissions. Moving an item to Trash from Android only writes a soft-trash tag without touching the file on disk; physical removal into the Windows Recycle Bin happens only after local confirmation in Pane (Trash tab) or `panectl trash`, with no permanent-delete fallback. Legacy `files/recycle` remains `recycle_unavailable`.
+
+<br>
+
+<h3 align="center">Two screens, one six-digit code</h3>
+
+<p align="center">Scan a single-use invite, compare both codes and confirm on the PC. Each pairing has its own secret, protected by Windows DPAPI and Android Keystore.</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/f-security-en-dark.svg">
+    <img src="docs/assets/readme/f-security-en-light.svg" alt="Example SAS 530 003, pinned mTLS and the four access checks" width="100%">
+  </picture>
+</p>
+
+<br>
+
+<h3 align="center">Seek on the original timeline</h3>
+
+<p align="center">Media3 reads the bytes it needs, including the end of the file. The app and system controls use the same position, even when the PC starts a new transcode.</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/f-playback-en-dark.svg">
+    <img src="docs/assets/readme/f-playback-en-light.svg" alt="Byte ranges, sequential fMP4 and ready-only HLS at the same source position" width="100%">
+  </picture>
+</p>
+
+<br>
+
+<h3 align="center">Keep the movie on the PC</h3>
+
+<p align="center">Find the PC by mDNS or enter its LAN address. The PC checks the share and streams directly to Pane over authenticated HTTP/2. The router can stay offline.</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/f-architecture-en-dark.svg">
+    <img src="docs/assets/readme/f-architecture-en-light.svg" alt="paned pairs on TCP 44772 and serves Pane on TCP 44771 by default" width="100%">
+  </picture>
+</p>
+
+## Command reference
+
+Use `.\build\` for the packaged programs. Run the last command from `daemon/` with Go on PATH and `CGO_ENABLED=0`.
+
+| Command | Purpose |
+| --- | --- |
+| `pane-desktop` | Lightweight Windows tray + Edge WebView2 desktop console with native folder picker (coexists with `panectl`). |
+| `paned` | Run the headless daemon in the signed-in Windows session. Stop with Ctrl+C. |
+| `panectl` | Use `status`, `share list`, `pair`, `devices`, `revoke DEVICE_ID`, `wan` and `remote-control` locally. |
+| `scripts/verify-all.ps1` | Audit, test, build, verify the APK and write `build/SHA256SUMS.txt`. |
+| `scripts/build-android.ps1` | Run Android unit tests and assemble debug by default. Accepts Gradle task names. |
+| `scripts/check-env.ps1 -Json` | Inspect tool versions and availability without changing system settings. |
+| `pane-signal` | Optional encrypted signaling mailbox. All four programs accept `--version` and `--help`. |
+| `go run ./cmd/pane-bench -duration 5s` | Compare synthetic HTTP/2 and Pion DataChannel traffic on loopback. |
+
+## Documentation
+
+| Topic | Guides |
+| --- | --- |
+| Start here | [Index](docs/README.md) · [Windows](daemon/README.md) · [Android](android/README.md) |
+| Protocol | [Wire rules and schemas](shared/protocol/README.md) · [Go ↔ Kotlin vectors](shared/vectors/v1-interop.json) |

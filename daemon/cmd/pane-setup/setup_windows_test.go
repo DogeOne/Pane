@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -434,6 +435,83 @@ func TestFirstInstallDoesNotReplaceUnrelatedFiles(t *testing.T) {
 	}
 }
 
+func TestLegacyReadmeMigration(t *testing.T) {
+	s, o, _, _ := fixture(t)
+	o.desktop, o.menu = false, false
+	legacy := filepath.Join(o.dir, legacyReadme)
+	nested := filepath.Join(o.dir, "personal", legacyReadme)
+	check(t, os.MkdirAll(filepath.Dir(nested), 0700))
+	check(t, os.WriteFile(nested, []byte("keep"), 0600))
+	check(t, os.WriteFile(legacy, []byte("old Chinese guide"), 0600))
+	check(t, installFixture(t, s, o, payload(t, "first")))
+	expect(t, legacy, "old Chinese guide") // No legacy cleanup on a first install.
+	if validatePayload(zipFiles(t, append(slices.Clone(payloadNames), legacyReadme)...)) == nil {
+		t.Fatal("accepted the retired README name in a new payload")
+	}
+	// Recreate the old installation layout without an English suffix.
+	english := filepath.Join(o.dir, "README_EN.md")
+	check(t, os.Remove(english))
+	check(t, installFixture(t, s, o, payload(t, "upgrade")))
+	expect(t, filepath.Join(o.dir, "README.md"), "upgrade")
+	expect(t, english, "upgrade")
+	absent(t, legacy)
+	expect(t, nested, "keep")
+
+	check(t, os.WriteFile(legacy, []byte("legacy"), 0600))
+	check(t, s.uninstall(o))
+	absent(t, legacy)
+	absent(t, english)
+	expect(t, nested, "keep")
+}
+
+func TestLegacyReadmeRollback(t *testing.T) {
+	dir, stage := t.TempDir(), t.TempDir()
+	legacy := filepath.Join(dir, legacyReadme)
+	check(t, os.WriteFile(legacy, []byte("original"), 0600))
+	check(t, os.WriteFile(filepath.Join(stage, "README_EN.md"), []byte("new"), 0600))
+	failure := errors.New("registration failed")
+	err := replaceFiles(dir, stage, []string{"README_EN.md"}, true, func() error {
+		absent(t, legacy)
+		return failure
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("expected registration failure, got %v", err)
+	}
+	expect(t, legacy, "original")
+	absent(t, filepath.Join(dir, "README_EN.md"))
+}
+
+func TestLegacyReadmeSkipsNonRegularEntries(t *testing.T) {
+	for _, kind := range []string{"directory", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			s, o, _, _ := fixture(t)
+			o.desktop, o.menu = false, false
+			check(t, installFixture(t, s, o, payload(t, "first")))
+			legacy := filepath.Join(o.dir, legacyReadme)
+			if kind == "directory" {
+				check(t, os.Mkdir(legacy, 0700))
+			} else {
+				target := filepath.Join(t.TempDir(), "external")
+				check(t, os.WriteFile(target, []byte("keep"), 0600))
+				if err := os.Symlink(target, legacy); err != nil {
+					t.Skipf("creating symlinks requires Windows developer mode or privilege: %v", err)
+				}
+			}
+			check(t, installFixture(t, s, o, payload(t, "upgrade")))
+			check(t, s.uninstall(o))
+			if kind == "directory" {
+				info, err := os.Stat(legacy)
+				check(t, err)
+				if !info.IsDir() {
+					t.Fatal("legacy directory was replaced")
+				}
+			} else {
+				expect(t, legacy, "keep")
+			}
+		})
+	}
+}
+
 func TestNativeDialogDefaults(t *testing.T) {
 	for _, mode := range []string{"slim", "no-winget", "full", "present", "local", "uninstall"} {
 		t.Run(mode, func(t *testing.T) {
@@ -669,6 +747,50 @@ func TestInterruptedFullUpgradeRemovesOnlyNewDirectories(t *testing.T) {
 	check(t, err)
 }
 
+func TestAppExecLinkData(t *testing.T) {
+	const reparse = windows.FILE_ATTRIBUTE_REPARSE_POINT
+	for _, test := range []struct {
+		attrs, tag uint32
+		want       bool
+	}{
+		{reparse | windows.FILE_ATTRIBUTE_ARCHIVE, 0x8000001B, true},
+		{reparse | windows.FILE_ATTRIBUTE_DIRECTORY, 0x8000001B, false},
+		{windows.FILE_ATTRIBUTE_ARCHIVE, 0x8000001B, false},
+		{reparse, windows.IO_REPARSE_TAG_SYMLINK, false},
+		{reparse, windows.IO_REPARSE_TAG_MOUNT_POINT, false},
+		{reparse, 0, false},
+	} {
+		data := windows.Win32finddata{FileAttributes: test.attrs, Reserved0: test.tag}
+		if appExecLinkData(&data) != test.want {
+			t.Errorf("unexpected alias detection for attributes %#x, tag %#x", test.attrs, test.tag)
+		}
+	}
+}
+
+func TestWindowsAppsWinget(t *testing.T) {
+	local := os.Getenv("LOCALAPPDATA")
+	if !filepath.IsAbs(local) {
+		t.Skip("LOCALAPPDATA unavailable")
+	}
+	dir := filepath.Join(local, "Microsoft", "WindowsApps")
+	exe := filepath.Join(dir, "winget.exe")
+	// Inspect the host entry without opening its target or running winget.
+	var data windows.Win32finddata
+	h, err := windows.FindFirstFile(wide(exe), &data)
+	if os.IsNotExist(err) {
+		t.Skip("no WindowsApps winget on this host")
+	}
+	check(t, err)
+	check(t, windows.FindClose(h))
+	if data.Reserved0 == 0x8000001B && !isAppExecLink(exe) {
+		t.Fatal("failed to detect the WindowsApps execution alias")
+	}
+	if got := findWinget(dir); got != exe {
+		t.Fatalf("WindowsApps winget not found for tag %#x: %q", data.Reserved0, got)
+	}
+	t.Logf("found winget without launching it, reparse tag %#x", data.Reserved0)
+}
+
 func TestDanglingToolLinks(t *testing.T) {
 	dir, valid := t.TempDir(), t.TempDir()
 	check(t, os.WriteFile(filepath.Join(dir, "ffprobe.exe"), []byte("probe"), 0600))
@@ -677,7 +799,7 @@ func TestDanglingToolLinks(t *testing.T) {
 			t.Skipf("creating symlinks requires Windows developer mode or privilege: %v", err)
 		}
 	}
-	if hasFFmpeg(dir, dir) || findWinget(dir) != "" {
+	if hasFFmpeg(dir, dir) || isAppExecLink(filepath.Join(dir, "winget.exe")) || findWinget(dir) != "" {
 		t.Fatal("accepted dangling links")
 	}
 	writeTools(t, valid)
@@ -694,10 +816,10 @@ func TestFFmpegWinget(t *testing.T) {
 	bin, local := t.TempDir(), t.TempDir()
 	winget := filepath.Join(bin, "winget.exe")
 	check(t, os.WriteFile(winget, []byte("fake"), 0600))
-	cmd := wingetCommand(context.Background(), winget)
+	cmd := wingetCommand(winget)
 	want := []string{winget, "install", "--id", "Gyan.FFmpeg.Essentials", "--exact", "--source", "winget",
 		"--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"}
-	if !slices.Equal(cmd.Args, want) || !cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
+	if !slices.Equal(cmd.Args, want) {
 		t.Fatalf("unexpected winget command %v", cmd)
 	}
 	s.searchPath = func() string { return mergePath(bin, "", "", local) }
@@ -739,6 +861,115 @@ func TestFFmpegWinget(t *testing.T) {
 	check(t, installFixture(t, s, o, payload(t, "full", slices.Concat(payloadNames, ffmpegNames)...)))
 	if calls != 1 {
 		t.Fatal("unnecessary winget invocation")
+	}
+}
+
+// The job regression uses two copies of this test process, never winget.
+// Only the grandchild announces readiness, after both processes are running.
+func TestWingetJobHelper(t *testing.T) {
+	role := os.Getenv("PANE_TEST_WINGET_ROLE")
+	switch role {
+	case "parent":
+		child := exec.Command(os.Args[0], "-test.run=^TestWingetJobHelper$")
+		child.Env = append(os.Environ(), "PANE_TEST_WINGET_ROLE=child")
+		child.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+		check(t, child.Start())
+		defer child.Process.Release()
+	case "child":
+		ids := fmt.Sprintf("%d %d", os.Getppid(), os.Getpid())
+		check(t, os.WriteFile("ready", []byte(ids), 0600))
+	default:
+		return
+	}
+	// Bound the helper's own lifetime even if job cleanup regresses.
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
+		if data, err := os.ReadFile("exit-" + role); err == nil && len(data) != 0 {
+			if string(data) == "error" {
+				t.Fatal("simulated winget failure")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("job helper timed out")
+}
+
+func TestWingetJobTree(t *testing.T) {
+	exe, err := os.Executable()
+	check(t, err)
+	for _, mode := range []string{"cancel", "success", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			cmd := exec.Command(exe, "-test.run=^TestWingetJobHelper$")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "PANE_TEST_WINGET_ROLE=parent")
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			done := make(chan struct{})
+			var result error
+			go func() {
+				defer close(done)
+				result = runWingetJob(ctx, cmd)
+			}()
+			defer func() {
+				cancel()
+				if t.Failed() {
+					_ = os.WriteFile(filepath.Join(dir, "exit-child"), []byte("stop"), 0600)
+					_ = os.WriteFile(filepath.Join(dir, "exit-parent"), []byte("stop"), 0600)
+				}
+				<-done
+			}()
+			var parent, child uint32
+			for {
+				data, err := os.ReadFile(filepath.Join(dir, "ready"))
+				if err == nil {
+					if _, err := fmt.Sscan(string(data), &parent, &child); err == nil {
+						break
+					}
+				}
+				select {
+				case <-done:
+					t.Fatalf("job exited before grandchild started: %v", result)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			var handles []windows.Handle
+			for _, pid := range []uint32{parent, child} {
+				h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+				check(t, err)
+				defer windows.CloseHandle(h)
+				status, err := windows.WaitForSingleObject(h, 0)
+				check(t, err)
+				if status != uint32(windows.WAIT_TIMEOUT) {
+					t.Fatalf("helper PID %d was not running", pid)
+				}
+				handles = append(handles, h)
+			}
+			if mode == "cancel" {
+				cancel()
+			} else {
+				check(t, os.WriteFile(filepath.Join(dir, "exit-parent"), []byte(mode), 0600))
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("job did not exit promptly")
+			}
+			if mode == "cancel" && !errors.Is(result, context.Canceled) ||
+				mode == "success" && result != nil || mode == "error" && !errors.As(result, new(*exec.ExitError)) {
+				t.Fatalf("unexpected job result: %v", result)
+			}
+			if uint32(cmd.Process.Pid) != parent || parent == child || !cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
+				t.Fatal("unexpected job process tree or window flags")
+			}
+			for _, h := range handles {
+				status, err := windows.WaitForSingleObject(h, 1000)
+				check(t, err)
+				if status != windows.WAIT_OBJECT_0 {
+					t.Fatal("job left a process running")
+				}
+			}
+			t.Logf("parent PID %d and grandchild PID %d exited", parent, child)
+		})
 	}
 }
 

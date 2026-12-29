@@ -1,6 +1,6 @@
 # Pane documentation · 文档索引
 
-[English](../README.md) · [简体中文](../README_ZH.md) · [GitHub Releases / 下载](https://github.com/DogeOne/Pane/releases)
+[简体中文](../README.md) · [English](../README_EN.md) · [GitHub Releases / 下载](https://github.com/DogeOne/Pane/releases)
 
 ## Getting started / 快速开始
 

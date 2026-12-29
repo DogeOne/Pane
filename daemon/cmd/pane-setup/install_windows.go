@@ -14,6 +14,7 @@ import (
 )
 
 const uninstaller = "Pane-Uninstall.exe"
+const legacyReadme = "README_ZH.md"
 
 type setup struct {
 	self, desktop, programs, data string
@@ -292,7 +293,7 @@ func (s *setup) install(o options) (err error) {
 			return err
 		}
 	}
-	if err = replaceFiles(dir, stage, names, func() error { return s.register(dir, total) }); err != nil {
+	if err = replaceFiles(dir, stage, names, upgrade, func() error { return s.register(dir, total) }); err != nil {
 		return err
 	}
 	return s.shortcuts(dir, o.desktop, o.menu, false)
@@ -300,7 +301,7 @@ func (s *setup) install(o options) (err error) {
 
 // Replace files with same-volume renames. Keep a backup of each old file
 // until every new file is in place, so locked files cannot split an upgrade.
-func replaceFiles(dir, stage string, names []string, register func() error) (err error) {
+func replaceFiles(dir, stage string, names []string, upgrade bool, register func() error) (err error) {
 	var replaced []string
 	defer func() {
 		if err == nil {
@@ -329,6 +330,21 @@ func replaceFiles(dir, stage string, names []string, register func() error) (err
 			return err
 		}
 		replaced = append(replaced, name)
+	}
+	if upgrade {
+		// Older installers shipped the Chinese guide under a separate name.
+		// Keep it with the other backups until registration succeeds.
+		path := filepath.Join(dir, legacyReadme)
+		info, e := os.Lstat(path)
+		if e != nil && !os.IsNotExist(e) {
+			return e
+		}
+		if e == nil && info.Mode().IsRegular() && directChild(dir, path) {
+			if err = os.Rename(path, filepath.Join(stage, legacyReadme+".old")); err != nil {
+				return err
+			}
+			replaced = append(replaced, legacyReadme)
+		}
 	}
 	return register()
 }
@@ -360,12 +376,19 @@ func (s *setup) uninstall(o options) error {
 	if err = s.shortcuts(dir, true, true, true); err != nil {
 		return err
 	}
-	for _, name := range slices.Concat(payloadNames, ffmpegNames) {
+	for _, name := range slices.Concat(payloadNames, ffmpegNames, []string{legacyReadme}) {
 		path := filepath.Join(dir, name)
 		if !inside(dir, path) {
 			continue
 		}
-		if info, e := os.Lstat(path); e == nil && !info.Mode().IsRegular() {
+		info, e := os.Lstat(path)
+		if os.IsNotExist(e) {
+			continue
+		}
+		if e != nil {
+			return e
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {

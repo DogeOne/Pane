@@ -244,7 +244,7 @@ function New-SetupInstaller([string]$Exe, [string]$Payload, [string]$Bundle) {
 }
 
 function Build-Installers {
-    Copy-Item -LiteralPath "$root\README.md","$root\README_ZH.md","$root\docs\p6\SIGNALING-SELF-HOST.md" -Destination $windows
+    Copy-Item -LiteralPath "$root\README.md","$root\README_EN.md","$root\docs\p6\SIGNALING-SELF-HOST.md" -Destination $windows
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($windows, "$stage\$zipName")

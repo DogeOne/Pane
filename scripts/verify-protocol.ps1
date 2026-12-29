@@ -25,7 +25,7 @@ function Assert-Scaffold {
     foreach ($dir in 'daemon','android','shared/protocol','scripts','docs') {
         Assert-Check (Test-Path -LiteralPath (Join-Path $root $dir) -PathType Container) "Missing directory $dir"
     }
-    $files = @('.gitignore','README.md','README_ZH.md','docs/README.md','daemon/README.md','android/README.md',
+    $files = @('.gitignore','README.md','README_EN.md','docs/README.md','daemon/README.md','android/README.md',
         'shared/protocol/README.md','scripts/check-env.ps1','scripts/probe-common.ps1','scripts/verify-protocol.ps1')
     foreach ($name in 'envelope','auth-pairing-signaling','idempotency','files','media','agent-events') {
         $files += "shared/protocol/$name.schema.json"

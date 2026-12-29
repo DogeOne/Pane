@@ -10,7 +10,7 @@ import (
 	"slices"
 )
 
-var payloadNames = []string{"Pane.exe", "paned.exe", "panectl.exe", "pane-signal.exe", "README.md", "README_ZH.md", "SIGNALING-SELF-HOST.md"}
+var payloadNames = []string{"Pane.exe", "paned.exe", "panectl.exe", "pane-signal.exe", "README.md", "README_EN.md", "SIGNALING-SELF-HOST.md"}
 
 const (
 	ffmpegExe     = "ffmpeg/bin/ffmpeg.exe"

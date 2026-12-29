@@ -6,11 +6,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+	"pane/daemon/internal/winjob"
 )
 
 func registryPath(root registry.Key, key string) string {
@@ -84,10 +85,29 @@ func hasFFmpeg(dir, path string) bool {
 	return false
 }
 
+// WindowsApps execution aliases can launch even when os.Open returns
+// ERROR_CANT_ACCESS_FILE. Inspect the entry itself without following a link.
+func isAppExecLink(path string) bool {
+	var data windows.Win32finddata
+	h, err := windows.FindFirstFile(wide(path), &data)
+	if err != nil {
+		return false
+	}
+	defer windows.FindClose(h)
+	return appExecLinkData(&data)
+}
+
+func appExecLinkData(data *windows.Win32finddata) bool {
+	const appExecLinkTag = 0x8000001B // IO_REPARSE_TAG_APPEXECLINK
+	return data.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 &&
+		data.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 &&
+		data.Reserved0 == appExecLinkTag
+}
+
 func findWinget(path string) string {
 	for _, dir := range filepath.SplitList(path) {
 		exe := filepath.Join(dir, "winget.exe")
-		if filepath.IsAbs(dir) && openable(exe) {
+		if filepath.IsAbs(dir) && (openable(exe) || isAppExecLink(exe)) {
 			return exe
 		}
 	}
@@ -114,15 +134,37 @@ func (s *setup) tryFFmpeg(ctx context.Context, dir string) {
 }
 
 func runWinget(ctx context.Context, exe string) error {
-	return wingetCommand(ctx, exe).Run()
+	return runWingetJob(ctx, wingetCommand(exe))
 }
 
-func wingetCommand(ctx context.Context, exe string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, exe, "install", "--id", "Gyan.FFmpeg.Essentials",
+func wingetCommand(exe string) *exec.Cmd {
+	return exec.Command(exe, "install", "--id", "Gyan.FFmpeg.Essentials",
 		"--exact", "--source", "winget", "--accept-package-agreements",
 		"--accept-source-agreements", "--disable-interactivity")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	return cmd
+}
+
+func runWingetJob(ctx context.Context, cmd *exec.Cmd) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Start sets CREATE_NO_WINDOW and assigns the suspended process to
+	// the kill-on-close job before it can start any child installers.
+	job, err := winjob.Start(cmd)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(job)
+	// Wait covers only winget. Also reap descendants on normal exit and
+	// join any cancellation callback before closing the job handle.
+	terminate := sync.OnceFunc(func() { winjob.Terminate(job) })
+	stop := context.AfterFunc(ctx, terminate)
+	defer stop()
+	err = cmd.Wait()
+	terminate()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func desktopCommand(dir, path string) *exec.Cmd {
