@@ -69,9 +69,123 @@ internal suspend fun PaneLanApi.preview(entry: Entry, size: Int, renew: suspend 
 internal data class Sprite(val bitmap: ImageBitmap, val width: Int, val height: Int, val columns: Int,
                            val times: List<Long>)
 
-internal suspend fun PaneLanApi.sprite(share: String, path: String, version: FileVersion): Sprite {
+internal const val FILMSTRIP_DETAIL_THRESHOLD_MS = 10_000L
+internal const val FILMSTRIP_SHORT_WINDOW_LIMIT_MS = 60 * 60_000L
+internal const val FILMSTRIP_WINDOW_5M_MS = 5 * 60_000L
+internal const val FILMSTRIP_WINDOW_10M_MS = 10 * 60_000L
+internal const val FILMSTRIP_CHUNK_FRAME_COUNT = 60
+internal const val FILMSTRIP_CHUNK_FRAME_WIDTH = 120
+internal const val FILMSTRIP_MIN_WINDOW_SPAN_MS = 4L
+internal const val FILMSTRIP_MAX_CHUNKS = 5
+
+internal data class SpriteWindowSpec(
+    val index: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val frameCount: Int = FILMSTRIP_CHUNK_FRAME_COUNT,
+    val frameWidth: Int = FILMSTRIP_CHUNK_FRAME_WIDTH
+)
+
+private fun buildSpriteWindowSpec(index: Int, startMs: Long, endMs: Long): SpriteWindowSpec? {
+    val span = endMs - startMs
+    if (span < FILMSTRIP_MIN_WINDOW_SPAN_MS) return null
+    val count = minOf(FILMSTRIP_CHUNK_FRAME_COUNT.toLong(), span).toInt().coerceAtLeast(4)
+    return SpriteWindowSpec(index, startMs, endMs, count, FILMSTRIP_CHUNK_FRAME_WIDTH)
+}
+
+internal data class SpriteWindow(
+    val index: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val sprite: Sprite
+) {
+    fun covers(ms: Long, durationMs: Long = endMs): Boolean =
+        sprite.times.isNotEmpty() && (ms in startMs until endMs || (endMs == durationMs && ms == durationMs))
+}
+
+internal fun needsDetailFilmstrip(durationMs: Long, globalFrameCount: Int): Boolean {
+    if (durationMs <= 0L) return false
+    return if (globalFrameCount >= 2) durationMs / globalFrameCount > FILMSTRIP_DETAIL_THRESHOLD_MS
+        else durationMs > 10 * 60_000L
+}
+
+internal fun detailWindowSizeMs(durationMs: Long, globalFrameCount: Int): Long? {
+    if (!needsDetailFilmstrip(durationMs, globalFrameCount)) return null
+    return if (durationMs <= FILMSTRIP_SHORT_WINDOW_LIMIT_MS) FILMSTRIP_WINDOW_5M_MS
+        else FILMSTRIP_WINDOW_10M_MS
+}
+
+internal fun planFilmstripWindow(durationMs: Long, timestampMs: Long, globalFrameCount: Int): SpriteWindowSpec? {
+    val windowSize = detailWindowSizeMs(durationMs, globalFrameCount) ?: return null
+    val clamped = timestampMs.coerceIn(0L, (durationMs - 1L).coerceAtLeast(0L))
+    val index = (clamped / windowSize).toInt()
+    val startMs = index * windowSize
+    val endMs = minOf(startMs + windowSize, durationMs)
+    return buildSpriteWindowSpec(index, startMs, endMs)
+}
+
+internal fun planFilmstripWindows(durationMs: Long, globalFrameCount: Int): List<SpriteWindowSpec> {
+    val windowSize = detailWindowSizeMs(durationMs, globalFrameCount) ?: return emptyList()
+    return buildList {
+        var index = 0
+        var startMs = 0L
+        while (startMs < durationMs) {
+            val endMs = minOf(startMs + windowSize, durationMs)
+            buildSpriteWindowSpec(index, startMs, endMs)?.let(::add)
+            startMs += windowSize
+            index++
+        }
+    }
+}
+
+internal data class FilmstripDeck(
+    val global: Sprite? = null,
+    val chunks: List<SpriteWindow> = emptyList()
+) {
+    val hasAny: Boolean get() = global != null || chunks.any { it.sprite.times.isNotEmpty() }
+
+    fun resolve(ms: Long, durationMs: Long): Pair<Sprite, Int>? {
+        val chunk = chunks.firstOrNull { it.covers(ms, durationMs) }
+        if (chunk != null) return chunk.sprite to frameIndex(chunk.sprite.times, ms)
+        val fallback = global?.takeIf { it.times.isNotEmpty() } ?: return null
+        return fallback to frameIndex(fallback.times, ms)
+    }
+
+    fun targetTileIntervalMs(durationMs: Long): Long? {
+        if (durationMs <= 0L) return null
+        val count = global?.times?.size ?: 0
+        val detailWindow = detailWindowSizeMs(durationMs, count)
+        if (detailWindow != null) return (detailWindow / FILMSTRIP_CHUNK_FRAME_COUNT).coerceAtLeast(1_000L)
+        if (count >= 2) return (durationMs / count).coerceAtLeast(1_000L)
+        return null
+    }
+}
+
+internal class SpriteChunkCache(private val maxChunks: Int = FILMSTRIP_MAX_CHUNKS) {
+    private val entries = LinkedHashMap<Int, SpriteWindow>(maxChunks + 1, 0.75f, true)
+
+    @Synchronized operator fun get(index: Int): SpriteWindow? = entries[index]
+
+    @Synchronized fun put(window: SpriteWindow): List<SpriteWindow> {
+        entries[window.index] = window
+        while (entries.size > maxChunks) {
+            val oldest = entries.entries.iterator().next()
+            entries.remove(oldest.key)
+        }
+        return entries.values.toList()
+    }
+
+    @Synchronized fun snapshot(): List<SpriteWindow> = entries.values.toList()
+
+    @Synchronized fun clear() = entries.clear()
+}
+
+internal suspend fun PaneLanApi.sprite(
+    share: String, path: String, version: FileVersion,
+    frameCount: Int? = null, frameWidth: Int? = null, startMs: Long? = null, endMs: Long? = null
+): Sprite {
     val strip = freshGrant(share, path, version).withId { id ->
-        request { filmstrip(id, version, call = it) }
+        request { filmstrip(id, version, frameCount, frameWidth, startMs, endMs, it) }
     }
     return withContext(Dispatchers.Default) {
         val bitmap = jpeg(strip.bytes, strip.frameWidth * strip.cols, strip.frameHeight * strip.rows)

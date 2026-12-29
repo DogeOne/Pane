@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
 package dev.pane.app.ui
 
 import android.content.ActivityNotFoundException
@@ -10,7 +12,6 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -43,21 +44,53 @@ internal fun openMoonlight(context: Context) {
     Toast.makeText(context, R.string.remote_unavailable, Toast.LENGTH_LONG).show()
 }
 
+@Composable internal fun RemoteDesktopSheet(vm: LanViewModel, gate: AuthGate, dismiss: () -> Unit) {
+    val state = vm.state
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { vm.loadRemoteDesktop() }
+    LaunchedEffect(state.available) { if (!state.available) dismiss() }
+    ModalBottomSheet(onDismissRequest = dismiss) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Glyph.Pip.image, null, Modifier.size(22.dp))
+                Text(
+                    stringResource(R.string.remote_desktop),
+                    Modifier.weight(1f).padding(horizontal = 10.dp),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                TextButton(vm::loadRemoteDesktop, enabled = !state.remoteDesktopLoading && state.available) {
+                    Text(stringResource(R.string.refresh))
+                }
+            }
+            if (state.remoteDesktopLoading) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            val desktop = state.remoteDesktop
+            state.remoteDesktopError?.let {
+                Text(it.resolve(context), style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error)
+            }
+            if (desktop != null) {
+                RemoteDesktopCard(desktop, vm, gate)
+            }
+        }
+    }
+}
+
 @Composable internal fun RemoteDesktopCard(desktop: RemoteDesktop, vm: LanViewModel, gate: AuthGate) {
     val context = LocalContext.current
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    OutlinedCard(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-        Surface({ expanded = !expanded }, Modifier.fillMaxWidth()) {
-            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+    OutlinedCard(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Glyph.Pip.image, null, Modifier.size(22.dp))
                 Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
                     Text(stringResource(R.string.remote_desktop), style = MaterialTheme.typography.titleSmall)
                     Text(stringResource(desktop.statusLabel), style = MaterialTheme.typography.bodySmall)
                 }
-                Chevron(expanded)
             }
-        }
-        if (expanded) Column(Modifier.padding(horizontal = 12.dp).padding(bottom = 10.dp)) {
             if (desktop.hostAddress.isBlank()) {
                 Text(stringResource(R.string.remote_no_ip), style = MaterialTheme.typography.bodySmall)
             } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -73,8 +106,13 @@ internal fun openMoonlight(context: Context) {
                     Text(stringResource(R.string.remote_copy_ip))
                 }
             }
-            OutlinedButton({ vm.openRemote(gate) { openMoonlight(context) } }, Modifier.fillMaxWidth(),
-                enabled = desktop.canLaunch && !vm.state.busy) { Text(stringResource(R.string.remote_open)) }
+            Button(
+                { vm.openRemote(gate) { openMoonlight(context) } },
+                Modifier.fillMaxWidth(),
+                enabled = desktop.canLaunch && !vm.state.busy && vm.state.available
+            ) {
+                Text(stringResource(R.string.remote_open))
+            }
         }
     }
 }

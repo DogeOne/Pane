@@ -117,6 +117,21 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
         }
     }
     if (ready) LaunchedEffect(movie) { vm.loadFilmstrip(movie) }
+    val globalSprite = vm.sprite
+    val playbackWindow = if (scrubberMode == ScrubberMode.CENTERED_SCROLL && globalSprite != null) {
+        planFilmstripWindow(duration, position, globalSprite.times.size)?.index
+    } else null
+    LaunchedEffect(movie, scrubberMode, globalSprite, playbackWindow) {
+        if (scrubberMode == ScrubberMode.CENTERED_SCROLL && globalSprite != null && playbackWindow != null) {
+            vm.requestFilmstripWindow(movie, position, debounceMs = 0L)
+        }
+    }
+    LaunchedEffect(movie, scrubberMode, globalSprite, preview) {
+        val target = preview
+        if (scrubberMode == ScrubberMode.CENTERED_SCROLL && globalSprite != null && target != null) {
+            vm.requestFilmstripWindow(movie, target, debounceMs = 180L)
+        }
+    }
 
     fun show() { visible = true; interaction++ }
     fun hint(text: String, direction: Int = 0) {
@@ -324,7 +339,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                         Choice(speedLabel(speed), speeds.map(::speedLabel), R.string.speed_choice, menu == Menu.SPEED,
                             { menu = if (it) Menu.SPEED else null; show() }) { player.setPlaybackSpeed(speeds[it]) }
                     }
-                    FilmstripScrubber(vm.sprite, position, duration, preview, { preview = it }, ::seek, scrubberMode)
+                    FilmstripScrubber(vm.sprite, position, duration, preview, { preview = it }, ::seek, scrubberMode, vm.spriteChunks)
                 }
             }
             if (boostFrom != null) {

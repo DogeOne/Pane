@@ -13,16 +13,20 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import okhttp3.*
-import okhttp3.Headers.Companion.headersOf
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.ErrorCode
+import okhttp3.internal.http2.StreamResetException
 import java.io.Closeable
+import java.io.EOFException
 import java.io.IOException
 import java.net.*
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 import javax.net.ssl.SSLPeerUnverifiedException
 import java.security.cert.X509Certificate
@@ -48,9 +52,10 @@ class Reply internal constructor(val status: Int, val body: JsonElement?, val he
 class MediaCall(val id: String = java.util.UUID.randomUUID().toString()) {
     private var call: Call? = null
     private var cancelled = false
-    @Synchronized internal fun attach(value: Call) {
+    @get:Synchronized internal val isCancelled: Boolean get() = cancelled
+    @Synchronized internal fun attach(value: Call, replace: Boolean = false) {
         if (cancelled) throw java.io.InterruptedIOException()
-        check(call == null)
+        check(replace || call == null)
         call = value
     }
     @Synchronized fun cancel() {
@@ -70,15 +75,20 @@ internal class DirectClient(
     @Volatile var activeEndpoint: Endpoint? = null
         private set
     private val epochs = WeakHashMap<Connection, Long>()
+    private val seenConnections = WeakHashMap<Connection, Boolean>()
     private var observedEpoch = false
     @Volatile var mediaRevision = 0L
         private set
 
     fun requireActive() { checkPath() }
+    fun evictIdleConnections() { http.connectionPool.evictAll() }
     private class Exchange(val verified: VerifiedPath) {
         var connection: Connection? = null
+        @Volatile var reusedConnection: Boolean = false
+        @Volatile var headersCommitted: Boolean = false
     }
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val socketCreationCount = AtomicLong()
     private val base = HttpUrl.Builder().scheme("https").host(peer.host).port(peer.port).build()
 
     private fun checkPath(expected: VerifiedPath? = null): VerifiedPath {
@@ -90,6 +100,7 @@ internal class DirectClient(
     private val socketFactory = object : SocketFactory() {
         override fun createSocket(): Socket {
             val verified = checkPath()
+            socketCreationCount.incrementAndGet()
             val socket = object : Socket(Proxy.NO_PROXY) {
                 override fun connect(endpoint: SocketAddress, timeout: Int) {
                     checkPath(verified)
@@ -152,6 +163,7 @@ internal class DirectClient(
             val exchange = request.tag(Exchange::class.java) ?: throw IOException("Missing path authorization")
             val verified = checkPath(exchange.verified)
             exchange.connection = connection
+            exchange.reusedConnection = synchronized(this) { seenConnections.put(connection, true) != null }
             if ((verified.local != null && socket.localAddress != verified.local) ||
                 !guard.accepts(socket.inetAddress) || socket.port != peer.port) {
                 socket.close()
@@ -170,6 +182,7 @@ internal class DirectClient(
                 .header("Pane-LAN-Permission", verified.grant.header)
                 .header("Pane-Direct-Evidence", verified.evidence)
                 .build())
+            exchange.headersCommitted = true
             try {
                 checkPath(verified)
                 if (!response.rejectedProbe) observeEpoch(connection, response.headers)
@@ -202,76 +215,80 @@ internal class DirectClient(
             ?: throw InvalidResponse("Invalid media epoch")
     }
 
-    fun execute(method: String, path: String, body: JsonElement?, headers: Headers = Headers.EMPTY,
-                query: Map<String, String> = emptyMap(), mediaCall: MediaCall? = null): Reply =
-        exchange(method, path, body, headers, query, mediaCall) { response, exchange, _ ->
-            // A slow, oversized or malformed denial body must never turn a rejected
-            // pairing into a timeout that would trigger another connection attempt.
-            if (response.rejectedProbe) return@exchange Reply(response.code, null, response.headers, null)
-            val limit = when {
-                path == "/v1/media/thumbnail" -> 3L shl 20
-                path == "/v1/media/filmstrip" -> 7L shl 20
-                path == "/v1/trash/list" -> 8L shl 20
-                path.startsWith("/v1/media/") || path == "/v1/files/download/chunk" -> 32L shl 20
-                else -> 2L shl 20
-            }
-            val source = response.body.source()
-            if (response.body.contentLength() > limit || source.request(limit + 1)) throw InvalidResponse("Response too large")
-            val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
-                try { Wire.parse(source.readByteArray()) }
-                catch (_: IllegalArgumentException) {
-                    if (response.isSuccessful) throw InvalidResponse("Invalid response JSON")
-                    // paned may send only a status or a plain-text denial. Never expose its text.
-                    null
-                }
-            }
-            checkPath(exchange.verified)
-            val received = epoch(response.headers)
-            // An HTTP/2 stream may finish after a newer epoch on another stream.
-            synchronized(this) {
-                if (received != null && epochs[exchange.connection] != received) throw InvalidResponse("Stale media epoch")
-                Reply(response.code, value, response.headers, received)
-            }
-        }
+    private fun IOException.isStalePooledSocketFailure(exchange: Exchange?): Boolean = when (this) {
+        is ConnectionShutdownException, is EOFException, is SocketException -> true
+        is StreamResetException -> errorCode == ErrorCode.REFUSED_STREAM ||
+            (errorCode == ErrorCode.CANCEL && exchange?.connection?.socket()?.isClosed == true)
+        else -> false
+    }
 
-    // Bound each event separately. A stream may live as long as the session screen.
-    fun streamAgentSession(sessionId: String, call: MediaCall, onData: (String) -> Unit): Int =
-        exchange("GET", "/v1/agents/stream", null, headersOf("Accept", "text/event-stream"),
-            mapOf("sessionId" to sessionId), call) { response, exchange, active ->
-            if (response.code != 200 || !response.header("Content-Type").orEmpty()
-                    .substringBefore(';').trim().equals("text/event-stream", ignoreCase = true)) {
-                return@exchange response.code
-            }
-            val source = response.body.source()
-            val limit = 2L shl 20
-            var event = ""
-            val data = StringBuilder()
-            while (!active.isCanceled() && !source.exhausted()) {
-                val line = source.readUtf8LineStrict(limit)
-                if (active.isCanceled()) break
-                if (line.isEmpty()) {
-                    if (event == "detail" && data.isNotEmpty()) {
-                        checkPath(exchange.verified)
-                        onData(data.toString())
+    fun execute(method: String, path: String, body: JsonElement?, headers: Headers = Headers.EMPTY,
+                query: Map<String, String> = emptyMap(), mediaCall: MediaCall? = null): Reply {
+        var attempt = 0
+        while (true) {
+            val socketsBefore = socketCreationCount.get()
+            var currentExchange: Exchange? = null
+            try {
+                return exchange(method, path, body, headers, query, mediaCall, replaceCall = attempt > 0,
+                    onExchange = { currentExchange = it }) { response, exchange, _ ->
+                    // A slow, oversized or malformed denial body must never turn a rejected
+                    // pairing into a timeout that would trigger another connection attempt.
+                    if (response.rejectedProbe) return@exchange Reply(response.code, null, response.headers, null)
+                    val limit = when {
+                        path == "/v1/media/thumbnail" -> 3L shl 20
+                        path == "/v1/media/filmstrip" -> 7L shl 20
+                        path == "/v1/trash/list" -> 8L shl 20
+                        path.startsWith("/v1/media/") || path == "/v1/files/download/chunk" -> 32L shl 20
+                        else -> 2L shl 20
                     }
-                    event = ""
-                    data.clear()
-                } else if (!line.startsWith(':')) {
-                    val value = line.substringAfter(':', "").removePrefix(" ")
-                    when (line.substringBefore(':')) {
-                        "event" -> event = value
-                        "data" -> {
-                            if (data.length + value.length + 1 > limit) throw IOException("Event too large")
-                            data.append(value).append('\n')
+                    val source = response.body.source()
+                    if (response.body.contentLength() > limit || source.request(limit + 1)) throw InvalidResponse("Response too large")
+                    val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
+                        try { Wire.parse(source.readByteArray()) }
+                        catch (_: IllegalArgumentException) {
+                            if (response.isSuccessful) throw InvalidResponse("Invalid response JSON")
+                            // paned may send only a status or a plain-text denial. Never expose its text.
+                            null
                         }
                     }
+                    checkPath(exchange.verified)
+                    val received = epoch(response.headers)
+                    // An HTTP/2 stream may finish after a newer epoch on another stream.
+                    synchronized(this) {
+                        if (received != null && epochs[exchange.connection] != received) throw InvalidResponse("Stale media epoch")
+                        Reply(response.code, value, response.headers, received)
+                    }
                 }
+            } catch (e: IOException) {
+                val ex = currentExchange
+                val usedPooled = ex?.reusedConnection == true ||
+                    (ex?.connection == null && socketCreationCount.get() == socketsBefore && activeEndpoint != null)
+                val retryable = attempt == 0 &&
+                    method == "GET" &&
+                    !closed.get() &&
+                    !trust.changed &&
+                    mediaCall?.isCancelled != true &&
+                    ex?.headersCommitted != true &&
+                    usedPooled &&
+                    e.isStalePooledSocketFailure(ex)
+                if (retryable) {
+                    try {
+                        checkPath()
+                    } catch (_: IOException) {
+                        throw e
+                    }
+                    evictIdleConnections()
+                    attempt++
+                    continue
+                }
+                throw e
             }
-            response.code
         }
+    }
 
     private fun <T> exchange(method: String, path: String, body: JsonElement?, headers: Headers,
                              query: Map<String, String>, mediaCall: MediaCall?,
+                             replaceCall: Boolean = false, onExchange: (Exchange) -> Unit = {},
                              read: (Response, Exchange, Call) -> T): T {
         val verified = checkPath()
         val payload = body?.let(Wire::canonical)
@@ -279,7 +296,7 @@ internal class DirectClient(
         val url = base.newBuilder().encodedPath(path).apply {
             query.forEach { (name, value) -> addQueryParameter(name, value) }
         }.build()
-        val exchange = Exchange(verified)
+        val exchange = Exchange(verified).also(onExchange)
         val call = http.newCall(Request.Builder().url(url).headers(headers)
             .tag(Exchange::class.java, exchange)
             .method(method, payload?.toRequestBody("application/json".toMediaType())).build())
@@ -287,7 +304,7 @@ internal class DirectClient(
         if (path == "/v1/diagnostics" && activeEndpoint == null) {
             call.timeout().timeout(if (peer.mode == TransportPathMode.LAN) 2500L else 8000L, TimeUnit.MILLISECONDS)
         }
-        mediaCall?.attach(call)
+        mediaCall?.attach(call, replace = replaceCall)
         try {
             call.execute().use { response ->
                 checkPath(verified)

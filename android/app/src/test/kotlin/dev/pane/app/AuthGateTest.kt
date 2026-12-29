@@ -63,7 +63,7 @@ class AuthGateTest {
         }
         assertFalse(gate.consume(issue(), target.copy(targetId = "other")))
         assertFalse(gate.consume(issue(), target.copy(targetDigest = "b".repeat(64))))
-        assertFalse(gate.consume(issue(), target.copy(operationType = OperationType.AGENT_APPROVAL)))
+        assertFalse(gate.consume(issue(), target.copy(operationType = OperationType.REMOTE_CONTROL)))
         val expired = issue()
         now = expired.expiresAt
         assertFalse(gate.consume(expired, target))

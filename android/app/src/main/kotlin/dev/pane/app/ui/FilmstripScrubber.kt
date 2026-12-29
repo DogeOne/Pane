@@ -53,16 +53,26 @@ internal fun frameRect(index: Int, columns: Int, width: Int, height: Int) =
     FrameRect(index % columns * width, index / columns * height, width, height)
 
 private val tileWidth = 44.dp
+internal const val MAX_CENTERED_TRACK_WIDTH_DP = 36_000f
 
-internal fun centeredTrackWidthDp(durationMs: Long, viewportWidthDp: Float): Float {
-    val minutes = durationMs / 60_000f
-    val width = when {
-        minutes <= 5 -> 240f * minutes
-        minutes <= 30 -> 1200f + 120f * (minutes - 5)
-        minutes <= 180 -> 4200f + 60f * (minutes - 30)
-        else -> 13200f + 30f * (minutes - 180)
+internal fun centeredTrackWidthDp(
+    durationMs: Long,
+    viewportWidthDp: Float,
+    targetTileIntervalMs: Long? = null
+): Float {
+    if (durationMs <= 0L) return maxOf(viewportWidthDp * .5f, 160f).coerceAtMost(MAX_CENTERED_TRACK_WIDTH_DP)
+    val width = if (targetTileIntervalMs != null && targetTileIntervalMs > 0L) {
+        tileWidth.value * (durationMs.toDouble() / targetTileIntervalMs.toDouble()).toFloat()
+    } else {
+        val minutes = durationMs / 60_000f
+        when {
+            minutes <= 5 -> 240f * minutes
+            minutes <= 30 -> 1200f + 120f * (minutes - 5)
+            minutes <= 180 -> 4200f + 60f * (minutes - 30)
+            else -> 13200f + 30f * (minutes - 180)
+        }
     }
-    return maxOf(width, viewportWidthDp * .5f, 160f).coerceAtMost(24000f)
+    return maxOf(width, viewportWidthDp * .5f, 160f).coerceAtMost(MAX_CENTERED_TRACK_WIDTH_DP)
 }
 
 internal fun centeredDragTargetMs(startMs: Long, dx: Float, totalTrackPx: Float, durationMs: Long): Long {
@@ -85,26 +95,128 @@ private fun DrawScope.frame(sprite: Sprite, index: Int, x: Int, width: Int, fit:
     }
 }
 
-private fun DrawScope.centeredTrack(sprite: Sprite?, duration: Long, fraction: Float, total: Float, outline: Path) {
+internal data class TrackTile(
+    val sprite: Sprite,
+    val frameIndex: Int,
+    val startPx: Int,
+    val widthPx: Int,
+    val isDetailChunk: Boolean
+)
+
+internal fun layoutCenteredTiles(
+    deck: FilmstripDeck,
+    durationMs: Long,
+    totalPx: Float,
+    tilePx: Float,
+    visibleStartPx: Float,
+    visibleEndPx: Float
+): List<TrackTile> {
+    if (durationMs <= 0L || totalPx <= 0f || tilePx <= 0f || !deck.hasAny) return emptyList()
+    val visStart = visibleStartPx.coerceIn(0f, totalPx)
+    val visEnd = visibleEndPx.coerceIn(visStart, totalPx)
+    if (visEnd <= visStart) return emptyList()
+
+    fun timeToPx(ms: Long): Float =
+        (ms.toDouble() / durationMs.toDouble() * totalPx).toFloat().coerceIn(0f, totalPx)
+    fun pxToTime(px: Float): Long =
+        (durationMs * (px.toDouble() / totalPx.toDouble()).coerceIn(0.0, 1.0)).roundToLong()
+
+    val tiles = mutableListOf<TrackTile>()
+    val covered = deck.chunks
+        .filter { it.sprite.times.isNotEmpty() && it.endMs > it.startMs }
+        .sortedBy { it.startMs }
+
+    fun emitUniformTiles(sprite: Sprite, startPx: Float, endPx: Float, isDetail: Boolean) {
+        val clipStart = maxOf(startPx, visStart)
+        val clipEnd = minOf(endPx, visEnd)
+        if (clipEnd <= clipStart) return
+        val first = (clipStart / tilePx).toInt()
+        val end = ceil(clipEnd / tilePx).toInt()
+        for (i in first until end) {
+            val left = maxOf(i * tilePx, startPx)
+            val right = minOf((i + 1) * tilePx, endPx)
+            val startInt = left.roundToInt()
+            val widthInt = right.roundToInt() - startInt
+            if (widthInt <= 0) continue
+            val midMs = pxToTime((left + right) * 0.5f)
+            tiles.add(TrackTile(sprite, frameIndex(sprite.times, midMs), startInt, widthInt, isDetail))
+        }
+    }
+
+    fun emitGlobalGap(gapStartMs: Long, gapEndMs: Long) {
+        if (gapEndMs <= gapStartMs) return
+        val global = deck.global?.takeIf { it.times.isNotEmpty() } ?: return
+        val gapStartPx = timeToPx(gapStartMs)
+        val gapEndPx = timeToPx(gapEndMs)
+        if (gapEndPx <= visStart || gapStartPx >= visEnd) return
+        val avgGlobalPx = totalPx / global.times.size.toFloat()
+        if (avgGlobalPx < tilePx) {
+            emitUniformTiles(global, gapStartPx, gapEndPx, isDetail = false)
+            return
+        }
+        val times = global.times
+        val firstIdx = frameIndex(times, maxOf(gapStartMs, pxToTime(visStart)))
+        for (k in firstIdx until times.size) {
+            val frameStartMs = if (k == 0) 0L else times[k]
+            val frameEndMs = if (k < times.lastIndex) times[k + 1] else durationMs
+            if (frameStartMs >= gapEndMs) break
+            val segStartMs = maxOf(frameStartMs, gapStartMs)
+            val segEndMs = minOf(frameEndMs, gapEndMs)
+            if (segEndMs <= segStartMs) continue
+            val x0 = timeToPx(segStartMs)
+            val x1 = timeToPx(segEndMs)
+            if (x1 <= visStart) continue
+            if (x0 >= visEnd) break
+            val startInt = x0.roundToInt()
+            val widthInt = x1.roundToInt() - startInt
+            if (widthInt > 0) {
+                tiles.add(TrackTile(global, k, startInt, widthInt, isDetailChunk = false))
+            }
+        }
+    }
+
+    var cursorMs = 0L
+    for (chunk in covered) {
+        val chunkStart = chunk.startMs.coerceIn(cursorMs, durationMs)
+        val chunkEnd = chunk.endMs.coerceIn(chunkStart, durationMs)
+        if (chunkStart > cursorMs) emitGlobalGap(cursorMs, chunkStart)
+        if (chunkEnd > chunkStart) {
+            emitUniformTiles(chunk.sprite, timeToPx(chunkStart), timeToPx(chunkEnd), isDetail = true)
+            cursorMs = chunkEnd
+        }
+    }
+    if (cursorMs < durationMs) emitGlobalGap(cursorMs, durationMs)
+    return tiles
+}
+
+private fun DrawScope.centeredTrack(deck: FilmstripDeck, duration: Long, fraction: Float, total: Float, outline: Path) {
     val centerX = size.width / 2f
     val left = centerX - fraction * total
     val right = left + total
     val tile = tileWidth.toPx()
-    val first = ((-left).coerceAtLeast(0f) / tile).toInt()
-    val end = ceil(minOf(size.width - left, total) / tile).toInt()
+    val visStart = (-left).coerceAtLeast(0f)
+    val visEnd = minOf(size.width - left, total)
     outline.reset()
     outline.addRoundRect(RoundRect(left, 0f, right, size.height, CornerRadius(9.dp.toPx())))
     clipPath(outline) {
         drawRect(Color(0xff48484c))
         // Translate once to retain subpixel motion even when the movie advances only a few pixels per second.
         translate(left = left) {
-            for (i in first until end) {
-                val x = i * tile
-                if (sprite != null) {
-                    val time = (duration * ((i + .5) * tile / total).coerceAtMost(1.0)).roundToLong()
-                    val start = x.roundToInt()
-                    frame(sprite, frameIndex(sprite.times, time), start, (x + tile).roundToInt() - start, false)
-                } else {
+            if (deck.hasAny) {
+                val tiles = layoutCenteredTiles(deck, duration, total, tile, visStart, visEnd)
+                val divider = 1.dp.toPx()
+                for (item in tiles) {
+                    frame(item.sprite, item.frameIndex, item.startPx, item.widthPx, false)
+                    if (!item.isDetailChunk && item.startPx > 0) {
+                        drawLine(Color.Black.copy(alpha = 0.25f), Offset(item.startPx.toFloat(), 0f),
+                            Offset(item.startPx.toFloat(), size.height), divider)
+                    }
+                }
+            } else {
+                val first = (visStart / tile).toInt()
+                val end = ceil(visEnd / tile).toInt()
+                for (i in first until end) {
+                    val x = i * tile
                     for (tick in 0..3) {
                         val at = x + tick * tile / 4
                         val inset = size.height * if (tick == 0) .2f else .37f
@@ -119,7 +231,7 @@ private fun DrawScope.centeredTrack(sprite: Sprite?, duration: Long, fraction: F
     drawRoundRect(Color.White, Offset(centerX - bar / 2, 0f), Size(bar, size.height), CornerRadius(bar / 2))
 }
 
-@Composable private fun CenteredFilmstrip(sprite: Sprite?, duration: Long, fraction: Float, dragging: Boolean,
+@Composable private fun CenteredFilmstrip(deck: FilmstripDeck, duration: Long, fraction: Float, dragging: Boolean,
                                           trackWidth: Dp, height: Dp) {
     // Smooth the player's 200 ms position samples. Dragging and seeks take effect immediately.
     val progress = remember(duration, dragging) { Animatable(fraction) }
@@ -130,22 +242,27 @@ private fun DrawScope.centeredTrack(sprite: Sprite?, duration: Long, fraction: F
     }
     val outline = remember { Path() }
     Canvas(Modifier.fillMaxWidth().height(height).clipToBounds()) {
-        centeredTrack(sprite, duration, if (dragging) fraction else progress.value, trackWidth.toPx(), outline)
+        centeredTrack(deck, duration, if (dragging) fraction else progress.value, trackWidth.toPx(), outline)
     }
 }
 
 @Composable internal fun FilmstripScrubber(
     sprite: Sprite?, position: Long, duration: Long, preview: Long?,
-    update: (Long?) -> Unit, seek: (Long) -> Unit, mode: ScrubberMode = ScrubberMode.FULL_BAR
+    update: (Long?) -> Unit, seek: (Long) -> Unit, mode: ScrubberMode = ScrubberMode.FULL_BAR,
+    detailChunks: List<SpriteWindow> = emptyList()
 ) {
     if (duration <= 0) return
     val centered = mode == ScrubberMode.CENTERED_SCROLL
+    val deck = remember(sprite, detailChunks) { FilmstripDeck(sprite, detailChunks) }
+    val targetInterval = remember(deck, duration) { deck.targetTileIntervalMs(duration) }
     val current = preview ?: position
     val fraction = (current.toDouble() / duration).toFloat().coerceIn(0f, 1f)
     val height by animateDpAsState(if (preview == null) 34.dp else 50.dp, label = "strip")
     val haptics = LocalHapticFeedback.current
-    val index = if (preview != null && sprite != null) frameIndex(sprite.times, preview) else null
+    val previewFrame = if (preview != null) deck.resolve(preview, duration) else null
+    val index = previewFrame?.second
     val latestPosition by rememberUpdatedState(position)
+    val latestInterval by rememberUpdatedState(targetInterval)
     val label = stringResource(R.string.scrub)
     val latestUpdate by rememberUpdatedState(update)
     val latestSeek by rememberUpdatedState(seek)
@@ -159,7 +276,7 @@ private fun DrawScope.centeredTrack(sprite: Sprite?, duration: Long, fraction: F
             val down = awaitFirstDown()
             down.consume()
             val start = latestPosition
-            val trackPx = centeredTrackWidthDp(duration, size.width / density) * density
+            val trackPx = centeredTrackWidthDp(duration, size.width / density, latestInterval) * density
             fun target(x: Float) = if (centered) centeredDragTargetMs(start, x - down.position.x, trackPx, duration)
                 else (duration * (x.toDouble() / size.width).coerceIn(0.0, 1.0)).roundToLong()
             latestUpdate(target(down.position.x))
@@ -178,7 +295,7 @@ private fun DrawScope.centeredTrack(sprite: Sprite?, duration: Long, fraction: F
             } finally { latestUpdate(null) }
         }
     }, contentAlignment = Alignment.CenterStart) {
-        val trackWidth = centeredTrackWidthDp(duration, maxWidth.value).dp
+        val trackWidth = centeredTrackWidthDp(duration, maxWidth.value, targetInterval).dp
         val crossing = if (centered && preview != null) (fraction * (trackWidth / tileWidth)).toInt() else index
         var previous by remember(mode) { mutableStateOf<Int?>(null) }
         LaunchedEffect(crossing) {
@@ -186,7 +303,7 @@ private fun DrawScope.centeredTrack(sprite: Sprite?, duration: Long, fraction: F
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             previous = crossing
         }
-        if (centered) CenteredFilmstrip(sprite, duration, fraction, preview != null, trackWidth, height)
+        if (centered) CenteredFilmstrip(deck, duration, fraction, preview != null, trackWidth, height)
         else FullFilmstrip(sprite, height, fraction, maxWidth)
         if (preview != null) {
             val card = minOf(maxWidth, 176.dp)
@@ -194,12 +311,12 @@ private fun DrawScope.centeredTrack(sprite: Sprite?, duration: Long, fraction: F
                 (maxWidth * fraction - card / 2).coerceIn(0.dp, maxWidth - card)
             val shape = RoundedCornerShape(14.dp)
             Column(Modifier.align(Alignment.BottomStart).offset(x = left, y = (-66).dp)
-                .width(card).wrapContentHeight(Alignment.Bottom, unbounded = true).height(if (sprite == null) 32.dp else 126.dp)
+                .width(card).wrapContentHeight(Alignment.Bottom, unbounded = true).height(if (previewFrame == null) 32.dp else 126.dp)
                 .shadow(14.dp, shape).clip(shape).background(Color(0xff17171a))
                 .border(1.dp, Color.White.copy(.75f), shape),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                if (sprite != null && index != null) Canvas(Modifier.fillMaxWidth().weight(1f)) {
-                    frame(sprite, index, 0, size.width.roundToInt(), true)
+                if (previewFrame != null) Canvas(Modifier.fillMaxWidth().weight(1f)) {
+                    frame(previewFrame.first, previewFrame.second, 0, size.width.roundToInt(), true)
                 }
                 Text(stamp(preview) + " / " + stamp(duration), Modifier.padding(vertical = 6.dp),
                     fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = Color.White, maxLines = 1)

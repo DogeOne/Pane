@@ -128,9 +128,7 @@ class TransportTest {
                     assertEquals(320, body["maxSize"].asInt)
                 } else {
                     assertEquals("/v1/media/filmstrip", call.target)
-                    body.exactly("fileId", "fileVersion", "frameCount", "frameWidth")
-                    assertEquals(24, body["frameCount"].asInt)
-                    assertEquals(160, body["frameWidth"].asInt)
+                    body.exactly("fileId", "fileVersion")
                 }
             }
             assertThrows(MediaVersionMismatchException::class.java) { lan.thumbnail("grant", version) }
@@ -140,6 +138,142 @@ class TransportTest {
             assertThrows(IOException::class.java) { lan.thumbnail("grant", version) }
             assertEquals(403, assertThrows(LanFailure::class.java) { lan.thumbnail("grant", version) }.status)
             assertThrows(MediaVersionMismatchException::class.java) { lan.filmstrip("grant", version) }
+        }
+    }
+
+    @Test fun filmstripSupportsAdaptiveGlobalAndWindowedChunkWireContracts() {
+        start()
+        val version = fileVersion()
+        val data = byteArrayOf(-1, -40, -5, -1, -39)
+        val common = """"fileId":"grant","fileVersion":${version.canonical},"contentType":"image/jpeg","dataBase64Url":"${data.base64Url()}""""
+        val global = """{$common,"durationMs":7200000,"frameWidth":120,"frameHeight":68,"cols":10,"rows":12,"timestampsMs":[0,60000,120000]}"""
+        val chunk = """{$common,"durationMs":7200000,"frameWidth":120,"frameHeight":68,"cols":10,"rows":6,"timestampsMs":[300000,305000,310000]}"""
+        enqueue("1", global)
+        enqueue("1", chunk)
+        api().use { lan ->
+            val first = lan.filmstrip("grant", version)
+            assertEquals(7_200_000L, first.durationMs)
+            assertEquals(120, first.frameWidth)
+            assertEquals(10, first.cols)
+            assertEquals(12, first.rows)
+            val second = lan.filmstrip("grant", version, frameCount = 60, frameWidth = 120, startMs = 300_000L, endMs = 600_000L)
+            assertEquals(7_200_000L, second.durationMs)
+            assertEquals(listOf(300_000L, 305_000L, 310_000L), second.timestampsMs)
+
+            val firstReq = Wire.parse(server.takeRequest().body!!.toByteArray()).asJsonObject
+            firstReq.exactly("fileId", "fileVersion")
+            val secondReq = Wire.parse(server.takeRequest().body!!.toByteArray()).asJsonObject
+            secondReq.exactly("fileId", "fileVersion", "frameCount", "frameWidth", "startMs", "endMs")
+            assertEquals(60, secondReq["frameCount"].asInt)
+            assertEquals(120, secondReq["frameWidth"].asInt)
+            assertEquals(300_000L, secondReq["startMs"].asLong)
+            assertEquals(600_000L, secondReq["endMs"].asLong)
+
+            // Reject partial or inverted window bounds before touching the wire.
+            assertThrows(InvalidResponse::class.java) { lan.filmstrip("grant", version, startMs = 100L) }
+            assertThrows(InvalidResponse::class.java) { lan.filmstrip("grant", version, endMs = 100L) }
+            assertThrows(InvalidResponse::class.java) { lan.filmstrip("grant", version, startMs = 600_000L, endMs = 600_000L) }
+            assertThrows(InvalidResponse::class.java) { lan.filmstrip("grant", version, startMs = 600_000L, endMs = 300_000L) }
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun remoteDesktopFetchesStandaloneEndpointAndValidatesFields() {
+        start()
+        enqueue("1", """{"sunshineInstalled":true,"sunshineRunning":true,"sunshinePort":47984,"hostAddress":"192.168.8.103","moonlightUri":"moonlight://192.168.8.103:47984"}""")
+        enqueue("1", """{"sunshineInstalled":true,"sunshineRunning":false,"sunshinePort":0,"hostAddress":"192.168.8.103","moonlightUri":""}""")
+        api().use { lan ->
+            val desktop = runBlocking { lan.remoteDesktop() }
+            assertEquals(RemoteDesktop(true, true, 47984, "192.168.8.103", "moonlight://192.168.8.103:47984"), desktop)
+            assertTrue(desktop.canLaunch)
+            val request = server.takeRequest()
+            assertEquals("GET", request.method)
+            assertEquals("/v1/remote-desktop", request.target)
+            assertThrows(InvalidResponse::class.java) { runBlocking { lan.remoteDesktop() } }
+        }
+    }
+
+    @Test fun stalePooledGetRetriesOnceOnFreshSocketWhileMutationsNeverRetry() {
+        val sockets = CopyOnWriteArrayList<java.net.Socket>()
+        server.serverSocketFactory = object : javax.net.ServerSocketFactory() {
+            override fun createServerSocket() = object : java.net.ServerSocket() {
+                override fun accept() = super.accept().also { sockets.add(it) }
+            }
+            override fun createServerSocket(port: Int) = java.net.ServerSocket(port)
+            override fun createServerSocket(port: Int, backlog: Int) = java.net.ServerSocket(port, backlog)
+            override fun createServerSocket(port: Int, backlog: Int, address: InetAddress) =
+                java.net.ServerSocket(port, backlog, address)
+        }
+        start()
+        val diagCalls = java.util.concurrent.atomic.AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.target == "/v1/diagnostics") {
+                    return when (val n = diagCalls.incrementAndGet()) {
+                        1 -> MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", "1")
+                            .body("""{"activeShares":1,"mdns":true}""").build()
+                        2 -> {
+                            // Kill the pooled HTTP/2 socket before writing any response headers.
+                            sockets.first().close()
+                            MockResponse.Builder().code(500).build()
+                        }
+                        3 -> MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", "1")
+                            .body("""{"activeShares":2,"mdns":true}""").build()
+                        else -> MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", "1")
+                            .body("""{"activeShares":$n,"mdns":true}""").build()
+                    }
+                }
+                if (request.target == "/v1/playback/progress" && request.method == "PUT") {
+                    // Kill the pooled HTTP/2 socket mid-mutation; PUT must NEVER auto-retry.
+                    sockets.last().close()
+                    return MockResponse.Builder().code(500).build()
+                }
+                return MockResponse.Builder().code(404).build()
+            }
+        }
+        api().use { lan ->
+            assertEquals(1, lan.diagnostics().activeShares)
+            assertEquals(1, sockets.size)
+            // Pooled socket dies on GET #2 -> DirectClient evicts and retries ONCE on fresh socket #2.
+            assertEquals(2, lan.diagnostics().activeShares)
+            assertEquals(2, sockets.size)
+            assertEquals(3, diagCalls.get())
+            // Explicit idle eviction forces a brand-new verified TLS 1.3 socket on the next request.
+            lan.evictIdleConnections()
+            assertEquals(4, lan.diagnostics().activeShares)
+            assertEquals(3, sockets.size)
+            // Mutations (PUT/POST) must NEVER auto-retry on a dead pooled socket.
+            assertThrows(IOException::class.java) {
+                lan.savePlaybackProgress("videos", "film.mp4", fileVersion(), 100L, 1000L)
+            }
+            assertEquals(3, sockets.size)
+        }
+    }
+
+    @Test fun protocolErrorStreamResetDoesNotRetryWhileRefusedStreamRetriesOnce() {
+        start()
+        enqueue("1", """{"activeShares":1,"mdns":true}""")
+        server.enqueue(MockResponse.Builder()
+            .onResponseStart(mockwebserver3.SocketEffect.CloseStream(1)) // HTTP/2 PROTOCOL_ERROR
+            .build())
+        enqueue("1", """{"activeShares":3,"mdns":true}""")
+        server.enqueue(MockResponse.Builder()
+            .onResponseStart(mockwebserver3.SocketEffect.CloseStream(7)) // HTTP/2 REFUSED_STREAM
+            .build())
+        enqueue("1", """{"activeShares":5,"mdns":true}""")
+        api().use { lan ->
+            // Warm the pooled HTTP/2 connection.
+            assertEquals(1, lan.diagnostics().activeShares)
+            assertEquals(1, server.requestCount)
+            // PROTOCOL_ERROR (code 1) before headers MUST NOT trigger a stale-socket retry.
+            val err = assertThrows(okhttp3.internal.http2.StreamResetException::class.java) { lan.diagnostics() }
+            assertEquals(okhttp3.internal.http2.ErrorCode.PROTOCOL_ERROR, err.errorCode)
+            assertEquals(2, server.requestCount)
+            // Warm a fresh pooled connection, then REFUSED_STREAM (code 7) retries once and succeeds.
+            assertEquals(3, lan.diagnostics().activeShares)
+            assertEquals(3, server.requestCount)
+            assertEquals(5, lan.diagnostics().activeShares)
+            assertEquals(5, server.requestCount)
         }
     }
 

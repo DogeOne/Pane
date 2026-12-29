@@ -646,7 +646,7 @@ class WanPathTest {
             assertEquals(37L, vm.state.diagnostics?.rttMs)
             assertTrue(vm.state.diagnostics?.remoteAccess?.allowOverlay == true)
             assertTrue(prefs.getString("synced_remote_endpoints_pc", null)!!.contains("home.example.com"))
-            repeat(3) { assertNotNull(server.takeRequest(1, TimeUnit.SECONDS)) }
+            repeat(2) { assertNotNull(server.takeRequest(1, TimeUnit.SECONDS)) }
             cellular()
             launch(denied)
             connect()

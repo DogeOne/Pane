@@ -129,6 +129,7 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     }
     override val mediaRevision get() = client.mediaRevision
     override fun requireActive() = client.requireActive()
+    fun evictIdleConnections() = client.evictIdleConnections()
     override fun close() {
         control.cancel()
         client.close()
@@ -165,90 +166,19 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         }
     }
 
-    fun agentsOverview(call: MediaCall = MediaCall()) = decode {
-        client.agentsOverview(call).checked()!!.asJsonObject.overview()
-    }
-
-    fun agentSession(sessionId: String, call: MediaCall = MediaCall()) = decode {
-        client.agentSession(sessionId, call).checked()!!.asJsonObject.detail(sessionId)
-    }
-
-    fun streamAgentSession(sessionId: String, call: MediaCall, onDetail: (AgentDetail) -> Unit) {
-        val status = client.streamAgentSession(sessionId, call) { data ->
-            onDetail(decode { Wire.parse(data.encodeToByteArray()).asJsonObject.detail(sessionId) })
-        }
-        if (status == 401 || status == 403) throw LanFailure(status)
-    }
-
-    fun createAgentSession(provider: String, title: String, cwd: String, prompt: String,
-                           source: String? = null, workspaceId: String? = null, model: String? = null,
-                           effort: String? = null, permissionMode: String? = null, call: MediaCall = MediaCall()) = decode {
-        require(provider.matches(providerSlug))
-        require(source.isNullOrBlank() || source == "direct" || source == "orca")
-        val fields = JsonObject().apply {
-            addProperty("provider", provider)
-            addProperty("title", title)
-            addProperty("cwd", cwd)
-            addProperty("prompt", prompt)
-            for ((name, value) in mapOf("source" to source, "workspaceId" to workspaceId, "model" to model,
-                "effort" to effort, "permissionMode" to permissionMode.takeUnless { source == "orca" })) {
-                if (!value.isNullOrBlank()) addProperty(name, value)
-            }
-            addProperty("idempotencyKey", UUID.randomUUID().toString())
-        }
-        client.post("agents/session/create", fields, call).checked()!!.asJsonObject.agentSession().also {
-            require(it.provider == provider && it.source == if (source == "orca") "orca_chat" else "pane_managed")
-        }
-    }
-
-    fun sendAgentMessage(sessionId: String, message: String, now: Boolean = false, call: MediaCall = MediaCall(),
-                         idempotencyKey: String = UUID.randomUUID().toString()) = decode {
-        require(sessionId.matches(deviceIdFormat) && message.isNotBlank())
-        val fields = session(sessionId).apply {
-            addProperty("message", message)
-            if (now) addProperty("now", true)
-            addProperty("idempotencyKey", idempotencyKey)
-        }
-        client.post("agents/session/send", fields, call).checked()!!.asJsonObject.agentSession(sessionId)
-    }
-
-    fun interruptAgentSession(sessionId: String, call: MediaCall = MediaCall()) = decode {
-        require(sessionId.matches(deviceIdFormat))
-        client.post("agents/session/interrupt", session(sessionId), call).checked()!!.asJsonObject.agentSession(sessionId)
-    }
-
-    fun approvalTarget(approvalId: String, decision: String = "approve") = client.approvalTarget(approvalId, decision)
-
-    fun decideAgentApproval(approvalId: String, decision: String, gate: AuthGate? = null,
-                            token: OperationAuthToken? = null, call: MediaCall = MediaCall()): AgentDecision {
-        val fields = JsonObject().apply {
-            addProperty("approvalId", approvalId)
-            addProperty("decision", decision)
-            addProperty("idempotencyKey", UUID.randomUUID().toString())
-        }
-        val reply = client.post("agents/approval/decide", fields, call, gate = gate, token = token)
-        return decode {
-            with(reply.checked()!!.asJsonObject) {
-                exactly("approvalId", "status")
-                require(id("approvalId") == approvalId)
-                val status = string("status")
-                require(status == if (decision == "approve") "approved" else "rejected")
-                AgentDecision(approvalId, status)
+    suspend fun remoteDesktop(): RemoteDesktop = withCall { call ->
+        decode {
+            with(client.remoteDesktop(call).checked()!!.asJsonObject) {
+                exactly("sunshineInstalled", "sunshineRunning", "sunshinePort", "hostAddress", "moonlightUri")
+                RemoteDesktop(
+                    flag("sunshineInstalled"),
+                    flag("sunshineRunning"),
+                    number("sunshinePort").also { require(it in 1..65535) }.toInt(),
+                    string("hostAddress"),
+                    string("moonlightUri")
+                )
             }
         }
-    }
-
-    fun catchUpEvents(sinceSeq: Long, call: MediaCall = MediaCall()) = decode {
-        require(sinceSeq in 0..9007199254740991L)
-        val fields = JsonObject().apply { addProperty("sinceSeq", sinceSeq) }
-        val reply = client.post("events/catch-up", envelope("catch_up", fields, call, "control"), call)
-        val notification = if (reply.status == 204) null else reply.checked(request = call.id)!!.asJsonObject.notification()
-        val latest = reply.headers.values("Pane-Latest-Seq").single().toLong()
-        val incomplete = reply.headers.values("Pane-History-Incomplete").single().toBooleanStrict()
-        require(latest in 0..9007199254740991L)
-        require(latest >= sinceSeq || (reply.status == 204 && incomplete))
-        if (notification != null) require(notification.seq > sinceSeq && notification.seq <= latest)
-        EventPage(notification, latest, incomplete)
     }
 
     fun shares() = decode {
@@ -553,12 +483,21 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         }
     }
 
-    fun filmstrip(fileId: String, fileVersion: FileVersion, frameCount: Int = 24, frameWidth: Int = 160,
-                  call: MediaCall = MediaCall()) = decode {
-        require(frameCount in 4..40 && frameWidth in 80..240)
+    fun filmstrip(fileId: String, fileVersion: FileVersion, frameCount: Int? = null, frameWidth: Int? = null,
+                  startMs: Long? = null, endMs: Long? = null, call: MediaCall = MediaCall()) = decode {
+        require(frameCount == null || frameCount in 4..120)
+        require(frameWidth == null || frameWidth in 80..240)
+        require((startMs == null) == (endMs == null))
+        if (startMs != null && endMs != null) {
+            require(startMs in 0L until endMs && endMs <= 9007199254740991L)
+        }
         val body = source(fileId, fileVersion).apply {
-            addProperty("frameCount", frameCount)
-            addProperty("frameWidth", frameWidth)
+            frameCount?.let { addProperty("frameCount", it) }
+            frameWidth?.let { addProperty("frameWidth", it) }
+            if (startMs != null && endMs != null) {
+                addProperty("startMs", startMs)
+                addProperty("endMs", endMs)
+            }
         }
         with(client.post("media/filmstrip", body, call).checked()!!.asJsonObject) {
             checkPreview(fileId, fileVersion)
@@ -569,10 +508,13 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
             val height = Math.toIntExact(number("frameHeight"))
             val cols = Math.toIntExact(number("cols"))
             val rows = Math.toIntExact(number("rows"))
-            require(duration > 0 && width == frameWidth && height in 1..(2 * frameWidth))
-            require(cols in 1..frameCount && rows in 1..frameCount && width.toLong() * height * cols * rows <= 5_000_000)
+            val maxFrames = frameCount ?: 120
+            require(duration > 0)
+            if (frameWidth != null) require(width == frameWidth) else require(width in 80..240)
+            require(height in 1..(2 * width))
+            require(cols in 1..maxFrames && rows in 1..maxFrames && width.toLong() * height * cols * rows <= 5_000_000)
             val times = getAsJsonArray("timestampsMs")
-            require(times.size() in 1..minOf(frameCount, cols * rows))
+            require(times.size() in 1..minOf(maxFrames, cols * rows))
             val stamps = times.map {
                 require(it is JsonPrimitive && it.isNumber)
                 it.asString.toLong().also { t -> require(t in 0..duration) }

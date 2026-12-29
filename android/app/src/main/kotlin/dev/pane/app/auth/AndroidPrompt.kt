@@ -15,8 +15,6 @@ import dev.pane.app.R
 internal val OperationType.promptTitle: Int
     get() = when (this) {
         OperationType.DELETE_FILE -> R.string.delete_file
-        OperationType.AGENT_APPROVAL -> R.string.agent_approval
-        OperationType.AGENT_REJECTION -> R.string.agent_rejection
         OperationType.REMOTE_CONTROL -> R.string.remote_control
         OperationType.REDUCE_SECURITY_LEVEL -> R.string.reduce_security_level
     }

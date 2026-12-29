@@ -5,6 +5,7 @@ import android.content.*
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.compose.runtime.*
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
@@ -30,14 +31,19 @@ import dev.pane.app.transport.*
 import dev.pane.app.transfer.PaneTransferService
 import dev.pane.app.transfer.TransferQueue
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.trySendBlocking
-import kotlinx.coroutines.flow.buffer
-import kotlinx.coroutines.flow.channelFlow
 import java.io.IOException
 import java.net.Inet6Address
 import java.time.Instant
 import javax.net.ssl.SSLException
-import kotlin.coroutines.resume
+
+internal data class ResumeLocation(
+    val hostId: String,
+    val screen: Screen,
+    val shareId: String? = null,
+    val path: String = "",
+    val tab: HostTab = HostTab.SHARES,
+    val remoteOnly: Boolean = false
+)
 
 internal class LanViewModel @JvmOverloads constructor(
     private val app: Application,
@@ -49,6 +55,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private val observePath: (Endpoint, (DirectPathState) -> Unit) -> MonitoredPath =
         { peer, report -> AndroidPathMonitor(app, peer, permission, report) }
 ) : AndroidViewModel(app), ServiceConnection {
+    internal var clockMs: () -> Long = SystemClock::elapsedRealtime
     // An injected LAN-only monitor supplies its own hardware network.
     constructor(app: Application, openRepository: () -> PaneRepository,
                 observePath: (Endpoint, (DirectPathState) -> Unit) -> MonitoredPath) :
@@ -97,26 +104,31 @@ internal class LanViewModel @JvmOverloads constructor(
     var autoConnect by mutableStateOf(prefs.getBoolean("autoConnect", false))
         private set
     private var recentId: String? = null
+    private var suppressAutoConnect = false
 
     fun rememberAutoConnect(enabled: Boolean) {
         autoConnect = enabled
-        if (!enabled) handoff?.cancel()
+        if (!enabled) {
+            handoff?.cancel()
+            handoff = null
+            handoffActive = false
+        }
         prefs.edit { putBoolean("autoConnect", enabled) }
     }
 
     // Start an open session once, then again only after a successful unlock.
     fun afterUnlock() {
         foreground()
-        if (!autoConnect) return
+        if (!autoConnect || suppressAutoConnect || state.connection == Connection.REVOKED) return
         val generation = routeGeneration
         viewModelScope.launch {
             local.await() ?: return@launch
-            if (generation != routeGeneration || !foreground || !autoConnect || api != null ||
-                state.screen !in setOf(Screen.COMPUTERS, Screen.SHARES) || state.busy) return@launch
+            if (generation != routeGeneration || !foreground || !autoConnect || suppressAutoConnect ||
+                api != null || state.screen !in setOf(Screen.COMPUTERS, Screen.SHARES) || state.busy) return@launch
             val pc = state.computers.firstOrNull { it.id == (state.handoffHost ?: recentId) && !it.revoked } ?: return@launch
             if (state.handoffHost != null) scheduleHandoff(pc)
             else if (remoteAddresses(pc.id).candidates.isNotEmpty() || saved[pc.id]?.endpoint?.let(permission::grant) != null)
-                connect(pc, "", useSaved = true)
+                connectInternal(pc, "", useSaved = true, remoteOnly = false, inPlace = null)
         }
     }
     private var preferredSort = SortBy.entries.firstOrNull { it.name == prefs.getString("sort", null) } ?: SortBy.NAME
@@ -128,9 +140,23 @@ internal class LanViewModel @JvmOverloads constructor(
     private var expireHandoff: Job? = null
     private val previewJobs = mutableSetOf<Job>()
     private var filmstripLoad: Job? = null
+    private var filmstripChunkLoad: Job? = null
+    private var loadingChunkIndex: Int? = null
+    private val spriteChunkCache = SpriteChunkCache()
+    private var remoteDesktopJob: Job? = null
     private var foreground = true
+    private var backgroundedAtMs: Long? = null
+    private var handoffActive by mutableStateOf(false)
+    private var resumeLocation by mutableStateOf<ResumeLocation?>(null)
+    val isReconnecting: Boolean get() = !state.available && (state.busy || handoffActive)
+    val canReconnectInPlace: Boolean get() {
+        val id = resumeLocation?.hostId ?: state.handoffHost ?: return false
+        return state.connection != Connection.REVOKED && state.computers.any { it.id == id && !it.revoked }
+    }
     private var lockDelayMs = 0L
     var sprite by mutableStateOf<Sprite?>(null)
+        private set
+    var spriteChunks by mutableStateOf<List<SpriteWindow>>(emptyList())
         private set
     private data class RememberedLan(val fingerprint: String, val endpoint: Endpoint?)
     private var saved by mutableStateOf(emptyMap<String, RememberedLan>())
@@ -165,7 +191,6 @@ internal class LanViewModel @JvmOverloads constructor(
     private var uploadedWhileAway: SharePath? = null
     var retry by mutableStateOf<TransferQueue?>(null)
         private set
-    private var agentObserver: Job? = null
     private var bound = false
     private var ready: PlaybackRequest? = null
     private var routeGeneration = 0L
@@ -220,7 +245,6 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private fun run(block: suspend (PaneRepository) -> Unit) {
         if (state.busy) return
-        stopAgentFeed()
         state = state.copy(busy = true, message = null)
         action = viewModelScope.launch {
             try {
@@ -235,7 +259,6 @@ internal class LanViewModel @JvmOverloads constructor(
             } finally {
                 if (isActive) {
                     state = state.copy(busy = false, sas = null)
-                    watchAgentSession()
                 }
             }
         }
@@ -266,17 +289,57 @@ internal class LanViewModel @JvmOverloads constructor(
             e is LanFailure && e.status == 403 -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.route_refused))
             route != null && !route.isVerified -> pathLost(route)
             e is LanFailure -> note(UiMessage(R.string.request_failed, e.status))
-            e is InvalidResponse -> note(UiMessage(if (state.tab == HostTab.AGENTS)
-                R.string.agent_load_failed else R.string.operation_failed))
-            else -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
+            e is InvalidResponse -> note(UiMessage(R.string.operation_failed))
+            else -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected), recoverable = true)
         }
     }
 
-    private fun disconnect(reason: Connection, message: UiMessage?) {
+    private fun captureResumeLocation(remoteOnly: Boolean = false): ResumeLocation? {
+        val id = host ?: return null
+        val pending = resumeLocation?.takeIf { it.hostId == id }
+        if (pending != null) {
+            return pending.copy(remoteOnly = pending.remoteOnly || remoteOnly)
+        }
+        val origin = mediaOrigin ?: state
+        val screen = when (origin.screen) {
+            Screen.SHARES, Screen.FOLDER -> origin.screen
+            Screen.PLAYER, Screen.IMAGE, Screen.TEXT_VIEWER, Screen.PDF_VIEWER, Screen.DOC_VIEWER, Screen.INSTALL ->
+                if (origin.share != null) Screen.FOLDER else Screen.SHARES
+            else -> return null
+        }
+        return ResumeLocation(
+            hostId = id,
+            screen = screen,
+            shareId = origin.share?.id,
+            path = if (origin.share != null) origin.path else "",
+            tab = if (screen == Screen.SHARES) origin.tab else HostTab.SHARES,
+            remoteOnly = remoteOnly
+        )
+    }
+
+    private fun disconnect(
+        reason: Connection,
+        message: UiMessage?,
+        recoverable: Boolean = false,
+        preserveResume: ResumeLocation? = null,
+        remoteOnly: Boolean = false
+    ) {
+        val terminal = reason == Connection.REVOKED ||
+            message?.id in setOf(R.string.host_key_changed, R.string.route_refused, R.string.play_denied)
+        if (terminal) suppressAutoConnect = true
+        val captured = when {
+            terminal -> null
+            preserveResume != null -> preserveResume.copy(remoteOnly = preserveResume.remoteOnly || remoteOnly)
+            recoverable -> captureResumeLocation(remoteOnly)
+            else -> null
+        }
+        resumeLocation = captured
         handoff?.cancel()
         handoff = null
+        handoffActive = false
         action?.cancel()
-        stopAgentFeed()
+        remoteDesktopJob?.cancel()
+        remoteDesktopJob = null
         routeGeneration++
         val interrupted = batch
         stopBatch()
@@ -302,7 +365,12 @@ internal class LanViewModel @JvmOverloads constructor(
         monitor?.close()
         monitor = null
         pickerLan = false
-        state = state.disconnected(reason, message)
+        val disconnected = state.disconnected(reason, message)
+        state = if (captured?.remoteOnly == true && reason != Connection.CHECKING) {
+            disconnected.copy(handoffHost = captured.hostId, handoffRemoteOnly = true)
+        } else {
+            disconnected
+        }
     }
 
     fun select(hint: DiscoveryHint) {
@@ -324,12 +392,14 @@ internal class LanViewModel @JvmOverloads constructor(
         // Picker withdrawal and network loss can arrive in either order. Retire the
         // scoped LAN grant with its session and never reuse it during recovery.
         val remoteOnly = pickerLan
-        disconnect(Connection.from(route), UiMessage(route.diagnosticRes))
-        if (pc == null || !wasConnected) return
-        if (remoteOnly && remoteAddresses(pc.id).candidates.isEmpty()) return
-        if (!remoteOnly && route == DirectPathState.PAUSED_LAN_PERMISSION_MISSING) return
-        state = state.copy(handoffHost = pc.id, handoffRemoteOnly = remoteOnly)
-        scheduleHandoff(pc)
+        val canRecover = wasConnected && pc != null &&
+            !(remoteOnly && remoteAddresses(pc.id).candidates.isEmpty()) &&
+            !(!remoteOnly && route == DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
+        disconnect(Connection.from(route), UiMessage(route.diagnosticRes), recoverable = canRecover, remoteOnly = remoteOnly)
+        if (!canRecover) return
+        val target = checkNotNull(pc)
+        state = state.copy(handoffHost = target.id, handoffRemoteOnly = remoteOnly)
+        scheduleHandoff(target)
     }
 
     private fun canUseRemote(id: String, network: NetworkAvailability) = remoteAddresses(id).candidates.any {
@@ -337,26 +407,43 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     private fun scheduleHandoff(pc: Computer) {
-        if (pc.revoked || !foreground || !autoConnect || handoff?.isActive == true) return
-        val remoteOnly = state.handoffRemoteOnly
+        if (pc.revoked || !foreground || !autoConnect || suppressAutoConnect || handoff?.isActive == true) return
+        val remoteOnly = state.handoffRemoteOnly || (resumeLocation?.hostId == pc.id && resumeLocation?.remoteOnly == true)
+        handoffActive = true
         handoff = viewModelScope.launch {
+            val job = coroutineContext.job
             try {
-                awaitNetwork(app, networks) { network ->
-                    (!remoteOnly && network.lan && saved[pc.id]?.endpoint?.let(permission::grant) != null) ||
-                        canUseRemote(pc.id, network)
+                try {
+                    awaitNetwork(app, networks) { network ->
+                        (!remoteOnly && network.lan && saved[pc.id]?.endpoint?.let(permission::grant) != null) ||
+                            canUseRemote(pc.id, network)
+                    }
+                } catch (_: RuntimeException) { return@launch }
+                if (isActive && foreground && autoConnect && !suppressAutoConnect &&
+                    (state.handoffHost == pc.id || resumeLocation?.hostId == pc.id) && !state.busy && api == null) {
+                    val inPlace = resumeLocation?.takeIf { it.hostId == pc.id }?.copy(remoteOnly = remoteOnly)
+                        ?: if (state.screen in setOf(Screen.SHARES, Screen.FOLDER, Screen.PLAYER))
+                            ResumeLocation(pc.id, Screen.SHARES, remoteOnly = remoteOnly) else null
+                    handoff = null
+                    handoffActive = false
+                    connectInternal(pc, "", useSaved = true, remoteOnly = remoteOnly, inPlace = inPlace)
                 }
-            } catch (_: RuntimeException) { return@launch }
-            if (isActive && foreground && autoConnect && state.handoffHost == pc.id && !state.busy && api == null) {
-                handoff = null
-                connect(pc, "", useSaved = true, remoteOnly = remoteOnly)
+            } finally {
+                if (handoff === job) {
+                    handoff = null
+                    handoffActive = false
+                }
             }
         }
     }
 
     fun switchToRemote() {
-        val pc = state.computers.firstOrNull { it.id == state.handoffHost && !it.revoked } ?: return
+        val id = state.handoffHost ?: resumeLocation?.hostId ?: return
+        val pc = state.computers.firstOrNull { it.id == id && !it.revoked } ?: return
         if (!canUseRemote(pc.id, networks())) return note(UiMessage(R.string.path_unavailable))
-        connect(pc, "", remoteOnly = true)
+        suppressAutoConnect = false
+        val inPlace = resumeLocation?.takeIf { it.hostId == pc.id }?.copy(remoteOnly = true)
+        connectInternal(pc, "", useSaved = true, remoteOnly = true, inPlace = inPlace)
     }
 
     private suspend fun verify(target: RemoteTarget): MonitoredPath {
@@ -410,6 +497,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 }
             }
             reload(repository)
+            suppressAutoConnect = false
             state = state.paired()
         } catch (e: Exception) {
             if (Instant.parse(invite["expiresAt"].asString) <= Instant.now()) throw ExpiredInvite()
@@ -461,8 +549,8 @@ internal class LanViewModel @JvmOverloads constructor(
             }
             val summary = withContext(Dispatchers.IO) { client.diagnostics() }
             client.requireActive()
-            api = client
             loadShares(client, repository, target, summary)
+            api = client
             selected = null
         } finally {
             if (api !== opened) opened?.close()
@@ -470,9 +558,29 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun connect(computer: Computer, manual: String, useSaved: Boolean = false, remoteOnly: Boolean = false) {
+        suppressAutoConnect = false
+        connectInternal(computer, manual, useSaved, remoteOnly, inPlace = null)
+    }
+
+    fun reconnectInPlace() {
+        if (state.busy || api != null) return
+        val base = resumeLocation ?: state.handoffHost?.let {
+            ResumeLocation(it, Screen.SHARES, remoteOnly = state.handoffRemoteOnly)
+        } ?: return
+        val remoteOnly = base.remoteOnly || state.handoffRemoteOnly
+        val target = base.copy(remoteOnly = remoteOnly)
+        val pc = state.computers.firstOrNull { it.id == target.hostId && !it.revoked } ?: return
+        suppressAutoConnect = false
+        connectInternal(pc, "", useSaved = true, remoteOnly = remoteOnly, inPlace = target)
+    }
+
+    private fun connectInternal(
+        computer: Computer, manual: String, useSaved: Boolean, remoteOnly: Boolean, inPlace: ResumeLocation?
+    ) {
         if (computer.revoked) return
-        disconnect(Connection.CHECKING, null)
-        state = state.copy(screen = Screen.COMPUTERS)
+        disconnect(Connection.CHECKING, null, preserveResume = inPlace)
+        if (inPlace == null) state = state.copy(screen = Screen.COMPUTERS)
+        else state = state.copy(screen = Screen.SHARES, connection = Connection.CHECKING)
         if (retry?.host != computer.id) retry = null
         run { repository ->
             var attempted = manual.trim()
@@ -490,8 +598,8 @@ internal class LanViewModel @JvmOverloads constructor(
                 val plan = ArrayDeque(buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan,
                     remoteStore.read(computer.id)))
                 if (plan.isEmpty()) {
-                    disconnect(Connection.OFFLINE, UiMessage(R.string.path_unavailable))
-                    state = state.copy(screen = Screen.COMPUTERS, failedHost = computer.id)
+                    disconnect(Connection.OFFLINE, UiMessage(R.string.path_unavailable), preserveResume = inPlace)
+                    state = state.copy(screen = if (inPlace == null) Screen.COMPUTERS else Screen.SHARES, failedHost = computer.id)
                     return@run
                 }
                 while (plan.isNotEmpty()) {
@@ -500,6 +608,12 @@ internal class LanViewModel @JvmOverloads constructor(
                     tried += target.mode
                     try {
                         connectTarget(repository, computer.id, target)
+                        if (inPlace != null) {
+                            restoreLocation(repository, inPlace)
+                            if (resumeLocation == inPlace) resumeLocation = null
+                        } else {
+                            resumeLocation = null
+                        }
                         return@run
                     } catch (e: IOException) {
                         currentCoroutineContext().ensureActive()
@@ -524,9 +638,50 @@ internal class LanViewModel @JvmOverloads constructor(
                     e is IllegalArgumentException -> disconnect(Connection.OFFLINE, UiMessage(R.string.invalid_endpoint))
                     else -> handleFailure(e)
                 }
-                if (monitor != null) disconnect(Connection.OFFLINE, state.message)
-                state = state.copy(screen = Screen.COMPUTERS, failedEndpoint = attempted.takeIf { it.isNotBlank() },
-                    failedHost = computer.id, tried = tried)
+                val terminal = state.connection == Connection.REVOKED ||
+                    state.message?.id in setOf(R.string.host_key_changed, R.string.route_refused)
+                val keepResume = if (terminal) null else inPlace
+                if (monitor != null) disconnect(Connection.OFFLINE, state.message, preserveResume = keepResume)
+                else resumeLocation = keepResume
+                val destination = if (inPlace != null && !terminal) Screen.SHARES else Screen.COMPUTERS
+                state = state.copy(
+                    screen = destination,
+                    failedEndpoint = attempted.takeIf { it.isNotBlank() },
+                    failedHost = computer.id,
+                    tried = tried,
+                    handoffHost = if (keepResume?.remoteOnly == true) keepResume.hostId else state.handoffHost,
+                    handoffRemoteOnly = if (keepResume?.remoteOnly == true) true else state.handoffRemoteOnly
+                )
+            }
+        }
+    }
+
+    private suspend fun restoreLocation(repository: PaneRepository, location: ResumeLocation) {
+        val client = api ?: return
+        if (location.screen == Screen.FOLDER && location.shareId != null) {
+            val folder = state.shares.firstOrNull { it.id == location.shareId && it.browse } ?: return
+            try {
+                fetchFolder(repository, folder, location.path, null, preferredSort, preferredOrder)
+            } catch (e: LanFailure) {
+                if (e.status == 401 || (e.status == 403 && !e.denied)) throw e
+                if (location.path.isNotEmpty()) {
+                    try {
+                        fetchFolder(repository, folder, "", null, preferredSort, preferredOrder)
+                    } catch (fallbackError: LanFailure) {
+                        if (fallbackError.status == 401 || (fallbackError.status == 403 && !fallbackError.denied))
+                            throw fallbackError
+                    }
+                }
+            }
+        } else if (location.screen == Screen.SHARES && location.tab != HostTab.SHARES) {
+            state = state.copy(tab = location.tab, message = null, trash = emptyList())
+            when (location.tab) {
+                HostTab.FAVORITES -> reloadFavorites(repository)
+                HostTab.TRASH -> {
+                    val items = withContext(Dispatchers.IO) { client.listTrash() }
+                    state = state.copy(trash = items)
+                }
+                HostTab.SHARES -> Unit
             }
         }
     }
@@ -559,18 +714,17 @@ internal class LanViewModel @JvmOverloads constructor(
         folders.clear()
         clearPreviews()
         state = state.copy(screen = Screen.SHARES, connection = Connection.VERIFIED, diagnostics = summary,
-            pathMode = mode, activeEndpoint = client.activeEndpoint?.authority() ?: target?.authority(),
+            activeHostId = id, pathMode = mode, activeEndpoint = client.activeEndpoint?.authority() ?: target?.authority(),
             tab = HostTab.SHARES, favorites = favorites, trash = emptyList(), query = null, searchOpen = false,
             shares = shares.sortedWith { a, b -> WindowsNaturalComparator.compareNames(a.id, b.id) },
             lastSyncUtc = sync, share = null, path = "", entries = emptyList(), nextCursor = null,
             scroll = if (state.screen == Screen.SHARES) state.scroll else ScrollMemory(),
             sortBy = preferredSort, sortOrder = preferredOrder, viewMode = preferredView)
         folders.save(state)
-        syncAlerts(client, repository)
-        if (state.alerts.ledgerReset) refreshOverview(client)
     }
 
     fun showShares() {
+        resumeLocation = null
         val snapshot = folders.visit(FolderKey(null))
         if (snapshot != null) state = snapshot.restore(state, null, "")
         else if (state.available) run { loadShares(checkNotNull(api), it) }
@@ -578,10 +732,10 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun selectTab(tab: HostTab) {
         if (state.busy || !state.available || state.screen != Screen.SHARES) return
+        resumeLocation = null
         state = state.copy(tab = tab, message = null, trash = emptyList())
         when (tab) {
             HostTab.SHARES -> Unit
-            HostTab.AGENTS -> run { loadAgents(checkNotNull(api), it) }
             HostTab.FAVORITES -> run { reloadFavorites(it) }
             HostTab.TRASH -> run {
                 val client = checkNotNull(api)
@@ -591,211 +745,32 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
-    private suspend fun syncAlerts(client: PaneLanApi, repository: PaneRepository) {
-        val alerts = try {
-            state.alerts.pull(client, repository, checkNotNull(host))
-        } catch (e: LanFailure) {
-            if (e.status == 401 || e.status == 403) throw e
-            state.alerts.copy(unavailable = true)
-        } catch (_: InvalidResponse) {
-            state.alerts.copy(unavailable = true)
-        }
-        state = state.copy(alerts = alerts)
-    }
-
-    private suspend fun loadAgents(client: PaneLanApi, repository: PaneRepository) {
-        syncAlerts(client, repository)
-        refreshOverview(client)
-        if (foreground && state.agentsVisible) {
-            val alerts = state.alerts.acknowledge(client, repository, checkNotNull(host))
-            state = state.copy(alerts = alerts)
-        }
-    }
-
-    private suspend fun refreshOverview(client: PaneLanApi) {
-        val overview = request { client.agentsOverview(it) }
-        state = state.copy(agents = overview, alerts = state.alerts.reconcile(overview.pendingApprovals))
-    }
-
-    private suspend fun loadAgentSession(client: PaneLanApi, id: String) {
-        showAgentDetail(request { client.agentSession(id, it) })
-    }
-
-    private fun showAgentDetail(detail: AgentDetail, live: Boolean = false) {
-        val session = detail.session
-        state = state.copy(screen = Screen.AGENT_SESSION, agentDetail = detail, agentLive = live,
-            alerts = state.alerts.reconcile(detail.pendingApprovals, session.sessionId))
-        if (session.isActive && state.queuedPrompts.firstOrNull()?.waitAfter != null) {
-            state = state.withQueue(session.sessionId, state.queuedPrompts.map { it.copy(waitAfter = null) })
-        }
-    }
-
-    fun openAgentSession(id: String) {
+    fun loadRemoteDesktop() {
         val client = api ?: return
-        if (!foreground || !state.agentsVisible) return
-        run { loadAgentSession(client, id) }
-    }
-
-    private fun refreshAgentSession() {
-        val client = api ?: return
-        val session = state.agentDetail?.session ?: return
-        run { loadAgentSession(client, session.sessionId) }
-    }
-
-    private fun stopAgentFeed() {
-        agentObserver?.cancel()
-        agentObserver = null
-        if (state.agentLive) state = state.copy(agentLive = false)
-    }
-
-    // One foreground observer owns both transports. A user action cancels the actual
-    // HTTP/2 call, then starts a new observer after its authoritative detail read.
-    private fun watchAgentSession() {
-        val client = api ?: return
-        val session = state.agentDetail?.session ?: return
-        if (!foreground || state.screen != Screen.AGENT_SESSION) return
-        val id = session.sessionId
-        agentObserver = viewModelScope.launch {
+        if (!state.available) return
+        remoteDesktopJob?.cancel()
+        state = state.copy(remoteDesktopLoading = true, remoteDesktopError = null)
+        remoteDesktopJob = viewModelScope.launch {
             try {
-                // Let the action that finished loading detail release the busy lock first.
-                yield()
-                if (dispatchQueued()) return@launch
-                if (state.agents?.supportsOptions == true || session.isOrca) {
-                    try {
-                        channelFlow {
-                            request { call ->
-                                client.streamAgentSession(id, call) { trySendBlocking(it) }
-                            }
-                        }.buffer(1).collect { detail ->
-                            ensureActive()
-                            showAgentDetail(detail, live = true)
-                            dispatchQueued()
-                        }
-                    } catch (e: IOException) {
-                        ensureActive()
-                        if (e is LanFailure || monitor?.guard?.state?.isVerified != true) throw e
-                    }
-                    ensureActive()
-                    state = state.copy(agentLive = false)
+                val desktop = client.remoteDesktop()
+                if (api === client && state.available) {
+                    state = state.copy(remoteDesktop = desktop, remoteDesktopLoading = false, remoteDesktopError = null)
                 }
-                // Legacy, 404, non-SSE, EOF and broken streams all converge here.
-                while (isActive) {
-                    delay(if (state.agentDetail?.session?.isActive == true) 2_500 else 12_000)
-                    loadAgentSession(client, id)
-                    if (dispatchQueued()) break
-                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                ensureActive()
-                handleFailure(e)
+                if (api !== client) return@launch
+                val route = monitor?.guard?.state
+                when {
+                    e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
+                    e is LanFailure && e.status == 401 -> pairingRejected()
+                    e is LanFailure && e.status == 403 && !e.denied ->
+                        disconnect(Connection.UNVERIFIED, UiMessage(R.string.route_refused))
+                    route != null && !route.isVerified -> pathLost(route)
+                    else -> state = state.copy(remoteDesktop = null, remoteDesktopLoading = false,
+                        remoteDesktopError = UiMessage(R.string.remote_load_failed))
+                }
             }
-        }
-    }
-
-    fun createAgentSession(provider: String, title: String, cwd: String, prompt: String,
-                           options: AgentOptions? = null) {
-        val client = api ?: return
-        if (!foreground || !state.agentsVisible || !provider.matches(providerSlug) || prompt.isBlank()) return
-        run {
-            // Legacy servers reject unknown JSON keys, even for default options.
-            val wire = options?.takeIf { state.agents?.supportsOptions == true }
-            val session = request { call ->
-                client.createAgentSession(provider, title.trim(), cwd.trim(), prompt, wire?.source,
-                    wire?.workspaceId, wire?.model, wire?.effort, wire?.permissionMode?.takeIf { wire.source == "direct" }, call)
-            }
-            options?.save(app)
-            state = state.copy(screen = Screen.AGENT_SESSION, agentDetail = AgentDetail(session, emptyList(), emptyList()))
-            loadAgentSession(client, session.sessionId)
-        }
-    }
-
-    fun sendAgentMessage(message: String, now: Boolean = false, sent: () -> Unit = {}) {
-        val session = state.agentDetail?.session ?: return
-        if (!foreground || state.busy || state.screen != Screen.AGENT_SESSION ||
-            message.isBlank() || !session.canCompose || !session.canSendDirect) return
-        if (session.isActive && !now) {
-            state = state.withQueue(session.sessionId, state.queuedPrompts + QueuedPrompt(message))
-            sent()
-            return
-        }
-        if (now && !session.canSendNow) return
-        updateAgentSession { client, id ->
-            request { client.sendAgentMessage(id, message, now, it) }.also { sent() }
-        }
-    }
-
-    fun cancelQueued(key: String) {
-        val id = state.agentDetail?.session?.sessionId ?: return
-        if (!state.busy) {
-            state = state.withQueue(id, state.queuedPrompts.filterNot { it.key == key })
-            dispatchQueued()
-        }
-    }
-
-    // Never loop on a failed POST or send the next prompt against the same idle
-    // snapshot. A manual retry reuses the key even after a cancelled HTTP call.
-    fun dispatchQueued(retry: Boolean = false): Boolean {
-        val session = state.agentDetail?.session ?: return false
-        val head = state.queuedPrompts.firstOrNull() ?: return false
-        if (state.busy || !foreground || state.screen != Screen.AGENT_SESSION || !session.canDrainQueue ||
-            (head.attempted && !retry) ||
-            (head.waitAfter != null && session.updatedAt <= head.waitAfter)) return false
-        state = state.withQueue(session.sessionId, listOf(head.copy(attempted = true)) + state.queuedPrompts.drop(1))
-        updateAgentSession { client, id ->
-            val updated = request { client.sendAgentMessage(id, head.text, call = it, idempotencyKey = head.key) }
-            state = state.withQueue(id, state.queuedPrompts.drop(1).map { it.copy(waitAfter = session.updatedAt) })
-            updated
-        }
-        return true
-    }
-
-    fun interruptAgentSession() {
-        if (state.agentDetail?.session?.canInterrupt != true) return
-        updateAgentSession { client, id -> request { client.interruptAgentSession(id, it) } }
-    }
-
-    private fun updateAgentSession(change: suspend (PaneLanApi, String) -> AgentSession) {
-        val client = api ?: return
-        val detail = state.agentDetail ?: return
-        if (!foreground || state.screen != Screen.AGENT_SESSION || !detail.session.canCompose) return
-        val id = detail.session.sessionId
-        run {
-            try {
-                val updated = change(client, id)
-                state = state.copy(agentDetail = detail.copy(session = updated))
-            } catch (e: LanFailure) {
-                if (e.status != 409) throw e
-                note(UiMessage(R.string.agent_session_changed))
-            }
-            loadAgentSession(client, id)
-        }
-    }
-
-    fun decideAgentApproval(item: AgentApproval, approve: Boolean, gate: AuthGate) {
-        val client = api ?: return
-        if (!foreground || item !in state.approvals || item.expiresAt <= Instant.now()) return
-        run { repository ->
-            val decision = if (approve) "approve" else "reject"
-            val token = suspendCancellableCoroutine<OperationAuthToken?> { result ->
-                gate.authorize(client.approvalTarget(item.approvalId, decision)) { result.resume(it) }
-            } ?: return@run note(UiMessage(R.string.verification_stopped))
-            if (!foreground || api !== client || item !in state.approvals) return@run
-            var closed = item.expiresAt <= Instant.now()
-            if (!closed) try {
-                request { client.decideAgentApproval(item.approvalId, decision, gate, token, it) }
-            } catch (e: LanFailure) {
-                if (e.status != 409) throw e
-                closed = true
-            } catch (_: IllegalStateException) {
-                return@run note(UiMessage(R.string.verification_stopped))
-            }
-            // Remove the settled action immediately even if the follow-up read fails.
-            val remaining = state.approvals - item
-            state = state.copy(
-                agents = state.agents?.let { it.copy(pendingApprovals = it.pendingApprovals - item) },
-                agentDetail = state.agentDetail?.copy(pendingApprovals = remaining),
-                alerts = state.alerts.reconcile(remaining, item.sessionId))
-            if (state.agentsVisible) loadAgents(client, repository) else loadAgentSession(client, item.sessionId)
-            if (closed) note(UiMessage(R.string.agent_approval_closed))
         }
     }
 
@@ -819,12 +794,12 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun openRemote(gate: AuthGate, launch: () -> Unit) {
         val client = api ?: return
-        val desktop = state.agents?.remoteDesktop ?: return
-        if (!state.agentsVisible || !desktop.canLaunch) return
+        val desktop = state.remoteDesktop ?: return
+        if (!state.available || state.screen !in setOf(Screen.SHARES, Screen.FOLDER) || !desktop.canLaunch) return
         val binding = checkNotNull(host) + "/" + desktop.hostAddress
         val target = Target(OperationType.REMOTE_CONTROL, desktop.hostAddress, binding.encodeToByteArray().sha256().hex())
         authorize(gate, client, target) { token ->
-            if (state.agents?.remoteDesktop != desktop) return@authorize
+            if (state.remoteDesktop != desktop) return@authorize
             if (token == null || !gate.consume(token, target)) return@authorize note(UiMessage(R.string.verification_stopped))
             try {
                 client.requireActive()
@@ -921,6 +896,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun open(folder: Share, path: String = "", cursor: String? = null, startSearch: Boolean = false) {
         if (state.busy || !state.available || folder !in state.shares) return
+        resumeLocation = null
         if (!folder.browse) return note(UiMessage(R.string.share_denied))
         if (cursor == null) {
             val snapshot = folders.visit(FolderKey(folder.id, path))
@@ -998,7 +974,6 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun refreshVisible() {
         when {
-            state.screen == Screen.AGENT_SESSION -> refreshAgentSession()
             state.share != null -> run { reloadFolder(it) }
             state.tab != HostTab.SHARES -> selectTab(state.tab)
             else -> refresh()
@@ -1273,9 +1248,15 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private fun clearPreviews() {
         previewJobs.toList().forEach { it.cancel() }
+        filmstripLoad?.cancel()
         filmstripLoad = null
+        filmstripChunkLoad?.cancel()
+        filmstripChunkLoad = null
+        loadingChunkIndex = null
+        spriteChunkCache.clear()
         thumbnails.clear()
         sprite = null
+        spriteChunks = emptyList()
     }
 
     // UI and cache publication run on Main. Cancel before eviction so a late decode cannot repopulate the cache.
@@ -1296,6 +1277,8 @@ internal class LanViewModel @JvmOverloads constructor(
                 when {
                     e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
                     e is LanFailure && e.status == 401 -> pairingRejected()
+                    e is LanFailure && e.status == 403 && !e.denied ->
+                        disconnect(Connection.UNVERIFIED, UiMessage(R.string.route_refused))
                     route != null && !route.isVerified -> pathLost(route)
                     thumbnail && ((e is LanFailure && e.denied) || e is MediaVersionMismatchException) -> Unit
                     e is LanFailure && e.fileIdExpired -> note(UiMessage(R.string.source_changed))
@@ -1306,7 +1289,7 @@ internal class LanViewModel @JvmOverloads constructor(
                         note(UiMessage(R.string.source_changed))
                     }
                     e is DocumentFailure || e is InvalidResponse || e is android.graphics.ImageDecoder.DecodeException -> Unit
-                    e is IOException -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected))
+                    e is IOException -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected), recoverable = true)
                 }
             }
             null
@@ -1362,6 +1345,69 @@ internal class LanViewModel @JvmOverloads constructor(
             if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER) sprite = result
         } finally {
             if (filmstripLoad === job) filmstripLoad = null
+        }
+    }
+
+    fun requestFilmstripWindow(movie: Movie, timestampMs: Long, debounceMs: Long = 0L) {
+        val global = sprite ?: return
+        if (movie.audioOnly || playback?.movie !== movie || !foreground || !state.available ||
+            state.screen != Screen.PLAYER || state.share?.preview != true || state.share?.stat != true) return
+        val spec = planFilmstripWindow(movie.duration, timestampMs, global.times.size) ?: return
+        if (spriteChunkCache[spec.index] != null) return
+        if (loadingChunkIndex == spec.index && filmstripChunkLoad?.isActive == true) return
+        filmstripChunkLoad?.cancel()
+        loadingChunkIndex = spec.index
+        filmstripChunkLoad = viewModelScope.launch {
+            val job = coroutineContext.job
+            previewJobs.add(job)
+            try {
+                if (debounceMs > 0L) delay(debounceMs)
+                ensureActive()
+                val computer = host ?: return@launch
+                val client = api ?: return@launch
+                val guard = monitor?.guard ?: return@launch
+                if (!foreground || !state.available || playback?.movie !== movie ||
+                    state.screen != Screen.PLAYER || spriteChunkCache[spec.index] != null) return@launch
+                val repository = local.await() ?: return@launch
+                val chunk = try {
+                    withContext(Dispatchers.IO) {
+                        PaneLanApi(BusinessClient.connect(repository, computer, guard) {}).use { reader ->
+                            reader.sprite(
+                                movie.share, movie.path, movie.version,
+                                frameCount = spec.frameCount,
+                                frameWidth = spec.frameWidth,
+                                startMs = spec.startMs,
+                                endMs = spec.endMs
+                            )
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    ensureActive()
+                    if (client === api) {
+                        val route = monitor?.guard?.state
+                        when {
+                            e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
+                            e is LanFailure && e.status == 401 -> pairingRejected()
+                            e is LanFailure && e.status == 403 && !e.denied ->
+                                disconnect(Connection.UNVERIFIED, UiMessage(R.string.route_refused))
+                            route != null && !route.isVerified -> pathLost(route)
+                            else -> Unit // Silently fall back to the global sprite on 422 / transient media errors.
+                        }
+                    }
+                    return@launch
+                }
+                if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER && api === client) {
+                    spriteChunks = spriteChunkCache.put(SpriteWindow(spec.index, spec.startMs, spec.endMs, chunk))
+                }
+            } finally {
+                previewJobs.remove(job)
+                if (filmstripChunkLoad === job) {
+                    filmstripChunkLoad = null
+                    loadingChunkIndex = null
+                }
+            }
         }
     }
 
@@ -1482,11 +1528,17 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     private fun playbackClosed(reason: PlaybackCloseReason) {
+        filmstripLoad?.cancel()
         filmstripLoad = null
+        filmstripChunkLoad?.cancel()
+        filmstripChunkLoad = null
+        loadingChunkIndex = null
+        spriteChunkCache.clear()
         sprite = null
+        spriteChunks = emptyList()
         when (reason) {
             PlaybackCloseReason.CONNECTION_LOST ->
-                disconnect(Connection.OFFLINE, UiMessage(R.string.connection_lost))
+                disconnect(Connection.OFFLINE, UiMessage(R.string.connection_lost), recoverable = true)
             PlaybackCloseReason.HOST_KEY_CHANGED ->
                 disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
             PlaybackCloseReason.ACCESS_DENIED ->
@@ -1531,23 +1583,21 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun back() {
         ready = null
-        stopAgentFeed()
         if (state.transfer != null && !state.collapsed) {
             state = state.copy(collapsed = true, busy = false)
             return
         }
-        if (state.screen == Screen.COMPUTERS && state.busy && state.connection == Connection.CHECKING) {
-            return disconnect(Connection.OFFLINE, null)
+        if (state.screen in setOf(Screen.COMPUTERS, Screen.SHARES) && !state.available &&
+            (state.busy || state.connection == Connection.CHECKING || monitor != null || handoff != null || api != null)) {
+            disconnect(Connection.OFFLINE, null)
+            state = state.copy(screen = Screen.COMPUTERS, message = null, handoffHost = null, handoffRemoteOnly = false)
+            return
         }
         if (state.busy && state.screen != Screen.PAIR) {
             action?.cancel()
             state = state.copy(busy = false)
         }
         when (state.screen) {
-            Screen.AGENT_SESSION -> {
-                state = state.copy(screen = Screen.SHARES, agentDetail = null)
-                selectTab(HostTab.AGENTS)
-            }
             Screen.PLAYER -> playback?.finish()
             Screen.IMAGE, Screen.PDF_VIEWER, Screen.TEXT_VIEWER, Screen.DOC_VIEWER, Screen.INSTALL -> {
                 clearPreviews()
@@ -1564,21 +1614,54 @@ internal class LanViewModel @JvmOverloads constructor(
                 disconnect(Connection.OFFLINE, null)
                 state = state.copy(screen = Screen.COMPUTERS)
             }
-            else -> state = state.copy(screen = Screen.COMPUTERS, message = null)
+            else -> {
+                handoff?.cancel()
+                handoff = null
+                handoffActive = false
+                resumeLocation = null
+                state = state.copy(screen = Screen.COMPUTERS, message = null, handoffHost = null, handoffRemoteOnly = false)
+            }
         }
     }
 
     fun foreground() {
         foreground = true
+        val awayMs = backgroundedAtMs?.let { clockMs() - it } ?: 0L
+        backgroundedAtMs = null
+        val activeClient = api
+        if (activeClient != null && state.available && awayMs >= 10_000L &&
+            batch == null && playback?.movie == null) {
+            activeClient.evictIdleConnections()
+        }
         val movie = playback?.movie
         if (state.screen == Screen.PLAYER && state.available && sprite == null && movie != null && !movie.audioOnly) {
             viewModelScope.launch { loadFilmstrip(movie) }
         }
-        state.computers.firstOrNull { it.id == state.handoffHost }?.let(::scheduleHandoff)
+        val resume = resumeLocation
+        if (resume != null && !state.busy && state.connection != Connection.REVOKED &&
+            state.computers.any { it.id == resume.hostId && !it.revoked }) {
+            val remoteOnly = resume.remoteOnly || state.handoffRemoteOnly
+            if (api == null && state.screen in setOf(Screen.SHARES, Screen.FOLDER, Screen.PLAYER)) {
+                if (!remoteOnly) {
+                    reconnectInPlace()
+                } else if (autoConnect && !suppressAutoConnect) {
+                    val pc = state.computers.first { it.id == resume.hostId && !it.revoked }
+                    if (canUseRemote(pc.id, networks())) reconnectInPlace()
+                    else scheduleHandoff(pc)
+                }
+            } else if (api != null && state.available && host == resume.hostId && state.screen == Screen.SHARES) {
+                run { repository ->
+                    restoreLocation(repository, resume)
+                    if (resumeLocation == resume) resumeLocation = null
+                }
+            } else {
+                state.computers.firstOrNull { it.id == state.handoffHost }?.let(::scheduleHandoff)
+            }
+        } else {
+            state.computers.firstOrNull { it.id == state.handoffHost }?.let(::scheduleHandoff)
+        }
         expireHandoff?.cancel()
         if (temporary.handedOff) temporary.clear()
-        if (state.screen == Screen.AGENT_SESSION) refreshAgentSession()
-        else if (state.agentsVisible) selectTab(HostTab.AGENTS)
         picked?.let(::documentsPicked)
         val uploaded = uploadedWhileAway
         uploadedWhileAway = null
@@ -1589,8 +1672,11 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun background() {
         foreground = false
+        backgroundedAtMs = backgroundedAtMs ?: clockMs()
         handoff?.cancel()
-        if (state.busy && state.connection == Connection.CHECKING) disconnect(Connection.OFFLINE, null)
+        handoff = null
+        handoffActive = false
+        if (state.busy && state.connection == Connection.CHECKING) disconnect(Connection.OFFLINE, null, preserveResume = resumeLocation)
         if (temporary.handedOff) {
             // Bound the ACTION_VIEW grant even with App lock off. Locking can clear it sooner.
             expireHandoff = viewModelScope.launch {
@@ -1598,12 +1684,11 @@ internal class LanViewModel @JvmOverloads constructor(
                 temporary.clear()
             }
         } else temporary.clear()
-        stopAgentFeed()
         clearPreviews()
         ready = null
         // A pending stat/probe must not start a new movie after the gate has closed.
-        if ((state.screen == Screen.FOLDER || state.screen == Screen.SHARES ||
-                state.screen == Screen.AGENT_SESSION) && state.busy && (state.transfer == null || state.collapsed)) {
+        if ((state.screen == Screen.FOLDER || state.screen == Screen.SHARES) &&
+            state.busy && (state.transfer == null || state.collapsed)) {
             action?.cancel()
             state = state.copy(busy = false)
         }

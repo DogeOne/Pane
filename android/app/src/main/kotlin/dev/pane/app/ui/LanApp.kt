@@ -50,19 +50,21 @@ import java.util.Date
         key(item) { DirectOpen(vm, item) }
         return
     }
+    var remoteSheet by remember(state.activeHostId) { mutableStateOf(false) }
+    LaunchedEffect(state.available, state.activeHostId) {
+        if (!state.available || state.activeHostId == null) remoteSheet = false
+    }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
         if (state.screen == Screen.COMPUTERS) {
             HomeTopBar(vm, activity)
             if (state.busy && state.transfer == null) LinearProgressIndicator(Modifier.fillMaxWidth())
         } else {
             val folder = state.screen == Screen.FOLDER && state.share != null && state.available
-            val session = state.screen == Screen.AGENT_SESSION
-            if (session) {
-                AgentSessionHeader(vm)
-            } else if (folder) {
+            if (folder) {
                 Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     GlyphButton(Glyph.Back, R.string.back, click = vm::back)
                     Box(Modifier.weight(1f)) { Breadcrumbs(state, vm) }
+                    GlyphButton(Glyph.Pip, R.string.remote_desktop, enabled = !state.busy) { remoteSheet = true }
                     ConnectionBadge(state)
                 }
             } else FlowRow(Modifier.fillMaxWidth().padding(vertical = 12.dp),
@@ -72,7 +74,13 @@ import java.util.Date
                     Text(if (state.screen == Screen.SHARES) vm.computerName ?: stringResource(state.screen.title)
                         else stringResource(state.screen.title), style = MaterialTheme.typography.headlineMedium, maxLines = 1)
                 }
-                ConnectionBadge(state, Modifier.align(Alignment.CenterVertically))
+                Row(Modifier.align(Alignment.CenterVertically), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (state.screen == Screen.SHARES && state.available) {
+                        GlyphButton(Glyph.Pip, R.string.remote_desktop, enabled = !state.busy) { remoteSheet = true }
+                    }
+                    ConnectionBadge(state)
+                }
             }
             if (state.busy && state.transfer == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (state.screen == Screen.SHARES) {
@@ -82,7 +90,7 @@ import java.util.Date
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            if (!folder && !session && !state.agentsVisible) {
+            if (!folder) {
                 val lastSync = state.lastSyncUtc?.let {
                     DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, LocalConfiguration.current.locales[0])
                         .format(Date.from(Instant.ofEpochSecond(it)))
@@ -126,9 +134,11 @@ import java.util.Date
         when (state.screen) {
             Screen.COMPUTERS -> HomeScreen(vm, activity)
             Screen.PAIR -> PairComputer(vm, activity)
-            Screen.AGENT_SESSION -> AgentSessionScreen(vm, gate)
             else -> Browser(vm, gate, activity::pickDocument)
         }
+    }
+    if (remoteSheet && state.available && state.screen in setOf(Screen.SHARES, Screen.FOLDER)) {
+        RemoteDesktopSheet(vm, gate) { remoteSheet = false }
     }
 }
 
