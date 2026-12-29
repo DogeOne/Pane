@@ -366,8 +366,8 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./..."`
 
-- [ ] **T31｜手机端两级自适应居中滚动预览条、切后台自动无感重连修复与彻底移除 Agent 模块（保留 Moonlight 远程桌面快捷入口）**
-  - **Worker 配置**：Dev `antigravity / gemini-4-neon (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+- [x] **T31｜手机端两级自适应居中滚动预览条、切后台自动无感重连修复与彻底移除 Agent 模块（保留 Moonlight 远程桌面快捷入口）**（已在 `d03c51c` 合并 `7e5800f` 并完成 2 轮 Astra 交叉审查与全量回归 PASS）
+  - **Worker 配置**：Dev `antigravity / gemini-4-neon (high)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 手机端播放器接入自适应全局雪碧图（省略硬编码帧数由电脑端按时长自动决定，1 帧对齐 1 格消除连续重复），并在长视频居中滚动/拖拽时后台按需拉取当前时间段对应的 `startMs`/`endMs` 高密分块（5–10 秒/张、带有限内存 LRU 缓存、防抖取消与退后台清理），平滑替换可见缩略图与悬浮预览。
     - 根治切后台频繁断线与退回首页痛点：切回前台自动清理被安卓省电/冻结的空闲僵尸 HTTP/2 连接池（支持幂等只读请求安全原地重连一次），非撤权/非证书变更的后台 `OFFLINE / CONNECTION_LOST` 记住当前电脑与浏览目录并在回前台时自动原地重连恢复，同时在浏览页离线态提供直接「重新连接 / Reconnect」按钮。
@@ -388,7 +388,13 @@
     - 同步保存电脑 `/v1/diagnostics` 下发或手动配置的 `pane-signal` URL 与 STUN 服务器列表；外网直连失败时自动通过 A1 轮换频道（`epochSeconds = 300`）拉取并解密验签电脑最新 `endpoint_announce`（AES-256-GCM `Box` + Ed25519 签名 + 防重放，逐字节匹配 `TestBoxVector`），动态刷新 IPv6/IPv4 并静默重试连接，展示 NAT 类型与信令状态。零新增外部依赖、零 Room 架构改动。
 
 - [ ] **T34｜v1.0 Release 正式打包体系（Android R8 压缩签名 Release APK + Windows 便携发布包与统一版本号）**
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (high)`
   - **目标与交付物**：
     - 配置 Android `release` buildType（`isMinifyEnabled = true`、`isShrinkResources = true`、`proguard-rules.pro`、本地 keystore 签名与 ABI 裁剪支持），显著缩小 APK 体积并跑通 Release 验签。
-    - 统一注入 `1.0.0` 版本号元数据，新增 `scripts/build-release.ps1` 一键产出 `build/release/`（Windows 便携包 + Android Release APK + `SHA256SUMS.txt`），同步更新 `README.md` 与 `README_ZH.md`。
+    - 统一注入 `1.0.0` 版本号元数据（含 Windows PE 文件版本与产品信息以降低安全软件误报），新增 `scripts/build-release.ps1` 一键产出 `build/release/`（Windows 便携包 + Android Release APK + `SHA256SUMS.txt`），同步更新 `README.md` 与 `README_ZH.md`。
+
+### v1.1 规划（在 v1.0 正式版发布后专项推进）
+
+- [ ] **v1.1｜Pane 原生低延迟远程桌面控制（免装 Sunshine/Moonlight）**
+  - 电脑端：基于纯 Go + FFmpeg `ddagrab`（DXGI 抓屏）+ `h264_nvenc` / `libx264 zerolatency` 复用既有 TLS 1.3 + HTTP/2 通道推流，Win32 `SendInput` 键鼠与双向剪贴板回控。
+  - 手机端：零新增依赖 Android 原生 `MediaCodec` 硬解 + `SurfaceView`，借鉴 CrossDesk 移动端交互设计（直点/触控板切换、双指缩放平移、悬浮功能键栏、清晰度与帧率调节）。
