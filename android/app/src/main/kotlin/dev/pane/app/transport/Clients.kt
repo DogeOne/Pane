@@ -141,7 +141,7 @@ class BusinessClient internal constructor(
     fun post(route: String, value: JsonObject, call: MediaCall? = null,
              query: Map<String, String> = emptyMap(), gate: AuthGate? = null, token: OperationAuthToken? = null): Reply {
         require(route in setOf("files/browse", "files/search", "files/stat", "files/organize",
-            "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/download/chunk",
+            "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/upload/status", "files/download/chunk",
             "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
             "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
             "media/thumbnail", "media/filmstrip", "media/subtitle", "trash/tag", "trash/restore"))

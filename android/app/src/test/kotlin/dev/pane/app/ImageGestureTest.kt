@@ -15,6 +15,9 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import dev.pane.app.api.Entry
 import dev.pane.app.api.Page
 import dev.pane.app.ui.ImageGallery
+import dev.pane.app.ui.photoSelection
+import dev.pane.app.ui.Connection
+import dev.pane.app.api.Share
 import dev.pane.app.ui.LanState
 import dev.pane.app.ui.Screen
 import org.junit.Assert.*
@@ -32,6 +35,25 @@ import java.time.Instant
 @Config(sdk = [35])
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class ImageGestureTest {
+    @Test fun galleryDownloadsRequirePermissionAndFreezeVisibleEntryFromLaterPage() {
+        val first = Entry("a", fileVersion(), "one.jpg", false, Instant.MAX)
+        val second = first.copy(fileId = "b", name = "two.png")
+        val share = Share("photos", browse = true, stat = true, preview = true, download = true)
+        val state = LanState(Screen.IMAGE, Connection.VERIFIED, entries = listOf(first), share = share,
+            image = first, path = "album")
+        assertNull(state.copy(share = share.copy(download = false)).photoSelection(first))
+        assertNull(state.copy(share = share.copy(stat = false)).photoSelection(second))
+        assertNull(state.copy(cursorStale = true).photoSelection(first))
+        assertNull(state.copy(connection = Connection.OFFLINE).photoSelection(first))
+        val images = listOf(first, second)
+        var index = 1
+        val frozen = checkNotNull(state.photoSelection(images[index]))
+        index = 0
+        assertEquals("album/two.png", frozen.path.relativePath)
+        assertEquals(second, frozen.entry)
+        assertNotEquals(images[index], frozen.entry)
+    }
+
     @Test fun swipesFollowImagePagesWhileZoomedDragsVerticalMovesAndCancellationNeverNavigate() {
         Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
             val activity = controller.setup().get()

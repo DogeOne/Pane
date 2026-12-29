@@ -49,12 +49,23 @@ import kotlin.math.abs
 
 @Composable internal fun ImageViewer(activity: MainActivity, vm: LanViewModel) {
     Immersive(activity)
-    ImageGallery(vm.state, vm::loadImage, vm::imagePage, vm::back, vm.previewGeneration)
+    ImageGallery(vm.state, vm::loadImage, vm::imagePage, vm::back, vm.previewGeneration,
+        save = vm::savePhoto, share = { vm.sharePhoto(activity, it) }, cancel = vm::cancelTransfer)
+}
+
+// Capture the visible entry, including entries from pages owned only by the gallery.
+// Nothing asynchronous reads the pager index after the tap.
+internal fun LanState.photoSelection(image: Entry): Selection? {
+    val folder = share ?: return null
+    if (screen != Screen.IMAGE || !available || !folder.preview || !folder.stat || !folder.download ||
+        !image.isImage || cursorStale) return null
+    return Selection(image, directory.child(image.name))
 }
 
 @Composable internal fun ImageGallery(
     folder: LanState, load: suspend (Entry) -> ImageBitmap?, pageAt: suspend (String) -> Page?, back: () -> Unit,
-    previewGeneration: Long = 0
+    previewGeneration: Long = 0, save: (Selection) -> Unit = {}, share: (Selection) -> Unit = {},
+    cancel: () -> Unit = {}
 ) {
     val images = remember { folder.entries.filter { it.isImage }.toMutableStateList() }
     var index by remember { mutableIntStateOf(images.indexOf(folder.image).coerceAtLeast(0)) }
@@ -101,10 +112,24 @@ import kotlin.math.abs
                     .safeDrawingPadding().padding(8.dp, 10.dp, 16.dp, 24.dp), verticalAlignment = Alignment.CenterVertically) {
                     GlyphButton(Glyph.Back, R.string.close, click = back)
                     Text(image.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val enabled = folder.photoSelection(image) != null && !folder.busy && folder.transfer == null
+                    TextButton({ folder.photoSelection(images[index])?.let(save) }, enabled = enabled,
+                        colors = ButtonDefaults.textButtonColors(contentColor = Color.White, disabledContentColor = Color.Gray)) {
+                        Text(stringResource(R.string.photo_save))
+                    }
+                    TextButton({ folder.photoSelection(images[index])?.let(share) }, enabled = enabled,
+                        colors = ButtonDefaults.textButtonColors(contentColor = Color.White, disabledContentColor = Color.Gray)) {
+                        Text(stringResource(R.string.photo_share))
+                    }
                 }
                 Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.82f))))
                     .safeDrawingPadding().padding(vertical = 18.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    folder.transfer?.let { TransferBanner(it, cancel) }
+                    if (folder.busy && folder.transfer == null) LinearProgressIndicator()
+                    folder.message?.let {
+                        Text(it.resolve(androidx.compose.ui.platform.LocalContext.current), Modifier.padding(12.dp))
+                    }
                     if (pageError) Text(stringResource(R.string.image_more_error))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         GlyphButton(Glyph.Previous, R.string.image_previous, enabled = index > 0 && !loadingMore) { move(-1) }

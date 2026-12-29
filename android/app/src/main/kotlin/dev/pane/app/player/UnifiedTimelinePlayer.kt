@@ -6,6 +6,8 @@ import androidx.media3.common.*
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 
+internal const val SKIP_MS = 10_000L
+
 /** The UI, headset and MediaSession all enter via this player. The delegate owns the video surface. */
 class UnifiedTimelinePlayer(
     delegate: Player,
@@ -19,6 +21,13 @@ class UnifiedTimelinePlayer(
         }
 
     fun refresh() = invalidateState()
+
+    fun skip(forward: Boolean) {
+        val time = clock ?: return
+        if (time.awaitingDuration && forward) return
+        val at = time.pending?.target ?: currentPosition
+        seekTo((at + if (forward) SKIP_MS else -SKIP_MS).coerceIn(0, time.durationMs))
+    }
 
     override fun getState(): State {
         val raw = super.getState()
@@ -36,6 +45,7 @@ class UnifiedTimelinePlayer(
         val builder = raw.buildUpon()
             .setAvailableCommands(commands.addAll(COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, COMMAND_SEEK_TO_MEDIA_ITEM,
                 COMMAND_SEEK_BACK, COMMAND_SEEK_FORWARD).build())
+            .setSeekBackIncrementMs(SKIP_MS).setSeekForwardIncrementMs(SKIP_MS)
             .setPlaylist(listOf(item)).setCurrentMediaItemIndex(0)
             .setContentPositionMs { time.originalPosition(raw.contentPositionMsSupplier.get()) }
             .setContentBufferedPositionMs { time.originalPosition(raw.contentBufferedPositionMsSupplier.get()) }

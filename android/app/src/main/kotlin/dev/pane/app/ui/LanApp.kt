@@ -129,9 +129,20 @@ import java.util.Date
         if (state.available) vm.retry?.let { queue ->
             Column(Modifier.padding(vertical = 6.dp)) {
                 Text(stringResource(R.string.transfer_results, queue.completed, queue.failed, queue.pending))
+                if (queue.uncertain > 0) {
+                    Text(stringResource(R.string.upload_review, queue.uncertain))
+                    Text(queue.reviewPaths.joinToString(" · ", limit = 3), maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall)
+                    TextButton(vm::checkUploads, enabled = !state.busy) {
+                        Text(stringResource(R.string.upload_check))
+                    }
+                }
                 Row {
-                    TextButton(vm::retryFailed, enabled = !state.busy) { Text(stringResource(R.string.transfer_retry)) }
-                    TextButton(vm::dismissRetry) { Text(stringResource(R.string.close)) }
+                    if (queue.remaining.isNotEmpty()) TextButton(vm::retryFailed, enabled = !state.busy) {
+                        Text(stringResource(R.string.transfer_retry))
+                    }
+                    TextButton(vm::dismissRetry, enabled = !state.busy) { Text(stringResource(R.string.close)) }
                 }
             }
         }

@@ -378,4 +378,17 @@
     <string name="remote_no_text">电脑剪贴板中没有文本</string>
     <string name="remote_send_enter">发送并回车</string>
     <string name="remote_diagnostics">串流统计</string>
+    <string name="upload_review">有 %1$d 项上传需要核对结果。如仍无法确认，请在电脑上查看。</string>
+    <string name="upload_check">核对结果</string>
+    <string name="frame_fit">适应</string>
+    <string name="frame_zoom">裁剪铺满</string>
+    <string name="frame_fill">拉伸填充</string>
+    <string name="frame_choice">画面模式 · %1$s</string>
+    <string name="caption_small">小号字幕</string>
+    <string name="caption_medium">中号字幕</string>
+    <string name="caption_large">大号字幕</string>
+    <string name="caption_background">深色背景</string>
+    <string name="photo_save">保存</string>
+    <string name="photo_share">分享</string>
+    <string name="upload_still_pending">电脑未能确认所有上传结果。未重新发送任何文件。</string>
 </resources>

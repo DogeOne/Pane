@@ -18,6 +18,10 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 
+internal fun photoMimeType(extension: String) =
+    MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)?.takeIf { it.startsWith("image/") }
+        ?: "image/*"
+
 internal class DocumentFailure : IOException()
 
 // The daemon retains up to 256 completed upload sessions per connection. Keep the batch
@@ -53,7 +57,7 @@ internal suspend fun PaneLanApi.saveDownload(context: Context, entry: Entry, ren
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, entry.name)
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Pane/")
-            put(MediaStore.Downloads.MIME_TYPE, MimeTypeMap.getSingleton()
+            put(MediaStore.Downloads.MIME_TYPE, if (entry.isImage) photoMimeType(entry.extension) else MimeTypeMap.getSingleton()
                 .getMimeTypeFromExtension(entry.extension) ?: "application/octet-stream")
             put(MediaStore.Downloads.IS_PENDING, 1)
         }

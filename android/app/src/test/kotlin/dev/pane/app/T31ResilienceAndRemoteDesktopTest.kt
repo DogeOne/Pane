@@ -413,6 +413,10 @@ class T31ResilienceAndRemoteDesktopTest {
                     val filmstripPayloads = CopyOnWriteArrayList<String>()
                     val failChunk = java.util.concurrent.atomic.AtomicBoolean(false)
 
+                    val overviewJpeg = ByteArrayOutputStream().apply {
+                        assertTrue(Bitmap.createBitmap(192, 136, Bitmap.Config.ARGB_8888)
+                            .compress(Bitmap.CompressFormat.JPEG, 85, this))
+                    }.toByteArray().base64Url()
                     val jpegBytes = ByteArrayOutputStream().apply {
                         assertTrue(Bitmap.createBitmap(240, 136, Bitmap.Config.ARGB_8888)
                             .compress(Bitmap.CompressFormat.JPEG, 85, this))
@@ -429,13 +433,16 @@ class T31ResilienceAndRemoteDesktopTest {
                                 val reqJson = request.body!!.toByteArray().decodeToString()
                                 filmstripPayloads.add(reqJson)
                                 val parsed = Wire.parse(reqJson.toByteArray()).asJsonObject
+                                if (filmstripPayloads.size == 1) return MockResponse.Builder().code(429).build()
+                                val width = parsed["frameWidth"].asInt
+                                val jpeg = if (width == 96) overviewJpeg else jpegBytes
                                 if (parsed.has("startMs") && failChunk.get()) {
                                     return MockResponse.Builder().code(422).body("{}").build()
                                 }
                                 val start = if (parsed.has("startMs")) parsed["startMs"].asLong else 0L
                                 val end = if (parsed.has("endMs")) parsed["endMs"].asLong else durationMs
                                 val stamps = (0..3).map { start + (end - start) * it / 4 }.joinToString(",")
-                                val body = """{"fileId":"grant","fileVersion":${fileVersion().canonical},"durationMs":$durationMs,"contentType":"image/jpeg","frameWidth":120,"frameHeight":68,"cols":2,"rows":2,"timestampsMs":[$stamps],"dataBase64Url":"$jpegBytes"}"""
+                                val body = """{"fileId":"grant","fileVersion":${fileVersion().canonical},"durationMs":$durationMs,"contentType":"image/jpeg","frameWidth":$width,"frameHeight":68,"cols":2,"rows":2,"timestampsMs":[$stamps],"dataBase64Url":"$jpeg"}"""
                                 return MockResponse.Builder().body(body).build()
                             }
                             return normal.dispatch(request)
@@ -450,12 +457,14 @@ class T31ResilienceAndRemoteDesktopTest {
                     val movie = checkNotNull(vm.playback?.movie)
                     assertEquals(durationMs, movie.duration)
 
-                    // Level 1: global adaptive filmstrip omits frameCount/startMs/endMs.
+                    // A busy overview must not block a settled detail request.
                     val globalJob = vm.viewModelScope.launch { vm.loadFilmstrip(movie) }
-                    await { globalJob.isCompleted }
-                    assertNotNull(vm.sprite)
+                    await { vm.overviewAttempted }
+                    assertNull(vm.sprite)
                     val globalReq = Wire.parse(filmstripPayloads.first().toByteArray()).asJsonObject
-                    globalReq.exactly("fileId", "fileVersion")
+                    globalReq.exactly("fileId", "fileVersion", "frameWidth", "frameCount")
+                    assertEquals(96, globalReq["frameWidth"].asInt)
+                    assertEquals(24, globalReq["frameCount"].asInt)
 
                     // Level 2: request chunk for window 1 (5:00..10:00).
                     vm.requestFilmstripWindow(movie, 320_000L, debounceMs = 0L)
@@ -466,6 +475,15 @@ class T31ResilienceAndRemoteDesktopTest {
                     assertEquals(600_000L, chunkReq["endMs"].asLong)
                     assertEquals(60, chunkReq["frameCount"].asInt)
                     assertEquals(120, chunkReq["frameWidth"].asInt)
+
+                    main.idleFor(Duration.ofMillis(700))
+                    await { globalJob.isCompleted }
+                    assertNotNull(vm.sprite)
+                    val count = filmstripPayloads.size
+                    vm.requestFilmstripWindow(movie, 650_000L, debounceMs = 180L)
+                    vm.requestFilmstripWindow(movie, 320_000L)
+                    main.idleFor(Duration.ofMillis(200))
+                    assertEquals(count, filmstripPayloads.size)
 
                     // 422 on another chunk silently falls back to global sprite without disconnecting or stopping playback.
                     failChunk.set(true)
@@ -478,14 +496,14 @@ class T31ResilienceAndRemoteDesktopTest {
                     assertNotNull(vm.sprite)
                     assertEquals(1, vm.spriteChunks.size)
 
-                    // Load 5 more chunks to verify bounded LRU (max 5 chunks).
+                    // Small sheets that fit in the byte budget stay available.
                     failChunk.set(false)
                     for (idx in 2..6) {
                         vm.requestFilmstripWindow(movie, idx * 300_000L + 10_000L, debounceMs = 0L)
                         await { vm.spriteChunks.any { it.index == idx } }
                     }
-                    assertEquals(5, vm.spriteChunks.size)
-                    assertFalse(vm.spriteChunks.any { it.index == 1 })
+                    assertEquals(6, vm.spriteChunks.size)
+                    assertTrue(vm.spriteChunks.any { it.index == 1 })
 
                     // background() evicts both global sprite and windowed chunks.
                     vm.background()

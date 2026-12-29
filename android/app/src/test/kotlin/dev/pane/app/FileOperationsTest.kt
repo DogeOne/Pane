@@ -20,6 +20,9 @@ import dev.pane.app.security.DeviceIdentity
 import dev.pane.app.transport.BusinessClient
 import dev.pane.app.transport.InvalidResponse
 import dev.pane.app.ui.locate
+import dev.pane.app.ui.TemporaryOpens
+import dev.pane.app.ui.Transfer
+import dev.pane.app.transfer.TransferQueue
 import dev.pane.app.ui.saveDownload
 import dev.pane.app.ui.transferGroups
 import kotlinx.coroutines.*
@@ -118,7 +121,7 @@ class FileOperationsTest {
         assertEquals(repo.identity.id, value.string("deviceId"))
         assertEquals(op, value.string("opType"))
         assertEquals("1970-01-01T00:01:40Z", value.string("issuedAt"))
-        assertEquals(300, value["ttlSeconds"].asInt)
+        assertEquals(if (op == "upload_commit") 3600 else 300, value["ttlSeconds"].asInt)
         assertEquals(canonical.encodeToByteArray().sha256().hex(), value.string("payloadDigest"))
         val row = checkNotNull(db.state().ledger("pc", value.string("idempotencyKey")))
         assertEquals(value.string("payloadDigest"), row.payloadDigestSha256)
@@ -201,6 +204,122 @@ class FileOperationsTest {
             """{"arguments":{"collision":"keep_both","sha256":"$sha","size":"${data.size}","uploadId":"u_1"},"opType":"upload_commit","target":{"relativePath":"inbox/clip.bin","shareId":"movies"}}""")
     }
 
+    private suspend fun runBatch(queue: TransferQueue) = coroutineScope {
+        queue.start(this, { PaneLanApi(BusinessClient.connect(repo, "pc", guard) {}) }, {}, {})
+    }
+
+    @Test fun lostCommitNeverRepeatsAndStatusUsesOnlyOriginalBinding() = runBlocking {
+        uploadServer()
+        val normal = server.dispatcher
+        val status = java.util.concurrent.atomic.AtomicReference("unknown")
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.target) {
+                "/v1/files/upload/commit" -> MockResponse.Builder()
+                    .onResponseStart(mockwebserver3.SocketEffect.CloseStream(8)).build()
+                "/v1/files/upload/status" -> when (val value = status.get()) {
+                    "old" -> MockResponse.Builder().code(404).build()
+                    "conflict" -> MockResponse.Builder().code(409).body("""{"code":"idempotency_conflict"}""").build()
+                    else -> MockResponse.Builder().body("""{"state":"$value","fileId":"f","relativePath":"inbox/clip.bin"}""").build()
+                }
+                else -> normal.dispatch(request)
+            }
+        }
+        var attempts = 0
+        val queue = TransferQueue("pc", folder, Transfer("", true, count = 2)) { client, index, commit, _ ->
+            if (index == 1) {
+                if (++attempts == 1) throw IOException("before commit")
+            } else client.uploadFile(destination, { byteArrayOf(42).inputStream() }, commit)
+        }
+        runBatch(queue)
+        assertEquals(1, queue.uncertain)
+        assertEquals(listOf(destination.relativePath), queue.reviewPaths)
+        assertEquals(1, queue.failed)
+        assertEquals(listOf(1), queue.remaining)
+        runBatch(queue)
+        assertEquals(2, attempts)
+        assertEquals(3, server.requestCount)
+        take("upload/start", "transfer")
+        take("upload/chunk", "transfer")
+        val binding = take("upload/commit", "control").getAsJsonObject("binding")
+        val key = binding.string("idempotencyKey")
+        assertEquals(LedgerState.UNCERTAIN, db.state().ledger("pc", key)!!.state)
+        for (value in listOf("old", "conflict", "unknown", "uncertain", "pending", "succeeded")) {
+            status.set(value)
+            queue.checkResults(api)
+            val request = checkNotNull(server.takeRequest(3, TimeUnit.SECONDS))
+            assertEquals("POST", request.method)
+            assertEquals("/v1/files/upload/status", request.target)
+            val body = Wire.parse(request.body!!.toByteArray()).asJsonObject
+            body.exactly("idempotencyKey", "payloadDigest", "ttlSeconds")
+            for (field in body.keySet()) assertEquals(binding[field], body[field])
+            assertEquals(3600, body["ttlSeconds"].asInt)
+            assertTrue(queue.remaining.isEmpty())
+            if (value != "succeeded") assertEquals(1, queue.uncertain)
+        }
+        assertEquals(2, queue.completed)
+        assertEquals(LedgerState.SUCCEEDED, db.state().ledger("pc", key)!!.state)
+        runBatch(queue)
+        assertEquals(9, server.requestCount)
+    }
+
+    @Test fun malformedCommitRequiresCheckAndOnlyConfirmedFailureCanRetry() = runBlocking {
+        uploadServer()
+        val normal = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.target) {
+                "/v1/files/upload/commit" -> MockResponse.Builder().body("malformed").build()
+                "/v1/files/upload/status" -> MockResponse.Builder().body("""{"state":"failed"}""").build()
+                else -> normal.dispatch(request)
+            }
+        }
+        val queue = TransferQueue("pc", folder, Transfer(entry.name, true)) { client, _, commit, _ ->
+            client.uploadFile(destination, { byteArrayOf(1).inputStream() }, commit)
+        }
+        runBatch(queue)
+        assertEquals(1, queue.uncertain)
+        assertTrue(queue.remaining.isEmpty())
+        queue.checkResults(api)
+        assertEquals(1, queue.failed)
+        assertEquals(listOf(0), queue.remaining)
+        uploadServer()
+        runBatch(queue)
+        assertEquals(1, queue.completed)
+    }
+
+    @Test fun cancelledCommitKeepsBindingWhileChunkFailureIsRetryable() = runBlocking {
+        uploadServer()
+        val normal = server.dispatcher
+        val dispatched = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.target == "/v1/files/upload/commit") {
+                    dispatched.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                return normal.dispatch(request)
+            }
+        }
+        val queue = TransferQueue("pc", folder, Transfer(entry.name, true)) { client, _, commit, _ ->
+            client.uploadFile(destination, { byteArrayOf(42).inputStream() }, commit)
+        }
+        coroutineScope {
+            queue.start(this, { PaneLanApi(BusinessClient.connect(repo, "pc", guard) {}) }, {}, {})
+            withTimeout(5000) { dispatched.await() }
+            queue.stop()
+            release.countDown()
+        }
+        assertEquals(1, queue.uncertain)
+        assertTrue(queue.remaining.isEmpty())
+        dispatch { json("""{"kind":"upload_ready","uploadId":"u","verifiedBytes":"0"}""") }
+        val chunk = TransferQueue("pc", folder, Transfer(entry.name, true)) { client, _, commit, _ ->
+            client.uploadFile(destination, { byteArrayOf(1).inputStream() }, commit)
+        }
+        runBatch(chunk)
+        assertEquals(1, chunk.failed)
+        assertEquals(listOf(0), chunk.remaining)
+    }
+
     @Test fun cancellationAndChangingDocumentStopBeforeCommit() = runBlocking {
         uploadServer()
         val job = launch {
@@ -257,6 +376,43 @@ class FileOperationsTest {
             if (!finish) addProperty("dataBase64Url", part.base64Url())
             addProperty(if (finish) "wholeFileSha256" else "sha256", digest)
         }
+    }
+
+    @Test fun shareStagesOnlyVerifiedPhotoAndGrantsOneReadOnlyUri() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val temporary = TemporaryOpens(app)
+        val bytes = byteArrayOf(1, 2, 3, 4)
+        val photo = entry.copy(name = "swiped.png")
+        serveDownload(bytes, "file")
+        val bad = runCatching { temporary.stagePhoto(api, photo) { error("no renewal") } }
+        assertTrue(bad.exceptionOrNull() is DigestMismatch)
+        serveDownload(bytes)
+        val file = temporary.stagePhoto(api, photo) { error("no renewal") }
+        assertArrayEquals(bytes, file.readBytes())
+        val activity = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup()
+        try {
+            // As in TransferServiceTest, AndroidX requires Android's '/' after the
+            // canonical provider root even when the Robolectric host is Windows.
+            val androidFile = object : File(file.path) {
+                override fun getCanonicalPath() = parentFile!!.canonicalPath + "/" + name
+            }
+            temporary.share(activity.get(), androidFile)
+            assertTrue(temporary.handedOff)
+            val chooser = shadowOf(app).nextStartedActivity
+            assertEquals(android.content.Intent.ACTION_CHOOSER, chooser.action)
+            val send = checkNotNull(chooser.getParcelableExtra(android.content.Intent.EXTRA_INTENT, android.content.Intent::class.java))
+            assertEquals(android.content.Intent.ACTION_SEND, send.action)
+            assertEquals("image/png", send.type)
+            assertEquals(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION, send.flags)
+            assertEquals(1, send.clipData!!.itemCount)
+            val uri = send.clipData!!.getItemAt(0).uri
+            assertEquals("content", uri.scheme)
+            assertEquals(uri, send.getParcelableExtra(android.content.Intent.EXTRA_STREAM, Uri::class.java))
+        } finally {
+            temporary.clear().join()
+            activity.destroy()
+        }
+        assertFalse(file.exists())
     }
 
     @Test fun downloadsCheckVersionLengthsOffsetsAndEmptyFiles() = runBlocking {
