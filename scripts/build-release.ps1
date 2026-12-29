@@ -20,23 +20,44 @@ $signingVars = 'PANE_KEYSTORE_PATH','PANE_KEYSTORE_PASSWORD','PANE_KEY_ALIAS','P
 function Resolve-ToolDirectory([string[]]$Candidates, [string[]]$Files) {
     foreach ($dir in $Candidates) {
         if (!$dir) { continue }
-        $missing = $Files | Where-Object { !(Test-Path -LiteralPath "$dir\$_" -PathType Leaf) }
-        if (!$missing) { return (Resolve-Path -LiteralPath $dir).Path }
+        # Test-Path accepts dangling WinGet links on Windows PowerShell 5.1.
+        try {
+            $path = (Resolve-Path -LiteralPath $dir -ErrorAction Stop).ProviderPath
+            foreach ($file in $Files) {
+                [IO.File]::OpenRead("$path\$file").Dispose()
+            }
+        } catch { continue }
+        return $path
     }
     throw "Could not find toolchain with $Files"
 }
 
 function Get-PathDirectory([string]$Name) {
-    $tool = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($tool) { return Split-Path -Parent $tool.Source }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($tool in Get-Command $Name -All -CommandType Application -ErrorAction SilentlyContinue) {
+        $dir = Split-Path -Parent $tool.Source
+        if ($seen.Add($dir)) { $dir }
+    }
 }
 
 # In Windows PowerShell even successful commands write diagnostics to stderr.
 # Pipe both streams so we also wait for redirected Windows GUI executables.
 function Invoke-Checked([string]$Program, [string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
-    $lines = @(& $Program @Arguments 2>&1 | ForEach-Object { $_.ToString() })
-    if ($LASTEXITCODE -ne 0) {
+    # A failed launch can leave the previous command's exit code intact.
+    $global:LASTEXITCODE = $null
+    try {
+        $lines = @(& $Program @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord] -and
+                $_.Exception -isnot [System.Management.Automation.RemoteException]) {
+                throw $_
+            }
+            $_.ToString()
+        })
+    } catch {
+        throw "Failed to run $Program ($($_.Exception.Message))"
+    }
+    if ($LASTEXITCODE -isnot [int] -or $LASTEXITCODE -ne 0) {
         throw ("Failed ($LASTEXITCODE) $Program $Arguments" + [Environment]::NewLine + ($lines -join [Environment]::NewLine))
     }
     $lines
@@ -180,12 +201,28 @@ function Write-Checksums([string[]]$Names) {
     $manifest
 }
 
-$go = Resolve-ToolDirectory @($env:PANE_GO_BIN,(Get-PathDirectory 'go.exe'),'D:\Agent\Tools\go\bin') @('go.exe')
-$media = Resolve-ToolDirectory @($env:PANE_FFMPEG_BIN,(Get-PathDirectory 'ffmpeg.exe'),'D:\Agent\Tools\ffmpeg\bin') @('ffmpeg.exe','ffprobe.exe')
-$javaBin = Get-PathDirectory 'javac.exe'
-$adbBin = Get-PathDirectory 'adb.exe'
-$jdk = Resolve-ToolDirectory @($env:JAVA_HOME,$(if ($javaBin) { Split-Path $javaBin }),$defaultJdk) @('bin\java.exe','bin\javac.exe','bin\keytool.exe')
-$sdk = Resolve-ToolDirectory @($env:ANDROID_HOME,$env:ANDROID_SDK_ROOT,$(if ($adbBin) { Split-Path $adbBin }),$defaultSdk) @(
+# Emit one candidate per directory so multiple PATH matches stay in search order.
+$go = Resolve-ToolDirectory @(
+    $env:PANE_GO_BIN
+    Get-PathDirectory 'go.exe'
+    'D:\Agent\Tools\go\bin'
+) @('go.exe')
+$media = Resolve-ToolDirectory @(
+    $env:PANE_FFMPEG_BIN
+    Get-PathDirectory 'ffmpeg.exe'
+    'D:\Agent\Tools\ffmpeg\bin'
+) @('ffmpeg.exe','ffprobe.exe')
+$jdk = Resolve-ToolDirectory @(
+    $env:JAVA_HOME
+    Get-PathDirectory 'javac.exe' | Split-Path -Parent
+    $defaultJdk
+) @('bin\java.exe','bin\javac.exe','bin\keytool.exe')
+$sdk = Resolve-ToolDirectory @(
+    $env:ANDROID_HOME
+    $env:ANDROID_SDK_ROOT
+    Get-PathDirectory 'adb.exe' | Split-Path -Parent
+    $defaultSdk
+) @(
     'platforms\android-37.0\android.jar','build-tools\36.0.0\aapt2.exe','build-tools\36.0.0\apksigner.bat')
 $tools = "$sdk\build-tools\36.0.0"
 $previous = @{}
