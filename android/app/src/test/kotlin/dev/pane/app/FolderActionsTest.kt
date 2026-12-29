@@ -60,7 +60,9 @@ class FolderActionsTest {
     private val requests = CopyOnWriteArrayList<JsonObject>()
     private val resolves = CopyOnWriteArrayList<RecordedRequest>()
     private val tags = CopyOnWriteArrayList<JsonObject>()
-    @Volatile private var resolveStatus = 200
+    @Volatile private var resolveResponse = MockResponse.Builder()
+        .body("""{"shareId":"videos","relativePath":"Trips/Beach/Day1/leaf.txt"}""").build()
+    @Volatile private var searchGrant = "opaque"
     @Volatile private var collision = false
     @Volatile private var failBook = false
     @Volatile private var canWrite = true
@@ -85,8 +87,7 @@ class FolderActionsTest {
                     """[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":true,"stat":true,"preview":false,"upload":false,"download":$canWrite,"organize":$canWrite,"recycle":$canWrite}]""").build()
                 if (request.target == "/v1/files/resolve") {
                     resolves.add(request)
-                    return MockResponse.Builder().code(resolveStatus)
-                        .body("""{"shareId":"videos","relativePath":"Trips/Beach/Day1/leaf.txt"}""").build()
+                    return resolveResponse
                 }
                 if (request.target == "/v1/trash/tag") {
                     val item = Wire.parse(request.body!!.toByteArray()).asJsonObject
@@ -112,7 +113,9 @@ class FolderActionsTest {
                         val cursor = if (items.size == 3) ""","nextCursor":"next"""" else ""
                         """{"kind":"page","entries":[${items.joinToString()}]$cursor}"""
                     }
-                    "search" -> """{"kind":"page","entries":[${entry("leaf.txt", "opaque", false)}]}"""
+                    "search" -> if (fields.has("cursor"))
+                        """{"kind":"page","entries":[${entry("leaf2.txt", "second", false)}]}"""
+                    else """{"kind":"page","entries":[${entry("leaf.txt", searchGrant, false)}],"nextCursor":"next"}"""
                     "stat" -> entry("Trips", "renewed")
                     "organize" -> {
                         val reject = failBook && fields.getAsJsonObject("source").string("fileId") == "book"
@@ -314,8 +317,9 @@ class FolderActionsTest {
         vm.search("leaf")
         await()
         requests.clear()
-        for (status in listOf(409, 403)) {
-            resolveStatus = status
+        for ((status, code) in listOf(409 to "version_mismatch", 403 to "access_denied")) {
+            resolveResponse = MockResponse.Builder().code(status)
+                .body("""{"kind":"file_error","code":"$code"}""").build()
             vm.actions(vm.state.entries.single())
             await()
             assertEquals(if (status == 409) R.string.source_changed else R.string.share_denied, vm.state.message?.id)
@@ -323,6 +327,51 @@ class FolderActionsTest {
             assertNull(vm.state.selection)
             assertTrue(requests.isEmpty())
         }
+    }
+
+    @Test fun bareResolveRefusalDisconnectsWithoutScanning() {
+        vm.search("leaf")
+        await()
+        requests.clear()
+        resolveResponse = MockResponse.Builder().code(403).build()
+        vm.actions(vm.state.entries.single())
+        await()
+        assertEquals("POST", resolves.single().method)
+        assertEquals(R.string.route_refused, vm.state.message?.id)
+        assertEquals(Connection.UNVERIFIED, vm.state.connection)
+        assertFalse(vm.isConnected("pc"))
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test fun onlyFreshSearchResultsClearSelectionWhilePagingAndFolderRefreshKeepIt() {
+        vm.toggleSelected(folder)
+        val ordinary = checkNotNull(vm.state.multi)
+        vm.refreshVisible()
+        await()
+        assertSame(ordinary, vm.state.multi)
+        assertTrue(ordinary.contains(folder, vm.state.directory, search = false))
+        vm.back()
+
+        vm.search("leaf")
+        await()
+        vm.toggleSelected(vm.state.entries.single())
+        await()
+        val selected = checkNotNull(vm.state.multi)
+        vm.more()
+        await()
+        assertEquals(2, vm.state.entries.size)
+        assertSame(selected, vm.state.multi)
+        assertTrue(selected.contains(vm.state.entries.first(), vm.state.directory, search = true))
+
+        searchGrant = "renewed"
+        vm.refreshVisible()
+        await()
+        assertEquals("leaf", vm.state.query)
+        assertEquals("renewed", vm.state.entries.first().fileId)
+        assertNull(vm.state.multi)
+        vm.toggleSelected(vm.state.entries.first())
+        await()
+        assertEquals("renewed", vm.state.multi!!.items.single().entry.fileId)
     }
 
     @Test fun directoryMoveRejectsItsSubtreeAndCopyRemainsFilesOnly() {

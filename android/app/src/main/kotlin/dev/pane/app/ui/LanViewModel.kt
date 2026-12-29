@@ -1458,8 +1458,8 @@ internal class LanViewModel @JvmOverloads constructor(
         val sync = withContext(Dispatchers.IO) { repository.synced(id) }
         val mode = restore?.viewMode ?: if (state.share == folder && state.path == path) state.viewMode else preferredView
         val before = state
-        state = before.page(folder, path, Page(all, token), cursor).copy(lastSyncUtc = sync, sortBy = by,
-            sortOrder = order, viewMode = mode, query = query, busy = true,
+        state = before.page(folder, path, Page(all, token), cursor, query).copy(lastSyncUtc = sync, sortBy = by,
+            sortOrder = order, viewMode = mode, busy = true,
             pages = if (cursor == null) loaded else before.pages + loaded,
             scroll = restore?.scroll ?: if (cursor != null) before.scroll else ScrollMemory())
         folders.save(state)

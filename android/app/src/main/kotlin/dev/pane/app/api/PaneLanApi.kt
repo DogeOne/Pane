@@ -337,14 +337,10 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
             addProperty("rootPath", root.relativePath)
         }
         val reply = client.post("files/resolve", request, call)
-        when (reply.status) {
-            404 -> {
-                if ((reply.body as? JsonObject)?.get("code") == JsonPrimitive("file_id_expired"))
-                    throw MediaVersionMismatchException()
-                return@decode null
-            }
-            403 -> throw LanFailure(403, "search_denied")
-            409 -> throw MediaVersionMismatchException()
+        if (reply.status == 404) {
+            if ((reply.body as? JsonObject)?.get("code") == JsonPrimitive("file_id_expired"))
+                throw MediaVersionMismatchException()
+            return@decode null
         }
         with(reply.checked()!!.asJsonObject) {
             exactly("shareId", "relativePath")

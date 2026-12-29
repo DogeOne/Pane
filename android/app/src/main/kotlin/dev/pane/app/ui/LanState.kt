@@ -134,15 +134,17 @@ internal data class LanState(
         return copy(sas = null, busy = false, screen = Screen.COMPUTERS, message = UiMessage(R.string.paired))
     }
 
-    fun page(folder: Share, relative: String, result: Page, cursor: String?): LanState {
+    fun page(folder: Share, relative: String, result: Page, cursor: String?, query: String? = null): LanState {
         require(available && folder.browse)
         val previous = if (cursor == null) emptyList() else {
             require(share == folder && path == relative && nextCursor == cursor)
             entries
         }
+        // Replacing search results mints new grants, so old checkmarks cannot identify the new rows.
+        val replacingSearch = cursor == null && query != null
         return copy(screen = Screen.FOLDER, share = folder, path = relative, entries = previous + result.entries,
-            pages = if (cursor == null) 1 else pages + 1, query = null, searchOpen = false,
-            selection = null, multi = multi.takeIf { share == folder && path == relative }, cursorStale = false,
+            pages = if (cursor == null) 1 else pages + 1, query = query, searchOpen = false,
+            selection = null, multi = multi.takeIf { share == folder && path == relative && !replacingSearch }, cursorStale = false,
             nextCursor = result.nextCursor, scroll = if (cursor == null) ScrollMemory() else scroll,
             busy = false, message = null)
     }
