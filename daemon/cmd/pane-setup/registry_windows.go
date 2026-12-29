@@ -109,7 +109,7 @@ func (s *setup) unregister(dir string) error {
 	}
 	if command != "" {
 		args, err := windows.DecomposeCommandLine(command)
-		if err == nil && len(args) > 0 && inside(dir, args[0]) {
+		if err == nil && len(args) > 0 && directChild(dir, args[0]) {
 			if err = s.reg.deleteRun(); err != nil && !errors.Is(err, registry.ErrNotExist) {
 				return err
 			}

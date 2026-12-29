@@ -169,7 +169,7 @@ func (s *setup) shortcuts(dir string, desktop, menu, remove bool) error {
 					return nil
 				}
 				old, err := readShortcut(path)
-				if err != nil || !inside(dir, old.target) {
+				if err != nil || !directChild(dir, old.target) {
 					return nil
 				} // never replace or remove another user's link
 				if remove {

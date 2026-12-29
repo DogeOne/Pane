@@ -42,10 +42,7 @@ func inside(dir, path string) bool {
 	if !filepath.IsAbs(path) || !containsPath(dir, path) {
 		return false
 	}
-	for p := filepath.Clean(path); !strings.EqualFold(dir, p); p = filepath.Dir(p) {
-		if filepath.Dir(p) == p {
-			return false
-		}
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
 		attrs, err := windows.GetFileAttributes(wide(p))
 		if err == nil && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 			return false
@@ -53,13 +50,81 @@ func inside(dir, path string) bool {
 		if err != nil && !os.IsNotExist(err) {
 			return false
 		}
+		if strings.EqualFold(dir, p) {
+			return true
+		}
+		if filepath.Dir(p) == p {
+			return false
+		}
 	}
-	return true
 }
 
-var errDir = errors.New("choose a dedicated local application folder outside Windows")
+// Installed executables are always at the top level. A portable copy in a
+// subfolder belongs to a different installation even if its name matches.
+func directChild(dir, path string) bool {
+	dir, path = filepath.Clean(dir), filepath.Clean(path)
+	return strings.EqualFold(filepath.Dir(path), dir) && inside(dir, path)
+}
 
-func validateDir(dir string) error {
+var errDir = errors.New("choose a dedicated local application folder outside Windows and Pane's data folder")
+
+func sharedRoots(win string) []string {
+	profile, roaming := os.Getenv("USERPROFILE"), os.Getenv("APPDATA")
+	start := filepath.Join(roaming, "Microsoft", "Windows", "Start Menu")
+	roots := []string{
+		profile, os.Getenv("LOCALAPPDATA"), filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs"), roaming,
+		filepath.Join(profile, "Desktop"), filepath.Join(profile, "Documents"), filepath.Join(profile, "Downloads"),
+		start, filepath.Join(start, "Programs"), os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"),
+		os.Getenv("ProgramData"), os.Getenv("SystemDrive") + `\Users`, filepath.VolumeName(win) + `\Users`,
+	}
+	// A redirected known folder can differ from its conventional profile path.
+	for _, id := range []*windows.KNOWNFOLDERID{
+		windows.FOLDERID_Profile, windows.FOLDERID_UserProfiles, windows.FOLDERID_LocalAppData,
+		windows.FOLDERID_UserProgramFiles, windows.FOLDERID_RoamingAppData, windows.FOLDERID_Desktop,
+		windows.FOLDERID_Documents, windows.FOLDERID_Downloads, windows.FOLDERID_StartMenu,
+		windows.FOLDERID_Programs, windows.FOLDERID_ProgramFiles, windows.FOLDERID_ProgramFilesX86,
+		windows.FOLDERID_ProgramData,
+	} {
+		if path, err := windows.KnownFolderPath(id, windows.KF_FLAG_DONT_VERIFY); err == nil {
+			roots = append(roots, path)
+			if id == windows.FOLDERID_LocalAppData || id == windows.FOLDERID_StartMenu {
+				roots = append(roots, filepath.Join(path, "Programs"))
+			}
+		}
+	}
+	return roots
+}
+
+// Compare names even before creation, and file identities for short-name aliases.
+func matchesFolder(path string, info os.FileInfo, roots []string) bool {
+	for _, root := range roots {
+		if !filepath.IsAbs(root) || len(filepath.VolumeName(root)) != 2 {
+			continue
+		}
+		if strings.EqualFold(path, filepath.Clean(root)) {
+			return true
+		}
+		if info != nil {
+			if other, err := os.Stat(root); err == nil && os.SameFile(info, other) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateDir(dir string, data ...string) error {
+	roaming, err := windows.KnownFolderPath(windows.FOLDERID_RoamingAppData, windows.KF_FLAG_DONT_VERIFY)
+	if err != nil {
+		return err
+	}
+	data = append(data, filepath.Join(roaming, "Pane"), filepath.Join(os.Getenv("APPDATA"), "Pane"))
+	return validateFolder(dir, data...)
+}
+
+// Shared roots themselves are off limits. Windows and the supplied data
+// directories also exclude all descendants, including yet-to-be-created ones.
+func validateFolder(dir string, data ...string) error {
 	if !filepath.IsAbs(dir) || len(filepath.VolumeName(dir)) != 2 || !filepath.IsLocal(dir[3:]) || strings.ContainsAny(dir[2:], "\x00:*\"<>?|") {
 		return errDir
 	}
@@ -80,26 +145,28 @@ func validateDir(dir string) error {
 	if err != nil {
 		return err
 	}
+	roots := sharedRoots(win)
 	for p := dir; filepath.Dir(p) != p; p = filepath.Dir(p) {
 		if strings.EqualFold(p, win) || strings.EqualFold(p[2:], `\Windows`) {
 			return errDir
 		}
+		var fi os.FileInfo
 		attrs, err := windows.GetFileAttributes(wide(p))
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
+		if err == nil {
+			if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+				return errDir
+			}
+			fi, err = os.Stat(p)
+			if err != nil {
+				return err
+			}
+			if os.SameFile(fi, system) {
+				return errDir
+			}
+		} else if !os.IsNotExist(err) {
 			return err
 		}
-		if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-			return errDir
-		}
-		// Also reject short-name aliases for the Windows directory.
-		fi, err := os.Stat(p)
-		if err != nil {
-			return err
-		}
-		if os.SameFile(fi, system) {
+		if (p == dir && matchesFolder(p, fi, roots)) || matchesFolder(p, fi, data) {
 			return errDir
 		}
 	}
@@ -140,7 +207,7 @@ func writeFile(path string, src io.ReadCloser) (int64, error) {
 }
 
 func (s *setup) install(o options, payload []byte) error {
-	if err := validateDir(o.dir); err != nil {
+	if err := validateDir(o.dir, s.data); err != nil {
 		return err
 	}
 	dir := filepath.Clean(o.dir)
@@ -165,7 +232,7 @@ func (s *setup) install(o options, payload []byte) error {
 		if e != nil {
 			return e
 		}
-		if !upgrade || !info.Mode().IsRegular() || !inside(dir, path) {
+		if !upgrade || !info.Mode().IsRegular() || !directChild(dir, path) {
 			return fmt.Errorf("%w (%s)", errDir, name)
 		}
 	}
@@ -255,7 +322,7 @@ func removeEmpty(dir string) error {
 }
 
 func (s *setup) uninstall(o options) error {
-	if err := validateDir(o.dir); err != nil {
+	if err := validateDir(o.dir, s.data); err != nil {
 		return err
 	}
 	dir := filepath.Clean(o.dir)
@@ -266,11 +333,6 @@ func (s *setup) uninstall(o options) error {
 	}
 	if !strings.EqualFold(filepath.Clean(location), dir) {
 		return errors.New("no Pane installation in this folder")
-	}
-	if o.removeData {
-		if err = validateDir(s.data); err != nil {
-			return err
-		}
 	}
 	if err = s.stop(dir); err != nil {
 		return err
@@ -284,13 +346,16 @@ func (s *setup) uninstall(o options) error {
 			return err
 		}
 	}
+	if err = s.unregister(dir); err != nil {
+		return err
+	}
 	if o.removeData {
+		if err = validateFolder(s.data); err != nil {
+			return err
+		}
 		if err = os.RemoveAll(s.data); err != nil {
 			return err
 		}
-	}
-	if err = s.unregister(dir); err != nil {
-		return err
 	}
 	if strings.EqualFold(s.self, exe) {
 		return s.cleanup(dir)

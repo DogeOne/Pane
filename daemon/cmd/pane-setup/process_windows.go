@@ -16,6 +16,10 @@ func desktopName(name string) bool {
 	return strings.EqualFold(name, "Pane.exe") || strings.EqualFold(name, "pane-desktop.exe")
 }
 
+func installedDesktop(dir, path string) bool {
+	return desktopName(filepath.Base(path)) && directChild(dir, path)
+}
+
 func stopDesktop(dir string) error {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -65,7 +69,7 @@ func stopOne(dir string, pid uint32) error {
 		return nil
 	}
 	path := windows.UTF16ToString(buf[:n])
-	if !desktopName(filepath.Base(path)) || !inside(dir, path) {
+	if !installedDesktop(dir, path) {
 		return nil
 	}
 	user32.NewProc("EnumWindows").Call(closeWindow, uintptr(pid))

@@ -19,8 +19,17 @@ import (
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, out, diag io.Writer) int {
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(diag, err)
+		return 1
+	}
+	return runAs(self, args, out, diag, runUserSetup)
+}
+
+func runAs(self string, args []string, out, diag io.Writer, execute func(string, options, bool) error) int {
 	fs := flag.NewFlagSet("pane-setup", flag.ContinueOnError)
-	fs.SetOutput(out)
+	fs.SetOutput(diag)
 	showVersion := fs.Bool("version", false, "print build identity")
 	install := fs.Bool("install", false, "install or update Pane")
 	remove := fs.Bool("uninstall", false, "uninstall Pane")
@@ -32,16 +41,21 @@ func run(args []string, out, diag io.Writer) int {
 	isolated := fs.Bool("isolated", false, "verify extraction into a new temporary folder without shell, process or registry changes")
 	fs.Usage = func() {
 		fmt.Fprintln(out, "Usage: Pane-Setup [--install | --uninstall] [options]")
+		fs.SetOutput(out)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err == flag.ErrHelp {
 		return 0
-	} else if err != nil || fs.NArg() != 0 || (*install && *remove) || (*removeData && !*remove) {
+	} else if err != nil {
 		return 2
 	}
-	if *showVersion {
-		fmt.Fprintln(out, version.Format("pane-setup"))
-		return 0
+	if fs.NArg() != 0 {
+		fmt.Fprintln(diag, "unexpected arguments. Run Pane-Setup --help.")
+		return 2
+	}
+	if *install && *remove {
+		fmt.Fprintln(diag, "--install and --uninstall cannot be combined")
+		return 2
 	}
 	explicitDir := false
 	fs.Visit(func(f *flag.Flag) {
@@ -55,40 +69,34 @@ func run(args []string, out, diag io.Writer) int {
 	}
 
 	o := options{dir: *dir, uninstall: *remove, removeData: *removeData, desktop: !*noLinks, menu: !*noLinks, launch: !*noLaunch}
-	self, err := os.Executable()
-	if err != nil {
-		fmt.Fprintln(diag, err)
-		return 1
-	}
 	if !*install && strings.EqualFold(filepath.Base(self), uninstaller) {
 		o.uninstall = true
+		if o.dir == "" {
+			o.dir = filepath.Dir(self)
+		}
 	}
+	if o.removeData && !o.uninstall {
+		fmt.Fprintln(diag, "--remove-data requires --uninstall or Pane-Uninstall.exe")
+		return 2
+	}
+	if *showVersion {
+		fmt.Fprintln(out, version.Format("pane-setup"))
+		return 0
+	}
+	var err error
 	if *isolated {
 		if !*install || !*silent || !*noLinks || !*noLaunch || !inside(filepath.Clean(os.TempDir()), o.dir) {
 			fmt.Fprintln(diag, "isolated installs require a new temp folder, --install --silent --no-shortcuts --no-launch")
 			return 2
 		}
 		if _, err = os.Lstat(o.dir); !os.IsNotExist(err) {
+			fmt.Fprintln(diag, "--isolated requires a new temporary folder")
 			return 2
 		}
 		s := setup{self: self, reg: &memoryRegistry{}, stop: func(string) error { return nil }}
 		err = s.apply(o)
 	} else {
-		var s setup
-		s, err = userSetup(self, &o, *silent)
-		if err == nil {
-			// Defer the short-lived helper until after the completion dialog.
-			var pending string
-			s.cleanup = func(dir string) error { pending = dir; return nil }
-			if *silent {
-				err = s.apply(o)
-			} else {
-				err = inSTA(func() error { return s.dialog(o) })
-			}
-			if err == nil && pending != "" {
-				err = cleanupOnExit(pending)
-			}
-		}
+		err = execute(self, o, *silent)
 	}
 	if err != nil {
 		if !*silent && !*isolated {
@@ -100,22 +108,27 @@ func run(args []string, out, diag io.Writer) int {
 	return 0
 }
 
+func runUserSetup(self string, o options, silent bool) error {
+	s, err := userSetup(self, &o, silent)
+	if err != nil {
+		return err
+	}
+	// Defer the short-lived helper until after the completion dialog.
+	var pending string
+	s.cleanup = func(dir string) error { pending = dir; return nil }
+	if silent {
+		err = s.apply(o)
+	} else {
+		err = inSTA(func() error { return s.dialog(o) })
+	}
+	if err == nil && pending != "" {
+		return cleanupOnExit(pending)
+	}
+	return err
+}
+
 func userSetup(self string, o *options, silent bool) (setup, error) {
 	s := setup{self: self, reg: currentUser{}, stop: stopDesktop}
-	if o.uninstall && o.dir == "" {
-		if strings.EqualFold(filepath.Base(self), uninstaller) {
-			o.dir = filepath.Dir(self)
-		} else {
-			location, err := s.reg.location()
-			if err != nil {
-				return s, err
-			}
-			if location == "" {
-				return s, errors.New("Pane is not installed")
-			}
-			o.dir = location
-		}
-	}
 	if o.dir == "" {
 		// Prefer the registered folder for an in-place upgrade.
 		previous, err := s.reg.location()
@@ -124,6 +137,8 @@ func userSetup(self string, o *options, silent bool) (setup, error) {
 		}
 		if previous != "" && validateDir(previous) == nil {
 			o.dir = previous
+		} else if o.uninstall {
+			return s, errors.New("Pane is not installed in a valid location")
 		}
 	}
 	if o.dir == "" {

@@ -110,7 +110,7 @@ func (d *dialog) controlsForMode() error {
 			send.Call(d.handle(id), 0xf1, 1, 0)
 		}
 	}
-	add(idLogo, "STATIC", "", 0x103, 24, 21, 52, 52) // SS_ICON | SS_REALSIZECONTROL
+	add(idLogo, "STATIC", "", 0x43, 24, 21, 52, 52) // SS_ICON | SS_REALSIZECONTROL
 	action, title, sub := localized("Install", "安装"), localized("Install Pane", "安装 Pane"), localized("Set up Pane for your Windows account.", "为当前 Windows 账户安装 Pane。")
 	if d.o.uninstall {
 		action, title = localized("Uninstall", "卸载"), localized("Uninstall Pane", "卸载 Pane")

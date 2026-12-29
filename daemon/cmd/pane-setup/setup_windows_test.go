@@ -187,19 +187,139 @@ func TestUninstallScopesLinksRunAndData(t *testing.T) {
 	}))
 }
 
-func TestInstalledUninstallerDelegatesLastFile(t *testing.T) {
+func TestNestedDesktopIsNotOwned(t *testing.T) {
+	s, o, reg, _ := fixture(t)
+	check(t, s.install(o, payload(t, "installed")))
+	app := filepath.Join(o.dir, "Pane.exe")
+	sub := filepath.Join(o.dir, "sub")
+	check(t, os.Mkdir(sub, 0700))
+	portable := filepath.Join(sub, "Pane.exe")
+	check(t, os.WriteFile(portable, []byte("portable"), 0600))
+	if !directChild(strings.ToUpper(o.dir), app) || directChild(o.dir, portable) {
+		t.Fatal("ownership must be case-insensitive and limited to direct children")
+	}
+	// Exercise the exact stopOne decision on synthetic process image paths.
+	var stopped []string
+	s.stop = func(dir string) error {
+		for _, image := range []string{app, portable, filepath.Join(sub, "pane-desktop.exe")} {
+			if installedDesktop(dir, image) {
+				stopped = append(stopped, image)
+			}
+		}
+		return nil
+	}
+	link := filepath.Join(s.desktop, "Pane.lnk")
+	check(t, inSTA(func() error { return (shortcut{target: portable, icon: portable}).save(link) }))
+	command := `"` + portable + `" --minimized`
+	reg.run = command
+	check(t, s.uninstall(o))
+	if !slices.Equal(stopped, []string{app}) || reg.run != command || reg.values != nil {
+		t.Fatalf("stopped %v, registry %+v", stopped, reg)
+	}
+	absent(t, app)
+	absent(t, filepath.Join(s.programs, "Pane"))
+	expect(t, portable, "portable")
+	check(t, inSTA(func() error {
+		got, err := readShortcut(link)
+		if err == nil && !strings.EqualFold(got.target, portable) {
+			return fmt.Errorf("changed nested shortcut target to %q", got.target)
+		}
+		return err
+	}))
+}
+
+func TestUnregisterBeforeDataRemoval(t *testing.T) {
+	s, o, reg, _ := fixture(t)
+	o.desktop, o.menu, o.removeData = false, false, true
+	check(t, s.install(o, payload(t, "installed")))
+	reg.run = `"` + filepath.Join(o.dir, "Pane.exe") + `" --minimized`
+	locked, err := os.Open(filepath.Join(s.data, "pairing"))
+	check(t, err)
+	defer locked.Close()
+	if err = s.uninstall(o); err == nil {
+		t.Fatal("expected locked data file removal to fail")
+	}
+	if reg.run != "" || reg.values != nil {
+		t.Fatalf("data cleanup failure left registry entries: %+v", reg)
+	}
+	expect(t, locked.Name(), "paired")
+}
+
+func TestInstalledUninstallerInfersModeAndDelegatesLastFile(t *testing.T) {
 	s, o, _, _ := fixture(t)
 	o.desktop, o.menu = false, false
 	check(t, s.install(o, payload(t, "one")))
 	s.self = filepath.Join(o.dir, uninstaller)
 	called := false
 	s.cleanup = func(dir string) error { called = dir == o.dir; return nil }
-	check(t, s.uninstall(o))
+	var diag bytes.Buffer
+	code := runAs(s.self, []string{"--silent", "--remove-data"}, &bytes.Buffer{}, &diag,
+		func(self string, parsed options, silent bool) error {
+			if self != s.self || !silent || !parsed.uninstall || !parsed.removeData || parsed.dir != o.dir {
+				t.Fatalf("unexpected options: %+v", parsed)
+			}
+			return s.apply(parsed)
+		})
+	if code != 0 || diag.Len() != 0 {
+		t.Fatalf("uninstaller returned %d: %s", code, &diag)
+	}
 	if !called {
 		t.Fatal("expected deferred cleanup")
 	}
 	expect(t, s.self, "self")
 	absent(t, filepath.Join(o.dir, "Pane.exe"))
+	absent(t, s.data)
+}
+
+func TestProtectedInstallDirectories(t *testing.T) {
+	// Only validate names and file identities here. All writes use fixture paths.
+	known := func(id *windows.KNOWNFOLDERID) string {
+		t.Helper()
+		path, err := windows.KnownFolderPath(id, windows.KF_FLAG_DONT_VERIFY)
+		check(t, err)
+		return path
+	}
+	local, roaming := known(windows.FOLDERID_LocalAppData), known(windows.FOLDERID_RoamingAppData)
+	for _, dir := range []string{
+		known(windows.FOLDERID_Profile), local, filepath.Join(local, "Programs"), roaming,
+		known(windows.FOLDERID_Desktop), known(windows.FOLDERID_Documents), known(windows.FOLDERID_Downloads),
+		known(windows.FOLDERID_StartMenu), known(windows.FOLDERID_Programs),
+		known(windows.FOLDERID_ProgramFiles), known(windows.FOLDERID_ProgramFilesX86), known(windows.FOLDERID_ProgramData),
+		os.Getenv("SystemDrive") + `\Users`, filepath.Join(roaming, "Pane"), filepath.Join(roaming, "Pane", "sub"),
+	} {
+		if err := validateDir(strings.ToUpper(dir) + `\`); !errors.Is(err, errDir) {
+			t.Errorf("expected protected directory %q, got %v", dir, err)
+		}
+	}
+	check(t, validateDir(filepath.Join(local, "Programs", "Pane")))
+	check(t, validateDir(filepath.Join(t.TempDir(), "Pane")))
+
+	s, o, reg, stops := fixture(t)
+	for _, dir := range []string{s.data, filepath.Join(s.data, "sub")} {
+		o.dir = dir
+		if err := s.install(o, payload(t, "bad")); !errors.Is(err, errDir) {
+			t.Fatalf("accepted injected data path %q: %v", dir, err)
+		}
+	}
+	if reg.values != nil || *stops != 0 {
+		t.Fatal("rejected data path caused side effects")
+	}
+	absent(t, filepath.Join(s.data, "sub"))
+	expect(t, filepath.Join(s.data, "pairing"), "paired")
+
+	// Environment paths can differ from the shell's redirected known folders.
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	for _, dir := range []string{
+		os.Getenv("USERPROFILE"), os.Getenv("LOCALAPPDATA"), filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs"),
+		os.Getenv("APPDATA"), filepath.Join(os.Getenv("APPDATA"), "Pane", "new"),
+	} {
+		if err := validateDir(dir); !errors.Is(err, errDir) {
+			t.Errorf("unprotected environment path %q: %v", dir, err)
+		}
+	}
+	check(t, validateDir(filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Pane")))
 }
 
 func TestRejectedBeforeStop(t *testing.T) {
@@ -282,6 +402,11 @@ func TestNativeDialogDefaults(t *testing.T) {
 			if err := d.controlsForMode(); err != nil {
 				return err
 			}
+			// GWL_STYLE: SS_ICON | SS_REALSIZECONTROL, without SS_NOTIFY.
+			logoStyle, _, _ := user32.NewProc("GetWindowLongW").Call(d.handle(idLogo), ^uintptr(15))
+			if logoStyle&0x15f != 0x43 {
+				return fmt.Errorf("unexpected logo style %#x", logoStyle)
+			}
 			for _, dpi := range []uintptr{96, 144, 192} {
 				d.layout(dpi, 0)
 				if d.logo == 0 || d.font == 0 || d.heading == 0 {
@@ -331,6 +456,16 @@ func TestCLI(t *testing.T) {
 		}
 		if arg == "--help" && !strings.Contains(out.String(), "--uninstall") {
 			t.Fatal(out.String())
+		}
+	}
+	for _, args := range [][]string{{"--install", "--uninstall"}, {"--install", "--remove-data"}, {"--remove-data"}} {
+		var diag bytes.Buffer
+		code := runAs("Pane-Setup.exe", args, &bytes.Buffer{}, &diag, func(string, options, bool) error {
+			t.Fatal("invalid flag combination reached setup")
+			return nil
+		})
+		if code != 2 || !strings.Contains(diag.String(), args[len(args)-1]) {
+			t.Errorf("%v: exit %d, diagnostic %q", args, code, &diag)
 		}
 	}
 }
