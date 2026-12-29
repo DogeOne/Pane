@@ -1,5 +1,6 @@
 package dev.pane.app.data
 
+import android.annotation.SuppressLint
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import com.google.gson.Gson
@@ -11,6 +12,8 @@ import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.protocol.PrefsRendezvousReplayCache
 import dev.pane.app.protocol.Rendezvous
 import dev.pane.app.protocol.RendezvousEndpoint
+import dev.pane.app.protocol.RendezvousMessage
+import dev.pane.app.protocol.RendezvousReplayCapacityException
 import dev.pane.app.transport.isValidSignalUrl
 import dev.pane.app.transport.normalizeSignalUrl
 import java.time.Instant
@@ -169,7 +172,11 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
         }
     }
 
-    fun learn(id: String, info: RemoteAccessInfo) {
+    fun permits(id: String, target: RemoteTarget): Boolean =
+        target.mode != TransportPathMode.OVERLAY || prefs.getBoolean(allowOverlay(id), false) ||
+            read(id).manualTarget?.canonicalKey() == target.canonicalKey()
+
+    fun learn(id: String, info: RemoteAccessInfo) = synchronized(replayCache.lock) {
         val items = if (!info.enabled) emptyList() else buildList {
             addAll(info.endpoints)
             if (info.customEndpoint.isNotEmpty())
@@ -194,7 +201,6 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
             if (items.isEmpty()) remove(synced(id)) else putString(synced(id), gson.toJson(items))
             if (!info.enabled) {
                 remove(announced(id))
-                remove(announcedIssuedAt(id))
                 remove(syncedSignalUrl(id))
                 remove(stunServers(id))
                 remove(natType(id))
@@ -230,27 +236,35 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
         }
     }
 
+    fun applyRendezvous(message: RendezvousMessage, now: Instant, signalOrigin: String) =
+        applyRendezvous(message.hostId, message.issuedAt, message.natType, message.endpoints.orEmpty(),
+            signalOrigin = signalOrigin) { editor -> replayCache.stageAnnouncement(editor, message, now) }
+
     /**
      * Applies a verified signed endpoint_announce if its signed [issuedAt] is strictly newer than any
      * previously applied announcement for [id]. Replaces the dynamic announced set (including empty
      * withdrawal) without erasing diagnostic-synced endpoints.
      */
+    @SuppressLint("ApplySharedPref", "UseKtx")
     fun applyRendezvous(
         id: String,
         issuedAt: Instant,
         natType: String,
         endpoints: List<RendezvousEndpoint>,
-        allowOverlay: Boolean,
-        signalOrigin: String = ""
-    ): RendezvousApplyResult {
+        allowOverlay: Boolean = true,
+        signalOrigin: String = "",
+        stageNonce: (SharedPreferences.Editor) -> Boolean = { true }
+    ): RendezvousApplyResult = synchronized(replayCache.lock) {
+        val overlayPermitted = allowOverlay && prefs.getBoolean(allowOverlay(id), false)
+        val rejected = RendezvousApplyResult(applied = false, targets = emptyList())
         val previousIssued = latestAnnouncedIssuedAt(id)
         if (previousIssued != null && !issuedAt.isAfter(previousIssued)) {
-            return RendezvousApplyResult(applied = false, targets = emptyList())
+            return rejected
         }
         val parsed = endpoints.mapNotNull { ep ->
             val explicit = TransportPathMode.fromWire(ep.mode) ?: return@mapNotNull null
             if (explicit == TransportPathMode.LAN) return@mapNotNull null
-            if (!allowOverlay && explicit == TransportPathMode.OVERLAY) return@mapNotNull null
+            if (!overlayPermitted && explicit == TransportPathMode.OVERLAY) return@mapNotNull null
             val target = runCatching { RemoteTarget.parse(ep.address, explicit) }.getOrNull()
                 ?.takeIf { it.mode != TransportPathMode.LAN } ?: return@mapNotNull null
             AdvertisedRemoteEndpoint(target.authority(), target.mode.wire, target.port, "") to target
@@ -260,27 +274,32 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
         val normalizedOrigin = signalOrigin.takeIf { it.isNotEmpty() && isValidSignalUrl(it) }
             ?.let(::normalizeSignalUrl).orEmpty()
         val syncedKeys = decodeEndpoints(prefs.getString(synced(id), null))
-            .mapNotNull { it.target()?.takeIf { t -> allowOverlay || t.mode != TransportPathMode.OVERLAY }?.canonicalKey() }
+            .mapNotNull { it.target()?.takeIf { t -> overlayPermitted || t.mode != TransportPathMode.OVERLAY }?.canonicalKey() }
         val retainedKeys = (syncedKeys + parsed.map { it.second.canonicalKey() }).toSet()
 
         val previous = prefs.getString(last(id), null)
         val previousMode = TransportPathMode.fromWire(prefs.getString(mode(id), null))
         val dropLast = previous != null && previous != prefs.getString(manual(id), null) &&
             !matchesKey(previous, previousMode, retainedKeys)
-        prefs.edit(commit = true) {
-            if (parsed.isEmpty()) remove(announced(id))
-            else putString(announced(id), gson.toJson(parsed.map { it.first }))
-            putString(announcedIssuedAt(id), issuedAt.toString())
-            putString(natType(id), validNat)
-            if (normalizedOrigin.isNotEmpty()) {
-                putString(signalConnectedOrigin(id), normalizedOrigin)
-            }
+        val editor = prefs.edit()
+        try {
+            if (!stageNonce(editor)) return rejected
+        } catch (_: RendezvousReplayCapacityException) {
+            return rejected
+        }
+        val changes = buildMap<String, String?> {
+            put(announced(id), if (parsed.isEmpty()) null else gson.toJson(parsed.map { it.first }))
+            put(announcedIssuedAt(id), issuedAt.toString())
+            put(natType(id), validNat)
+            if (normalizedOrigin.isNotEmpty()) put(signalConnectedOrigin(id), normalizedOrigin)
             if (dropLast) {
-                remove(last(id))
-                remove(mode(id))
+                put(last(id), null)
+                put(mode(id), null)
             }
         }
-        return RendezvousApplyResult(applied = true, targets = parsed.map { it.second }.sortedBy { it.mode.ordinal })
+        changes.forEach { (key, value) -> editor.putString(key, value) }
+        if (!replayCache.commitStrings(editor, id, changes.keys)) return rejected
+        RendezvousApplyResult(applied = true, targets = parsed.map { it.second }.sortedBy { it.mode.ordinal })
     }
 
     fun succeeded(id: String, target: RemoteTarget, verified: TransportPathMode) {
@@ -294,8 +313,7 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
 
     /** Only removal or confirmed revocation invalidates the manual address. A route denial changes nothing. */
     fun forget(id: String) {
-        replayCache.forget(id)
-        prefs.edit(commit = true) {
+        replayCache.forget(id) {
             remove(synced(id))
             remove(announced(id))
             remove(announcedIssuedAt(id))

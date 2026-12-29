@@ -2,7 +2,6 @@ package dev.pane.app.protocol
 
 import android.annotation.SuppressLint
 import android.content.SharedPreferences
-import androidx.core.content.edit
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import dev.pane.app.lan.RemoteTarget
@@ -57,7 +56,7 @@ interface RendezvousReplayCache {
  * persists via synchronous commit() before acceptance, and fails closed at capacity.
  */
 internal class PrefsRendezvousReplayCache(private val prefs: SharedPreferences) : RendezvousReplayCache {
-    private val lock: Any = lockFor(prefs)
+    internal val lock: Any = lockFor(prefs)
 
     private fun key(hostId: String) = "rendezvous_nonces_$hostId"
 
@@ -76,43 +75,58 @@ internal class PrefsRendezvousReplayCache(private val prefs: SharedPreferences) 
         return map
     }
 
+    @SuppressLint("ApplySharedPref", "UseKtx")
     override fun recordIfFresh(
         hostId: String,
         nonce: String,
         nowEpochMs: Long,
         expiresAtEpochMs: Long
     ): Boolean = synchronized(lock) {
-        val map = loadLocked(hostId)
-        val beforeSize = map.size
-        // Prune only strictly expired entries (expiryMs <= nowMs where expiryMs is rounded UP to exact ms).
-        map.entries.removeIf { it.value <= nowEpochMs }
-        if (nonce in map) {
-            if (map.size != beforeSize) persistLocked(hostId, map)
-            return@synchronized false
-        }
-        if (map.size >= MAX_NONCES_PER_HOST) {
-            if (map.size != beforeSize) persistLocked(hostId, map)
-            throw RendezvousReplayCapacityException()
-        }
-        map[nonce] = expiresAtEpochMs
-        if (!persistLocked(hostId, map)) {
-            throw IllegalStateException("Failed to persist rendezvous replay nonce")
-        }
+        val editor = prefs.edit()
+        if (!stageNonce(editor, hostId, nonce, nowEpochMs, expiresAtEpochMs)) return@synchronized false
+        check(commitStrings(editor, hostId, emptyList())) { "Failed to persist rendezvous replay nonce" }
         true
     }
 
-    override fun forget(hostId: String) {
-        synchronized(lock) {
-            prefs.edit(commit = true) { remove(key(hostId)) }
-        }
+    // The caller holds the shared lock from the freshness check through the endpoint + ledger commit.
+    internal fun stageAnnouncement(editor: SharedPreferences.Editor, msg: RendezvousMessage, now: Instant) =
+        stageNonce(editor, msg.hostId, msg.nonce, now.toEpochMilli(), msg.replayExpiryMs())
+
+    private fun stageNonce(
+        editor: SharedPreferences.Editor, hostId: String, nonce: String, nowEpochMs: Long, expiresAtEpochMs: Long
+    ): Boolean {
+        check(Thread.holdsLock(lock))
+        val map = loadLocked(hostId)
+        map.entries.removeIf { it.value <= nowEpochMs }
+        if (nonce in map) return false
+        if (map.size >= MAX_NONCES_PER_HOST) throw RendezvousReplayCapacityException()
+        map[nonce] = expiresAtEpochMs
+        editor.putString(key(hostId), map.entries.joinToString("\n") { "${it.key}|${it.value}" })
+        return true
     }
 
+    // Android updates its in-memory map before reporting a disk failure. Restore the affected
+    // strings together so a rejected write cannot expose a target or consume its nonce on retry.
     @SuppressLint("ApplySharedPref", "UseKtx")
-    private fun persistLocked(hostId: String, map: Map<String, Long>): Boolean {
-        val editor = prefs.edit()
-        if (map.isEmpty()) editor.remove(key(hostId))
-        else editor.putString(key(hostId), map.entries.joinToString("\n") { "${it.key}|${it.value}" })
-        return editor.commit()
+    internal fun commitStrings(editor: SharedPreferences.Editor, hostId: String, keys: Collection<String>): Boolean {
+        check(Thread.holdsLock(lock))
+        val before = (keys + key(hostId)).associateWith { prefs.getString(it, null) }
+        if (editor.commit()) return true
+        if (before.any { (k, value) -> prefs.getString(k, null) != value }) {
+            val restore = prefs.edit()
+            before.forEach { (k, value) -> restore.putString(k, value) }
+            restore.apply()
+        }
+        return false
+    }
+
+    override fun forget(hostId: String) = forget(hostId) {}
+
+    @SuppressLint("ApplySharedPref", "UseKtx")
+    internal fun forget(hostId: String, clear: SharedPreferences.Editor.() -> Unit) {
+        synchronized(lock) {
+            check(prefs.edit().remove(key(hostId)).apply(clear).commit()) { "Failed to clear rendezvous state" }
+        }
     }
 
     companion object {
@@ -123,6 +137,9 @@ internal class PrefsRendezvousReplayCache(private val prefs: SharedPreferences) 
         }
     }
 }
+
+private fun RendezvousMessage.replayExpiryMs() =
+    expiresAt.plusSeconds(Rendezvous.SKEW_SECONDS).toCeilingEpochMilli()
 
 object Rendezvous {
     private const val MAX_LIFETIME_SECONDS = 120L
@@ -305,7 +322,7 @@ object Rendezvous {
             hostId = msg.hostId,
             nonce = msg.nonce,
             nowEpochMs = now.toEpochMilli(),
-            expiresAtEpochMs = msg.expiresAt.plusSeconds(SKEW_SECONDS).toCeilingEpochMilli()
+            expiresAtEpochMs = msg.replayExpiryMs()
         )
         if (!fresh) throw RendezvousReplayException()
     }

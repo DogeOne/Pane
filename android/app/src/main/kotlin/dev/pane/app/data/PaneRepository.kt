@@ -7,12 +7,14 @@ import dev.pane.app.api.RemoteAccessInfo
 import dev.pane.app.api.SharePath
 import dev.pane.app.auth.*
 import dev.pane.app.lan.Endpoint
+import dev.pane.app.lan.RemoteTarget
 import dev.pane.app.protocol.*
 import dev.pane.app.security.*
 import java.io.Closeable
 import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
 /** Process singleton. Call on an IO dispatcher. No decrypted pairing-secret cache. */
@@ -39,6 +41,21 @@ class PaneRepository internal constructor(
     @Synchronized internal fun learnRemote(host: String, client: Closeable, info: RemoteAccessInfo) {
         if (clients[host]?.contains(client) == true) remotes?.learn(host, info)
     }
+
+    // Tokens are process-local. Main can check one without waiting on a database or preference write.
+    internal class PairingGeneration
+    private val generations = ConcurrentHashMap<String, PairingGeneration>()
+    internal fun generation(host: String) = generations[host]
+    internal fun isGenerationLive(host: String, expected: PairingGeneration) = generation(host) === expected
+
+    @Synchronized internal fun hostsAndCleanRevoked() = dao.hosts().also { rows ->
+        rows.filter { it.status == HostStatus.REVOKED }.forEach { remotes?.forget(it.hostId) }
+    }
+
+    @Synchronized internal fun forgetRejected(host: String, expected: PairingGeneration) {
+        if (isGenerationLive(host, expected)) remotes?.forget(host)
+    }
+
     private val pairingClients = mutableSetOf<Closeable>()
     private val blocked = mutableSetOf<String>()
     private val revokedAt = mutableMapOf<String, Long>()
@@ -56,24 +73,31 @@ class PaneRepository internal constructor(
     }
         private set
 
+    init {
+        dao.hosts().filter { it.status == HostStatus.PAIRED }.forEach { generations[it.hostId] = PairingGeneration() }
+    }
+
     /** A revoked ID and SPKI are permanently retired by paned. This change affects every host. */
     @Synchronized fun rotateIdentity(): DeviceIdentity {
         val next = DeviceIdentity.generate()
         val sealed = next.sealedRecord()
         // Prepare the seal first. No new connections or enrollments can race this transition.
+        generations.clear()
         val open = clients.values.flatten() + pairingClients
         open.forEach { it.close() }
         clients.clear()
         pairingClients.clear()
-        transaction {
-            for (host in dao.hosts()) {
-                remotes?.forget(host.hostId)
+        val retired = transaction {
+            val rows = dao.hosts()
+            for (host in rows) {
                 dao.revoke(host.hostId)
                 cleanup(host.hostId, null)
             }
             dao.save(sealed)
+            rows
         }
         identity = next
+        retired.forEach { remotes?.forget(it.hostId) }
         return next
     }
 
@@ -103,10 +127,13 @@ class PaneRepository internal constructor(
 
     @Synchronized internal fun paired(host: String, name: String, pin: String, hint: String?, secret: ByteArray) {
         require(host.matches(deviceIdFormat) && pin.matches(pinFormat) && secret.size == 32)
-        check(dao.host(host)?.status != HostStatus.PAIRED)
+        val previous = dao.host(host)
+        check(previous?.status != HostStatus.PAIRED)
+        if (previous != null) remotes?.forget(host)
         val sealed = protector.seal(purpose(host, pin), secret)
         dao.save(PairedHostEntity(host, name, pin, sealed, protector.alias, hint, HostStatus.PAIRED, now()))
         blocked.remove(host)
+        generations[host] = PairingGeneration()
     }
 
     private fun <T> active(host: String, action: (PairedHostEntity, ByteArray) -> T): T {
@@ -134,14 +161,14 @@ class PaneRepository internal constructor(
         val hostId: String,
         val hostPin: String,
         val phone: DeviceIdentity,
-        private val startedRevision: Long,
+        val generation: PairingGeneration,
         private val onRevoke: () -> Unit
     ) : Closeable {
         @Volatile private var closed = false
         private val attached = CopyOnWriteArraySet<Closeable>()
         internal val tracker = Closeable { revokeNow() }
 
-        fun isAlive(): Boolean = !closed && repository.isLeaseAlive(hostId, phone, startedRevision)
+        fun isAlive(): Boolean = !closed && repository.isGenerationLive(hostId, generation)
 
         fun attach(resource: Closeable): AutoCloseable {
             if (!isAlive()) {
@@ -160,13 +187,13 @@ class PaneRepository internal constructor(
         /** Decrypts the pairing key on the caller (IO) thread, runs [block], and wipes the key before returning. */
         fun <T> withKey(block: (ByteArray) -> T): T? {
             if (!isAlive()) return null
-            return repository.withLeasePairingKey(hostId, phone, startedRevision, block)
+            return repository.withLeasePairingKey(hostId, generation, block)
         }
 
         /** Runs [block] serialized under PaneRepository's lock only if this pairing generation is still live. */
         fun <T> commitIfAlive(block: () -> T): T? {
             if (!isAlive()) return null
-            return repository.commitIfLeaseAlive(hostId, phone, startedRevision, block)
+            return repository.commitIfLeaseAlive(hostId, generation, block)
         }
 
         private fun revokeNow() {
@@ -190,34 +217,27 @@ class PaneRepository internal constructor(
         if (row.status != HostStatus.PAIRED || row.keyAlias != protector.alias || row.sealedPairingSecret == null) {
             return null
         }
-        val lease = SignalLease(this, host, row.hostSpkiSha256, identity, revision, onRevoke)
+        val generation = generation(host) ?: return null
+        val lease = SignalLease(this, host, row.hostSpkiSha256, identity, generation, onRevoke)
         clients.getOrPut(host) { mutableSetOf() }.add(lease.tracker)
         return lease
     }
 
-    @Synchronized private fun isLeaseAlive(host: String, phone: DeviceIdentity, startedRevision: Long): Boolean =
-        phone === identity &&
-            host !in blocked &&
-            (revokedAt[host] ?: 0L) <= startedRevision &&
-            dao.host(host)?.status == HostStatus.PAIRED
-
     @Synchronized private fun <T> withLeasePairingKey(
         host: String,
-        phone: DeviceIdentity,
-        startedRevision: Long,
+        generation: PairingGeneration,
         block: (ByteArray) -> T
     ): T? {
-        if (!isLeaseAlive(host, phone, startedRevision)) return null
+        if (!isGenerationLive(host, generation)) return null
         return runCatching { active(host) { _, key -> block(key) } }.getOrNull()
     }
 
     @Synchronized private fun <T> commitIfLeaseAlive(
         host: String,
-        phone: DeviceIdentity,
-        startedRevision: Long,
+        generation: PairingGeneration,
         block: () -> T
     ): T? {
-        if (!isLeaseAlive(host, phone, startedRevision)) return null
+        if (!isGenerationLive(host, generation)) return null
         return block()
     }
 
@@ -235,24 +255,33 @@ class PaneRepository internal constructor(
         return channels(host, epochSeconds).any { it.channelId == id }
     }
 
-    @Synchronized internal fun <T : Closeable> track(host: String, create: (String, () -> Unit) -> T): T =
-        active(host) { row, _ ->
+    @Synchronized internal fun <T : Closeable> track(
+        host: String,
+        expected: PairingGeneration? = null,
+        target: RemoteTarget? = null,
+        create: (String, () -> Unit) -> T
+    ): T {
+        if (expected != null) check(isGenerationLive(host, expected)) { "Pairing retired" }
+        if (target != null) check(remotes?.permits(host, target) != false) { "Overlay disabled" }
+        return active(host) { row, _ ->
             val set = clients.getOrPut(host) { mutableSetOf() }
             lateinit var client: T
             client = create(row.hostSpkiSha256) { synchronized(this) { set.remove(client) } }
             set.add(client)
             client
         }
+    }
 
     @Synchronized fun revoke(host: String) {
+        generations.remove(host)
         blocked.add(host)
         revokedAt[host] = ++revision
         clients.remove(host)?.toList()?.forEach { it.close() }
-        remotes?.forget(host)
         transaction {
             dao.revoke(host)
             cleanup(host, null)
         }
+        remotes?.forget(host)
     }
 
     private fun cleanup(host: String, share: String?) {

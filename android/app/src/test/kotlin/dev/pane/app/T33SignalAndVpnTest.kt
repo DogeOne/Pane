@@ -2,6 +2,8 @@
 
 package dev.pane.app
 
+import android.app.Application
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.LinkAddress
 import android.net.LinkProperties
@@ -30,6 +32,10 @@ import dev.pane.app.security.DeviceIdentity
 import dev.pane.app.transport.SignalMailboxClient
 import dev.pane.app.ui.Computer
 import dev.pane.app.ui.LanViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -53,6 +59,8 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -367,8 +375,8 @@ class T33SignalAndVpnTest {
         val pairingKey = ByteArray(32) { (it + 11).toByte() }
         val server = MockWebServer()
         val relay = MockWebServer()
-        val db = Room.inMemoryDatabaseBuilder(app, PaneDatabase::class.java).allowMainThreadQueries().build()
-        val repo = PaneRepository(db, testProtector())
+        val db = Room.inMemoryDatabaseBuilder(app, PaneDatabase::class.java).build()
+        val repo = runBlocking(Dispatchers.IO) { PaneRepository(db, testProtector()) }
         val store = ViewModelStore()
         val attempts = mutableListOf<String>()
         val signalRequests = AtomicInteger(0)
@@ -382,7 +390,7 @@ class T33SignalAndVpnTest {
 
         init {
             app.getSharedPreferences("browser", 0).edit().clear().commit()
-            repo.paired(pc.id, pc.name, host.pin, "192.168.1.50:44771", pairingKey)
+            runBlocking(Dispatchers.IO) { repo.paired(pc.id, pc.name, host.pin, "192.168.1.50:44771", pairingKey) }
             server.useHttps(serverTls(host, repo.identity))
             server.requireClientAuth()
             server.start(InetAddress.getByName("127.0.0.1"), 0)
@@ -416,12 +424,52 @@ class T33SignalAndVpnTest {
             }
         }
 
-        fun launch(network: NetworkAvailability = NetworkAvailability(lan = false, wan = true, overlay = true, handle = 2L)) {
+        val prefs get() = app.getSharedPreferences("browser", 0)
+        val endpoints get() = RemoteEndpointStore(prefs)
+        val origin get() = "http://127.0.0.1:${relay.port}"
+
+        fun trackerCount(): Int = synchronized(repo) {
+            val field = PaneRepository::class.java.getDeclaredField("clients").apply { isAccessible = true }
+            ((field.get(repo) as Map<*, *>)[pc.id] as? Set<*>)?.size ?: 0
+        }
+
+        fun announcement(
+            request: RecordedRequest,
+            issued: Instant = fixedNow,
+            targets: List<RendezvousEndpoint> = listOf(RendezvousEndpoint(freshEndpoint, "ipv6_direct")),
+            seq: Int = 1,
+            delayMs: Long = 0
+        ): MockResponse {
+            val channel = request.target.substringAfter("/channels/").substringBefore("/messages")
+            val signed = Rendezvous.signAnnounceForTest(host, pc.id, repo.identity.id, "cone", targets, issued)
+            val box = SignalBox.seal(pairingKey, channel, Wire.canonical(signed))
+            val envelope = Wire.canonical(box.toJson()).decodeToString()
+            return MockResponse.Builder().headersDelay(delayMs, TimeUnit.MILLISECONDS).body(
+                """{"messages":[{"seq":$seq,"receivedAtUtc":"$issued","expiresAtUtc":"${issued.plusSeconds(90)}","envelope":$envelope}]}"""
+            ).build()
+        }
+
+        fun connectViaSignal() {
+            launch()
+            vm.saveSignalUrl(pc.id, origin)
+            vm.connect(pc, "")
+        }
+
+        fun serveFresh() {
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = announcement(request)
+            }
+        }
+
+        fun launch(
+            network: NetworkAvailability = NetworkAvailability(lan = false, wan = true, overlay = true, handle = 2L),
+            application: Application = app
+        ) {
             store.clear()
             val factory = viewModelFactory {
                 initializer {
                     LanViewModel(
-                        app = app,
+                        app = application,
                         permission = denied,
                         openRepository = { repo },
                         networks = { network },
@@ -461,6 +509,247 @@ class T33SignalAndVpnTest {
             server.close()
             relay.close()
             db.close()
+        }
+    }
+
+    @Test fun productionRoom() = SignalFixture().use { fx ->
+        with(fx) {
+            assertThrows(IllegalStateException::class.java) { repo.hosts() }
+            serveFresh()
+            connectViaSignal()
+            await { !vm.state.busy }
+            assertEquals(listOf(freshEndpoint), attempts)
+            assertTrue(vm.state.available)
+            assertEquals(fixedNow, endpoints.latestAnnouncedIssuedAt(pc.id))
+        }
+    }
+
+    @Test fun repairAfterCommit() = SignalFixture().use { fx ->
+        with(fx) {
+            val retired = checkNotNull(repo.generation(pc.id))
+            serveFresh()
+            connectViaSignal()
+            // Do not drain Main until IO has committed and detached the lease.
+            runBlocking(Dispatchers.IO) {
+                withTimeout(5_000) {
+                    while (endpoints.latestAnnouncedIssuedAt(pc.id) == null || trackerCount() != 0) delay(5)
+                }
+                repo.revoke(pc.id)
+                repo.paired(pc.id, pc.name, host.pin, null, ByteArray(32) { 99 })
+                assertThrows(IllegalStateException::class.java) {
+                    repo.track(pc.id, retired) { _, _ -> Closeable {} }
+                }
+            }
+            assertTrue(endpoints.read(pc.id).announced.isEmpty())
+            await { !vm.state.busy }
+            assertTrue(attempts.isEmpty())
+            assertFalse(vm.state.available)
+        }
+    }
+
+    @Test fun staleOverlayPermission() = SignalFixture().use { fx ->
+        with(fx) {
+            val info = RemoteAccessInfo(enabled = true, allowOverlay = true, signalUrl = origin)
+            endpoints.learn(pc.id, info)
+            val overlay = RendezvousEndpoint("10.3.3.2:44771", "overlay_direct")
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.method == "POST") return MockResponse.Builder().code(503).build()
+                    if (request.target.contains("after=0")) {
+                        repo.track(pc.id) { _, detach -> Closeable { detach() } }.use {
+                            repo.learnRemote(pc.id, it, info.copy(allowOverlay = false))
+                        }
+                        return announcement(request, targets = listOf(overlay))
+                    }
+                    return MockResponse.Builder().body("""{"messages":[]}""").build()
+                }
+            }
+            launch()
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertFalse(endpoints.read(pc.id).allowOverlay)
+            assertEquals(fixedNow, endpoints.latestAnnouncedIssuedAt(pc.id))
+            assertTrue(endpoints.read(pc.id).announced.isEmpty())
+            assertTrue(attempts.isEmpty())
+        }
+    }
+
+    @Test fun simultaneousQueriesNewerWithdrawal() = SignalFixture().use { fx ->
+        with(fx) {
+            fixedNow = Instant.parse("2027-01-15T08:04:59.950Z")
+            val newer = Instant.parse("2027-01-15T08:05:00.100Z")
+            val current = Channels.window(pairingKey, pc.id, repo.identity.id, fixedNow.epochSecond,
+                RENDEZVOUS_EPOCH_SECONDS).single { it.bucket == fixedNow.epochSecond / RENDEZVOUS_EPOCH_SECONDS }
+            val waiting = CountDownLatch(2)
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.method == "POST") return MockResponse.Builder().code(201)
+                        .body("""{"seq":1,"expiresAtUtc":"2027-01-15T08:07:00Z"}""").build()
+                    if (request.target.contains("after=0")) return MockResponse.Builder().body("""{"messages":[]}""").build()
+                    waiting.countDown()
+                    waiting.await(2, TimeUnit.SECONDS)
+                    return if (request.target.contains(current.channelId)) announcement(request, seq = 2)
+                    else announcement(request, newer, emptyList(), seq = 2, delayMs = 250)
+                }
+            }
+            connectViaSignal()
+            await { !vm.state.busy }
+            assertEquals(0L, waiting.count)
+            assertEquals(newer, endpoints.latestAnnouncedIssuedAt(pc.id))
+            assertTrue(endpoints.read(pc.id).announced.isEmpty())
+            assertTrue(attempts.isEmpty())
+        }
+    }
+
+    @Test fun completedReplySurvivesAdjacentTimeout() = SignalFixture().use { fx ->
+        with(fx) {
+            fixedNow = Instant.parse("2027-01-15T08:04:59Z")
+            val waits = AtomicInteger()
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.method == "POST") return MockResponse.Builder().code(201)
+                        .body("""{"seq":1,"expiresAtUtc":"2027-01-15T08:07:00Z"}""").build()
+                    if (request.target.contains("after=0")) return MockResponse.Builder().body("""{"messages":[]}""").build()
+                    return if (waits.incrementAndGet() == 1) announcement(request, seq = 2)
+                    else MockResponse.Builder().headersDelay(2, TimeUnit.SECONDS).body("""{"messages":[]}""").build()
+                }
+            }
+            launch()
+            // Leave one second of the shared budget for the two waiting GETs.
+            vm.clockMs = { if (relay.requestCount >= 3) 4_200L else 0L }
+            vm.saveSignalUrl(pc.id, origin)
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertEquals(2, waits.get())
+            assertEquals(listOf(freshEndpoint), attempts)
+            assertTrue(vm.state.available)
+        }
+    }
+
+    @Test fun disabledWatermark() {
+        val prefs = app.getSharedPreferences("disabled-watermark", 0)
+        val now = Instant.parse("2027-01-15T08:02:00Z")
+        val store = RemoteEndpointStore(prefs)
+        assertTrue(store.applyRendezvous("pc", now, "cone", emptyList()).applied)
+        store.learn("pc", RemoteAccessInfo(enabled = false))
+        val reopened = RemoteEndpointStore(prefs)
+        val stale = listOf(RendezvousEndpoint("stale.example.com:44771", "ipv4_direct"))
+        assertFalse(reopened.applyRendezvous("pc", now.minusSeconds(1), "cone", stale).applied)
+        assertEquals(now, reopened.latestAnnouncedIssuedAt("pc"))
+        assertTrue(reopened.read("pc").announced.isEmpty())
+        reopened.forget("pc")
+        assertNull(store.latestAnnouncedIssuedAt("pc"))
+    }
+
+    private fun observeCommits(prefs: SharedPreferences, commit: (SharedPreferences.Editor) -> Boolean) =
+        object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor {
+                val editor = prefs.edit()
+                return object : SharedPreferences.Editor by editor {
+                    override fun remove(key: String?) = apply { editor.remove(key) }
+                    override fun commit() = commit(editor)
+                }
+            }
+        }
+
+    @Test fun failingPrefCommit() {
+        val prefs = app.getSharedPreferences("failing-commit", 0)
+        val now = Instant.parse("2027-01-15T08:02:00Z")
+        val host = DeviceIdentity.generate()
+        val signed = Rendezvous.signAnnounceForTest(host, "pc", "phone", "cone",
+            listOf(RendezvousEndpoint("fresh.example.com:44771", "ipv4_direct")), now)
+        val msg = Rendezvous.verifyAnnounceSignatureAndContent(Wire.canonical(signed), "pc", host.pin, "phone", now)
+        var commits = 0
+        val store = RemoteEndpointStore(observeCommits(prefs) { editor ->
+            when (++commits) {
+                1 -> false
+                2 -> {
+                    editor.apply() // Android can publish the in-memory changes before disk failure.
+                    false
+                }
+                else -> editor.commit()
+            }
+        })
+        val failed = store.applyRendezvous(msg, now, "")
+        assertFalse(failed.applied)
+        assertTrue(failed.targets.isEmpty())
+        assertNull(store.latestAnnouncedIssuedAt("pc"))
+        assertTrue(store.read("pc").announced.isEmpty())
+        assertFalse(store.applyRendezvous(msg, now, "").applied)
+        assertNull(store.latestAnnouncedIssuedAt("pc"))
+        assertTrue(store.read("pc").announced.isEmpty())
+        assertTrue(store.applyRendezvous(msg, now, "").applied)
+        assertEquals(3, commits)
+        assertThrows(RendezvousReplayException::class.java) { Rendezvous.recordNonce(store.replayCache, msg, now) }
+    }
+
+    @Test fun serverErrorHint() = SignalFixture().use { fx ->
+        with(fx) {
+            endpoints.learn(pc.id, RemoteAccessInfo(enabled = true, natType = "symmetric"))
+            launch()
+            vm.saveRemote(pc.id, freshEndpoint)
+            diagStatus = 500
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertEquals(1, server.requestCount)
+            assertEquals(R.string.request_failed, vm.state.message?.id)
+            assertFalse(vm.state.symmetricNatHint)
+        }
+    }
+
+    @Test fun backBeforeLeaseReturn() = SignalFixture().use { fx ->
+        with(fx) {
+            launch()
+            vm.saveSignalUrl(pc.id, origin)
+            val release = CountDownLatch(1)
+            vm.signalClientFactory = { url ->
+                release.await(5, TimeUnit.SECONDS)
+                SignalMailboxClient(url)
+            }
+            vm.connect(pc, "")
+            try {
+                runBlocking(Dispatchers.IO) {
+                    withTimeout(5_000) { while (trackerCount() == 0) delay(5) }
+                }
+                vm.back()
+            } finally {
+                release.countDown()
+            }
+            await { trackerCount() == 0 }
+            assertTrue(attempts.isEmpty())
+            assertEquals(0, relay.requestCount)
+        }
+    }
+
+    @Test fun rejectedAndRevokedCleanupCommitsOffMain() = SignalFixture().use { fx ->
+        with(fx) {
+            val threads = CopyOnWriteArrayList<Thread>()
+            val observed = observeCommits(prefs) { editor ->
+                threads.add(Thread.currentThread())
+                editor.commit()
+            }
+            val trackingApp = object : Application() {
+                init { attachBaseContext(app) }
+                override fun getSharedPreferences(name: String?, mode: Int) =
+                    if (name == "browser") observed else super.getSharedPreferences(name, mode)
+            }
+            runBlocking(Dispatchers.IO) {
+                repo.paired("other", "Other", host.pin, null, pairingKey)
+                repo.revoke("other")
+            }
+            endpoints.setManual("other", staleEndpoint)
+            launch(application = trackingApp)
+            assertTrue(threads.isNotEmpty())
+            assertEquals(RemoteAddresses(), endpoints.read("other"))
+            val before = threads.size
+            vm.saveRemote(pc.id, freshEndpoint)
+            diagStatus = 401
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertEquals(R.string.pairing_rejected, vm.state.message?.id)
+            assertTrue(threads.size > before)
+            assertEquals(RemoteAddresses(), endpoints.read(pc.id))
+            assertFalse(threads.contains(Looper.getMainLooper().thread))
         }
     }
 
@@ -906,7 +1195,7 @@ class T33SignalAndVpnTest {
 
     @Test fun signalOnlyHostAutoConnectsAfterUnlockAndRespectsTerminalSuppression() = SignalFixture().use { fx ->
         with(fx) {
-            repo.connected(pc.id) // Mark host as recently connected so afterUnlock targets it.
+            runBlocking(Dispatchers.IO) { repo.connected(pc.id) } // Mark host as recently connected so afterUnlock targets it.
             val expectedChannel = Channels.window(
                 pairingKey, pc.id, repo.identity.id, fixedNow.epochSecond, RENDEZVOUS_EPOCH_SECONDS
             ).single { it.bucket == Math.floorDiv(fixedNow.epochSecond, RENDEZVOUS_EPOCH_SECONDS) }.channelId
