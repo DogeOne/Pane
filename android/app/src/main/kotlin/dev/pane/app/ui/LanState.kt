@@ -99,6 +99,7 @@ internal data class LanState(
     val transfer: Transfer? = null,
     val collapsed: Boolean = false,
     val selection: Selection? = null,
+    val multi: FileSelection? = null,
     val opened: Selection? = null,
     val destination: Destination? = null,
     val query: String? = null,
@@ -141,13 +142,13 @@ internal data class LanState(
         }
         return copy(screen = Screen.FOLDER, share = folder, path = relative, entries = previous + result.entries,
             pages = if (cursor == null) 1 else pages + 1, query = null, searchOpen = false,
-            selection = null, cursorStale = false,
+            selection = null, multi = multi.takeIf { share == folder && path == relative }, cursorStale = false,
             nextCursor = result.nextCursor, scroll = if (cursor == null) ScrollMemory() else scroll,
             busy = false, message = null)
     }
 
     fun denied() = copy(busy = false, message = UiMessage(R.string.share_denied),
-        entries = emptyList(), nextCursor = null, selection = null, destination = null, trash = emptyList())
+        entries = emptyList(), nextCursor = null, selection = null, multi = null, destination = null, trash = emptyList())
 
     /** Keep the last sync time and a safe in-app destination, never an intent or a fallback URL. */
     fun disconnected(reason: Connection, note: UiMessage?) = LanState(

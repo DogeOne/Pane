@@ -67,8 +67,18 @@ import java.util.Date
             if (folder) {
                 Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     GlyphButton(Glyph.Back, R.string.back, click = vm::back)
-                    Box(Modifier.weight(1f)) { Breadcrumbs(state, vm) }
-                    GlyphButton(Glyph.Pip, R.string.remote_desktop, enabled = !state.busy) { remoteSheet = true }
+                    val selected = state.multi
+                    if (selected == null) {
+                        Box(Modifier.weight(1f)) { Breadcrumbs(state, vm) }
+                        TextButton(vm::beginSelection, enabled = !state.busy) { Text(stringResource(R.string.file_select)) }
+                        GlyphButton(Glyph.Pip, R.string.remote_desktop, enabled = !state.busy) { remoteSheet = true }
+                    } else {
+                        Text(stringResource(R.string.selected_count, selected.items.size), Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleMedium)
+                        TextButton(vm::selectLoaded, enabled = !state.busy && state.entries.isNotEmpty()) {
+                            Text(stringResource(R.string.select_loaded))
+                        }
+                    }
                     ConnectionBadge(state)
                 }
             } else FlowRow(Modifier.fillMaxWidth().padding(vertical = 12.dp),

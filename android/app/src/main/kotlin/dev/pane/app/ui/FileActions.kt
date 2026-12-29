@@ -123,7 +123,7 @@ import java.util.Date
     var rename by remember(item) { mutableStateOf(false) }
     var details by remember(item) { mutableStateOf(false) }
     val picker = vm.state.destination
-    if (picker != null) return FolderPicker(vm, picker, item)
+    if (picker != null) return FolderPicker(vm, picker, listOf(item))
     if (rename) return NameDialog(entry.name, vm::dismissSelection) { vm.organize(Organize.RENAME, it) }
     if (details) return ItemDetails(entry, fullPath, share, vm::dismissSelection)
     fun copy(@StringRes label: Int, value: String) {
@@ -202,12 +202,45 @@ import java.util.Date
     DropdownMenuItem(text = { Text(stringResource(label)) }, onClick = click, leadingIcon = { Icon(icon.image, null) })
 }
 
-@Composable private fun FolderPicker(vm: LanViewModel, picker: Destination, item: Selection) {
+@Composable internal fun BatchActions(vm: LanViewModel, gate: AuthGate, selected: FileSelection) {
+    val share = vm.state.share ?: return
+    val enabled = !vm.state.busy && selected.items.isNotEmpty()
+    var reviewing by remember(selected) { mutableStateOf(false) }
+    if (share.download) GlyphButton(Glyph.Download, R.string.download_file, enabled = enabled && selected.files.isNotEmpty()) {
+        vm.downloadSelected()
+    }
+    if (share.organize) GlyphButton(Glyph.Move, R.string.move_to, enabled = enabled, click = vm::pickBatchDestination)
+    if (share.organize && share.recycle) {
+        GlyphButton(Glyph.Trash, R.string.move_trash, enabled = enabled) { reviewing = true }
+        if (reviewing) AlertDialog(
+            onDismissRequest = { reviewing = false },
+            title = { Text(stringResource(R.string.move_trash)) },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 400.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item { Text(stringResource(R.string.trash_notice)) }
+                    items(selected.items) { item ->
+                        Text(item.path.shareId + "/" + item.path.relativePath, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton({
+                    reviewing = false
+                    vm.trashSelected(selected, gate)
+                }, enabled = enabled) { Text(stringResource(R.string.move_trash)) }
+            },
+            dismissButton = { TextButton({ reviewing = false }) { Text(stringResource(R.string.cancel)) } }
+        )
+    }
+    vm.state.destination?.let { FolderPicker(vm, it, selected.items) }
+}
+
+@Composable private fun FolderPicker(vm: LanViewModel, picker: Destination, sources: List<Selection>) {
     val folder = picker.folder
     val move = picker.operation == Organize.MOVE
     val enabled = !vm.state.busy
-    val same = item.path.parent == folder
-    val inside = item.containsDestination(folder)
+    val same = sources.any { it.path.parent == folder }
+    val inside = sources.any { it.containsDestination(folder) }
     AlertDialog(onDismissRequest = vm::dismissSelection,
         title = { Text(stringResource(if (move) R.string.move_to else R.string.copy_to)) },
         text = {
@@ -229,7 +262,7 @@ import java.util.Date
                         } else {
                             items(picker.children) { child ->
                                 val target = folder.child(child.name)
-                                val blocked = item.containsDestination(target)
+                                val blocked = sources.any { it.containsDestination(target) }
                                 DestinationRow(child.name, enabled && !blocked) { vm.browseDestination(target) }
                                 if (blocked) Text(stringResource(R.string.invalid_folder_move),
                                     Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
@@ -247,7 +280,9 @@ import java.util.Date
             }
         },
         confirmButton = {
-            TextButton({ vm.organize(picker.operation, item.entry.name) }, enabled = enabled && folder != null && !same && !inside) {
+            TextButton({
+                if (vm.state.multi != null) vm.moveSelected() else vm.organize(picker.operation, sources.single().entry.name)
+            }, enabled = enabled && folder != null && !same && !inside) {
                 Text(stringResource(if (move) R.string.move_here else R.string.copy_here))
             }
         },

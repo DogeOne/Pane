@@ -87,6 +87,7 @@ class FileOperationsTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                if (request.target == "/v1/files/resolve") return MockResponse.Builder().code(404).build()
                 val payload = response(envelope.getAsJsonObject("payload"))
                 val result = MockResponse.Builder()
                 if (payload.string("kind") == "file_error") {
@@ -632,6 +633,38 @@ class FileOperationsTest {
             assertEquals("clip", body.string("query"))
             assertEquals(if (index == 0) null else "256", body["cursor"]?.asString)
         }
+        assertEquals("/v1/files/resolve", server.takeRequest().target)
+        assertEquals(folder.json(), take("browse", "control")["target"])
+        assertEquals(folder.child("sub").json(), take("browse", "control")["target"])
+    }
+
+    @Test fun resolveRefusesWrongShareRootAndNameAndDoesNotScanOnExplicitGrantExpiry() = runBlocking {
+        for (bad in listOf(SharePath("other", "inbox/clip.bin"), SharePath("movies", "inbox2/clip.bin"),
+            SharePath("movies", "inbox/fake.bin"))) {
+            server.enqueue(MockResponse.Builder().body(bad.json().toString()).build())
+            assertTrue(runCatching { api.locate(folder, entry) }.exceptionOrNull() is InvalidResponse)
+        }
+        server.enqueue(MockResponse.Builder().code(404).body("""{"kind":"file_error","code":"file_id_expired"}""").build())
+        assertTrue(runCatching { api.locate(folder, entry) }.exceptionOrNull() is MediaVersionMismatchException)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test fun reviewedBatchIsBoundToAllVersionsAndEachTagCanOnlyRunOnce() {
+        val gate = AuthGate(Prompt { _, _, done -> done(true) }, { 1L }, requireUnlock = false)
+        val items = listOf(destination to version, folder.child("b") to version)
+        var token: OperationAuthToken? = null
+        gate.authorize(api.trashBatchTarget(items)) { token = it }
+        assertThrows(IllegalStateException::class.java) {
+            api.authorizeTrashBatch(listOf(items.first(), items.last().first to fileVersion(5)), gate, token!!)
+        }
+        assertThrows(IllegalStateException::class.java) { api.authorizeTrashBatch(items, gate, token!!) }
+        gate.authorize(api.trashBatchTarget(items)) { token = it }
+        val authorized = api.authorizeTrashBatch(items, gate, token!!)
+        assertThrows(IllegalStateException::class.java) { api.authorizeTrashBatch(items, gate, token!!) }
+        server.enqueue(MockResponse.Builder().code(409).build())
+        assertThrows(LanFailure::class.java) { authorized.first()() }
+        assertThrows(IllegalStateException::class.java) { authorized.first()() }
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun rawTagCallsAndReusedOrRetargetedTokensCannotBypassTheGate() {

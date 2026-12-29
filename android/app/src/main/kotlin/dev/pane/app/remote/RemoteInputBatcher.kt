@@ -19,7 +19,7 @@ sealed class RemoteInput(private val kind: String) {
             require(action in setOf("down", "up", "click", "dblclick"))
         }
     }
-    class Wheel(dy: Int, dx: Int = 0) : RemoteInput("mouse_wheel") {
+    class Wheel(dy: Int, dx: Int = 0, val point: VideoPoint? = null) : RemoteInput("mouse_wheel") {
         val dy = dy.coerceIn(wheelRange)
         val dx = dx.coerceIn(wheelRange)
     }
@@ -108,7 +108,18 @@ internal class RemoteInputBatcher {
                 wake.tryReceive()
                 val remaining = 12L - (System.nanoTime() - sentAt) / 1_000_000
                 if (remaining > 0 && pending.none { it.urgent }) withTimeoutOrNull(remaining) { wake.receive() }
-                val batch = List(minOf(pending.size, 64)) { pending.removeFirst() }
+                // T43 accepts x/y on moves and buttons only. Keep a positioned wheel's
+                // absolute move and wheel together even at the 64-event boundary.
+                val batch = buildList {
+                    while (pending.isNotEmpty() && size < 64) {
+                        val wheel = pending.first() as? RemoteInput.Wheel
+                        if (wheel?.point != null) {
+                            if (size == 63) break
+                            add(RemoteInput.Move(wheel.point))
+                        }
+                        add(pending.removeFirst())
+                    }
+                }
                 sentAt = System.nanoTime()
                 send(batch)
             }

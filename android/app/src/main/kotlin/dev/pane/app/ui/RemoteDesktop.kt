@@ -52,7 +52,10 @@ internal fun openMoonlight(context: Context) {
 @Composable internal fun RemoteDesktopSheet(vm: LanViewModel, gate: AuthGate, dismiss: () -> Unit) {
     val state = vm.state
     val context = LocalContext.current
-    LaunchedEffect(Unit) { vm.loadRemoteDesktop() }
+    LaunchedEffect(Unit) {
+        if (!state.remoteDesktopLoading && state.remoteDesktopError?.id != R.string.remote_layout_changed)
+            vm.loadRemoteDesktop()
+    }
     LaunchedEffect(state.available) { if (!state.available) dismiss() }
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(

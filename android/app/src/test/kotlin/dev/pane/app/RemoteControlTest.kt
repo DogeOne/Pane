@@ -142,6 +142,48 @@ class RemoteControlTest {
         assertTrue(relative(20f, 0f).dx > 10 * relative(2f, 0f).dx)
     }
 
+    @Test fun trackpadMotionUsesElapsedTimeAndDensityAndStaysOnScreen() = with(RemoteTouchMath) {
+        val origin = VideoPoint(.5f, .5f)
+        val one = trackpad(origin, 12f, 8f, 1f, 16, 1.6f)
+        assertEquals(one, trackpad(origin, 36f, 24f, 3f, 16, 1.6f))
+        val half = trackpad(origin, 6f, 4f, 1f, 8, 1.6f)
+        val two = trackpad(half, 6f, 4f, 1f, 8, 1.6f)
+        assertEquals(one.x, two.x, 1e-6f)
+        assertEquals(one.y, two.y, 1e-6f)
+        assertTrue(one.x > trackpad(origin, 12f, 8f, 1f, 50, 1.6f).x)
+        val corner = trackpad(origin, -99999f, 99999f, 2f, 0, 1.6f)
+        assertEquals(VideoPoint(0f, 1f), corner)
+        assertEquals(VideoPoint(1f, 0f), trackpad(corner, 99999f, -99999f, 2f, 1000, 1.6f))
+        val fit = fitRect(1600, 900, 1280, 720)
+        assertEquals(corner, normalized(videoRect(fit, follow(fit, VideoTransform(3f), corner)), 0f, 900f))
+    }
+
+    @Test fun touchAndTrackpadShareTheAimPointAndWheelCannotSplitFromItsAnchor() = runBlocking {
+        val pointer = DesktopPointer()
+        assertEquals(VideoPoint(.5f, .5f), pointer.point)
+        val point = VideoPoint(.2f, .8f)
+        pointer.position(RemoteInput.Button("left", "click", point))
+        assertEquals(point, pointer.point)
+        val moved = VideoPoint(.9f, .1f)
+        pointer.position(RemoteInput.Move(moved))
+        for (action in listOf("click", "dblclick", "down", "up")) {
+            for (button in listOf("left", "right")) {
+                assertEquals(RemoteInput.Button(button, action, moved), pointer.position(RemoteInput.Button(button, action)))
+            }
+        }
+        val queue = RemoteInputBatcher()
+        repeat(63) { queue.offer(RemoteInput.Key(67)) }
+        queue.offer(pointer.position(RemoteInput.Wheel(-120)))
+        val batches = mutableListOf<List<RemoteInput>>()
+        val job = launch { queue.sendBatches { batches.add(it) } }
+        withTimeout(1000) { while (batches.size < 2) yield() }
+        job.cancelAndJoin()
+        assertEquals(listOf(63, 2), batches.map { it.size })
+        assertEquals(RemoteInput.Move(moved), batches.last().first())
+        assertEquals("mouse_wheel", batches.last().last().json().string("kind"))
+        assertEquals(VideoPoint(.5f, .5f), DesktopPointer().point)
+    }
+
     @Test fun movesWaitForBatchButButtonsAndKeysFlushInOrderWithAtMost64Events() = runBlocking {
         val queue = RemoteInputBatcher()
         val batches = mutableListOf<List<RemoteInput>>()
@@ -488,6 +530,32 @@ class RemoteControlTest {
         assertEquals(1920L, newRequest.number("maxWidth"))
         f.vm.back()
         await { f.count("/stop") == 2 }
+    }
+
+    @Test fun displayBindingRefreshesOnTopologyConflictAndRequiresAnotherChoice() = Fixture().use { f ->
+        f.status = DESKTOP.replace("\"Main\"", "\"Main\",\"displayId\":\"display-A\"")
+        f.connect()
+        assertEquals("display-A", f.vm.state.remoteDesktop!!.monitors.first().displayId)
+        f.status = f.status.replace("display-A", "display-B")
+        f.denial = "/session" to MockResponse.Builder().code(409).body("""{"code":"monitor_changed"}""").build()
+        f.vm.startRemoteControl(f.gate, 0, RemoteQuality.BALANCED)
+        await { f.vm.state.remoteDesktop?.monitors?.firstOrNull()?.displayId == "display-B" }
+        assertEquals("display-A", f.requests.single { it.target.endsWith("/session") }.json().string("displayId"))
+        assertEquals(R.string.remote_layout_changed, f.vm.state.message?.id)
+        assertEquals(0, f.count("/stream"))
+        assertTrue(f.vm.isConnected("paired"))
+        assertEquals(1, f.prompts.size)
+        f.denial = null
+        f.start()
+        assertEquals("display-B", f.requests.last().json().string("displayId"))
+        assertEquals(2, f.prompts.size)
+    }
+
+    @Test fun blankDisplayIdIsOmittedForLegacySessions() = Fixture().use { f ->
+        f.status = DESKTOP.replace("\"Main\"", "\"Main\",\"displayId\":\"  \"")
+        f.connect()
+        f.start()
+        assertFalse(f.requests.last().json().has("displayId"))
     }
 
     @Test fun desktopUnavailableAndStreamDisabledReturnToBrowserWithoutRevokingPairing() = Fixture().use { f ->

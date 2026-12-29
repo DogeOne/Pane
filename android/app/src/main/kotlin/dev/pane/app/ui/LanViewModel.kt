@@ -73,6 +73,7 @@ internal class LanViewModel @JvmOverloads constructor(
         { peer, report -> AndroidPathMonitor(app, peer, permission, report) }
 ) : AndroidViewModel(app), ServiceConnection {
     internal var clockMs: () -> Long = SystemClock::elapsedRealtime
+    private val relayCursors = RelayCursors()
     internal var signalClientFactory: (String) -> SignalMailboxClient = { origin -> defaultSignalClient(app, origin) }
     internal var epochClock: () -> Instant = Instant::now
     // An injected LAN-only monitor supplies its own hardware network.
@@ -865,8 +866,9 @@ internal class LanViewModel @JvmOverloads constructor(
         } ?: return null
         if (channels.isEmpty() || !lease.isAlive()) return null
 
+        val cursors = relayCursors.origin(normalizeSignalUrl(signalUrl))
         // Each call shares the same deadline. A stalled sibling must not erase a completed reply.
-        suspend fun <T> call(block: (MediaCall) -> T): T? = withTimeoutOrNull(deadlineMs - clockMs()) {
+        suspend fun <T> call(channel: String, block: (MediaCall) -> T): T? = withTimeoutOrNull(deadlineMs - clockMs()) {
             try {
                 withCall { call ->
                     val registration = lease.attach(Closeable { call.cancel() })
@@ -874,6 +876,9 @@ internal class LanViewModel @JvmOverloads constructor(
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: RelayThrottled) {
+                cursors.throttle(channel, clockMs() + e.retrySeconds * 1000L)
+                null
             } catch (_: IOException) {
                 null
             }
@@ -906,32 +911,39 @@ internal class LanViewModel @JvmOverloads constructor(
         }
 
         val client = signalClientFactory(signalUrl)
+        suspend fun poll(channel: String, wait: Int = 0): List<SignalBoxEnvelope> {
+            repeat(2) { attempt ->
+                val cursor = cursors.begin(channel, clockMs()) ?: return emptyList()
+                val batch = call(channel) {
+                    client.pollBoxes(channel, cursor.after, if (attempt == 0) wait else 0, it, cursor.boot)
+                } ?: return emptyList()
+                if (cursors.received(channel, cursor, batch)) return batch.envelopes
+            }
+            return emptyList()
+        }
+
         val registration = try { lease.attach(client) } catch (_: IOException) { return null }
         try {
             val polls = coroutineScope {
                 channels.map { ch ->
-                    async { ch to call { client.pollBoxes(ch, call = it) } }
+                    async { ch to poll(ch) }
                 }.awaitAll()
             }
-            val initial = applyNewest(polls.map { (ch, batch) -> ch to batch?.envelopes.orEmpty() })
+            val initial = applyNewest(polls)
             if (initial?.targets?.isNotEmpty() == true || !lease.isAlive()) return initial
 
             val replies = coroutineScope {
-                polls.map { (ch, poll) ->
+                channels.map { ch ->
                     async {
+                        val cursor = cursors.begin(ch, clockMs()) ?: return@async ch to emptyList<SignalBoxEnvelope>()
                         val box = lease.withKey { key ->
                             val query = Rendezvous.signQuery(lease.phone, hostId, epochClock())
                             SignalBox.seal(key, ch, Wire.canonical(query))
                         } ?: return@async ch to emptyList<SignalBoxEnvelope>()
-                        val cursor = poll?.nextAfter ?: 0L
-                        val receipt = call { client.postBox(ch, box, call = it) }
-                        val after = maxOf(cursor, receipt?.seq ?: 0L)
-                        val missed = if (after > cursor + 1L) {
-                            call { client.pollBoxes(ch, after = cursor, call = it) }?.envelopes
-                        } else null
+                        val receipt = call(ch) { client.postBox(ch, box, call = it) }
+                        val missed = if (receipt != null && cursors.posted(ch, cursor, receipt)) poll(ch) else emptyList()
                         val wait = ((deadlineMs - clockMs()) / 1000L).toInt().coerceIn(1, 4)
-                        val reply = call { client.pollBoxes(ch, after = after, waitSeconds = wait, call = it) }
-                        ch to (missed.orEmpty() + reply?.envelopes.orEmpty())
+                        ch to (missed + poll(ch, wait))
                     }
                 }.awaitAll()
             }
@@ -1133,6 +1145,7 @@ internal class LanViewModel @JvmOverloads constructor(
         state = state.copy(screen = Screen.SHARES, connection = Connection.VERIFIED, diagnostics = summary,
             activeHostId = id, pathMode = mode, activeEndpoint = client.activeEndpoint?.authority() ?: target?.authority(),
             tab = HostTab.SHARES, favorites = favorites, trash = emptyList(), query = null, searchOpen = false,
+            multi = null, selection = null, destination = null,
             shares = shares.sortedWith { a, b -> WindowsNaturalComparator.compareNames(a.id, b.id) },
             lastSyncUtc = sync, share = null, path = "", entries = emptyList(), nextCursor = null,
             scroll = if (state.screen == Screen.SHARES) state.scroll else ScrollMemory(),
@@ -1162,7 +1175,9 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
-    fun loadRemoteDesktop() {
+    fun loadRemoteDesktop() = refreshDesktop(layoutChanged = false)
+
+    private fun refreshDesktop(layoutChanged: Boolean) {
         val client = api ?: return
         if (!state.available || state.screen == Screen.REMOTE_DESKTOP) return
         remoteDesktopJob?.cancel()
@@ -1171,7 +1186,9 @@ internal class LanViewModel @JvmOverloads constructor(
             try {
                 val desktop = client.remoteDesktop()
                 if (api === client && state.available) {
-                    state = state.copy(remoteDesktop = desktop, remoteDesktopLoading = false, remoteDesktopError = null)
+                    val notice = if (layoutChanged) UiMessage(R.string.remote_layout_changed) else null
+                    state = state.copy(remoteDesktop = desktop, remoteDesktopLoading = false,
+                        remoteDesktopError = notice, message = notice ?: state.message)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1204,7 +1221,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 current.computers.any { it.id == id && !it.revoked } &&
                 current.screen == before.screen && current.tab == before.tab && current.share == before.share &&
                 current.path == before.path && current.query == before.query && current.destination == null &&
-                current.selection == before.selection
+                current.selection == before.selection && current.multi === before.multi
         }
         if (valid()) gate.authorize(target) { token -> if (valid()) complete(token) }
     }
@@ -1243,7 +1260,8 @@ internal class LanViewModel @JvmOverloads constructor(
             (desktop.monitors.isEmpty() && monitorIndex != 0) ||
             (desktop.monitors.isNotEmpty() && desktop.monitors.none { it.index == monitorIndex })) return
 
-        val target = client.remoteTarget(monitorIndex, quality)
+        val displayId = desktop.monitors.firstOrNull { it.index == monitorIndex }?.displayId
+        val target = client.remoteTarget(monitorIndex, quality, displayId)
         authorize(gate, client, target) { token ->
             if (state.remoteDesktop !== desktop || state.remoteDesktopLoading || state.remoteSession !== current) return@authorize
             if (token == null) {
@@ -1263,13 +1281,19 @@ internal class LanViewModel @JvmOverloads constructor(
                 // A PC allows only one live session. Finish the old stop before creating its replacement.
                 if (previous != null) withContext(NonCancellable) { previous.join() }
                 ensureActive()
-                controller.run(monitorIndex, quality, gate, token, onSession = { session ->
+                controller.run(monitorIndex, quality, gate, token, displayId, onSession = { session ->
                     if (remoteController === controller) state = state.copy(
                         remoteSession = session,
                         remoteDesktop = state.remoteDesktop?.copy(allowInput = session.allowInput, allowClipboard = session.allowClipboard)
                     )
                 }, failed = { error ->
                     if (remoteController === controller) {
+                        if (error is LanFailure && error.code == "monitor_changed") {
+                            leaveRemoteControl()
+                            state = state.copy(remoteDesktop = null)
+                            refreshDesktop(layoutChanged = true)
+                            return@run
+                        }
                         leaveRemoteControl(remoteError(error, R.string.remote_ended))
                         if (error is HostKeyChangedException || error is LanFailure &&
                             (error.status == 401 || error.status == 403 && !error.denied)) {
@@ -1394,6 +1418,7 @@ internal class LanViewModel @JvmOverloads constructor(
         resumeLocation = null
         if (!folder.browse) return note(UiMessage(R.string.share_denied))
         if (cursor == null) {
+            state = state.copy(multi = null, destination = null)
             val snapshot = folders.visit(FolderKey(folder.id, path))
             val search = startSearch && folder.search
             if (snapshot != null && !snapshot.invalidated) {
@@ -1447,7 +1472,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun search(text: String) {
         val folder = state.share ?: return
-        if (!folder.search || text.isBlank() || state.busy) return
+        if (!folder.search || text.isBlank() || state.busy || state.multi != null) return
         run { fetchFolder(it, folder, state.path, null, state.sortBy, state.sortOrder, text.trim()) }
     }
 
@@ -1500,7 +1525,135 @@ internal class LanViewModel @JvmOverloads constructor(
         else run { loadShares(checkNotNull(api), it) }
     }
 
+    private fun canSelect() = state.available && !state.busy && foreground && state.screen == Screen.FOLDER &&
+        state.share?.browse == true && state.selection == null && state.destination == null
+
+    fun beginSelection() {
+        if (canSelect() && state.multi == null) state = state.copy(multi = FileSelection(), message = null)
+    }
+
+    fun toggleSelected(entry: Entry) {
+        if (!canSelect() || entry !in state.entries) return
+        val selected = state.multi ?: FileSelection()
+        fun toggle(path: SharePath) {
+            state = state.copy(multi = selected.toggle(Selection(entry, path)), message = null)
+        }
+        if (state.query == null) toggle(state.directory.child(entry.name))
+        else run { toggle(checkNotNull(api).locate(state.directory, entry)) }
+    }
+
+    fun selectLoaded() {
+        val selected = state.multi ?: return
+        if (!canSelect()) return
+        val root = state.directory
+        val entries = state.entries
+        if (state.query == null) {
+            state = state.copy(multi = selected.plus(entries.map { Selection(it, root.child(it.name)) }))
+        } else run {
+            val client = checkNotNull(api)
+            val loaded = entries.map { Selection(it, client.locate(root, it)) }
+            state = state.copy(multi = selected.plus(loaded))
+        }
+    }
+
+    private fun currentBatch(): FileSelection? {
+        val share = state.share ?: return null
+        if (state.busy || !foreground || !state.available || state.screen != Screen.FOLDER ||
+            share !in state.shares || !share.browse) return null
+        return state.multi?.takeIf { selected ->
+            selected.items.isNotEmpty() && selected.items.all { it.path.shareId == share.id }
+        }
+    }
+
+    fun downloadSelected() {
+        val files = currentBatch()?.files ?: return
+        if (files.isEmpty() || state.share?.download != true || !canTransfer()) return
+        state = state.copy(multi = null)
+        saveFiles(files)
+    }
+
+    fun pickBatchDestination() {
+        if (currentBatch() != null && state.share?.organize == true)
+            state = state.copy(destination = Destination(Organize.MOVE), message = null)
+    }
+
+    fun moveSelected() {
+        val selected = currentBatch() ?: return
+        val parent = state.destination?.folder ?: return
+        val share = state.share ?: return
+        if (!share.organize || !selected.canMoveTo(state, parent)) return
+        selected.moveError(parent)?.let { return note(it) }
+        val client = api ?: return
+        val id = host ?: return
+        run { repo ->
+            // Include files and all later pages, which the folder picker does not display.
+            if (client.hasCollision(parent, selected.items)) return@run note(UiMessage(R.string.batch_collision))
+            folders.invalidate(parent)
+            executeBatch(repo, selected) { _, source ->
+                val target = parent.child(source.entry.name)
+                FileGrant(source.entry) { client.freshFile(source, share.stat) }.withId { fileId ->
+                    withContext(Dispatchers.IO) { client.organize(Organize.MOVE, target, sourceId = fileId) }
+                }
+                if (source.entry.directory) folders.forgetTree(target)
+                withContext(Dispatchers.IO) {
+                    repo.relocateFavorite(id, source.path, target, source.entry.directory)
+                }
+            }
+        }
+    }
+
+    fun trashSelected(reviewed: FileSelection, gate: AuthGate) {
+        val client = api ?: return
+        val share = state.share ?: return
+        if (currentBatch() !== reviewed || !share.recycle || !share.organize || state.destination != null) return
+        val items = reviewed.items.map { it.path to it.entry.version }
+        val listing = state.entries
+        authorize(gate, client, client.trashBatchTarget(items)) { token ->
+            if (currentBatch() !== reviewed || state.entries !== listing) return@authorize
+            if (token == null) return@authorize note(UiMessage(R.string.trash_auth_failed))
+            val tags = try {
+                client.authorizeTrashBatch(items, gate, token)
+            } catch (_: IllegalStateException) {
+                return@authorize note(UiMessage(R.string.trash_auth_failed))
+            }
+            run { repo ->
+                executeBatch(repo, reviewed) { index, _ ->
+                    val tagged = withContext(Dispatchers.IO) { tags[index]() }
+                    state = state.copy(trash = listOf(tagged) + state.trash.filterNot { it.id == tagged.id })
+                }
+            }
+        }
+    }
+
+    private suspend fun executeBatch(repo: PaneRepository, selected: FileSelection,
+                                     apply: suspend (Int, Selection) -> Unit) {
+        state = state.copy(multi = null, destination = null)
+        var succeeded = 0
+        var uncertain = 0
+        selected.items.forEachIndexed { index, source ->
+            currentCoroutineContext().ensureActive()
+            folders.invalidate(source.path.parent)
+            if (source.entry.directory) folders.forgetTree(source.path)
+            try {
+                apply(index, source)
+                succeeded++
+            } catch (e: MutationFailure) {
+                if (e.uncertain) uncertain++
+            } catch (e: LanFailure) {
+                // Only an item-level rejection may be skipped. Pairing and route failures abort.
+                if (e.status == 401 || e.status == 403 && !e.denied) throw e
+            } catch (_: MediaVersionMismatchException) {
+                // The snapshot no longer identifies this item. Do not substitute a new version.
+            }
+        }
+        val result = BatchResult(succeeded, selected.items.size - succeeded - uncertain, uncertain)
+        reloadFavorites(repo)
+        reloadFolder(repo)
+        note(UiMessage(R.string.batch_result, batch = result))
+    }
+
     fun actions(entry: Entry) {
+        if (state.multi != null) return toggleSelected(entry)
         if (!state.available || state.busy || entry !in state.entries) return
         if (state.query == null) state = state.copy(selection = Selection(entry, state.directory.child(entry.name)))
         else run {
@@ -1538,7 +1691,7 @@ internal class LanViewModel @JvmOverloads constructor(
             return
         }
         if (state.shares.none { it.id == path.shareId && it.organize && it.browse }) return
-        if (state.selection?.containsDestination(path) == true)
+        if (state.selection?.containsDestination(path) == true || state.multi?.items?.any { it.containsDestination(path) } == true)
             return note(UiMessage(R.string.invalid_folder_move))
         val cursor = if (more) picker.cursor ?: return else null
         run {
@@ -1624,18 +1777,22 @@ internal class LanViewModel @JvmOverloads constructor(
     fun download(item: Selection) {
         if (state.selection != item || state.share?.download != true || item.entry.directory || !canTransfer()) return
         dismissSelection()
-        saveFile(item)
+        saveFiles(listOf(item))
     }
 
     fun savePhoto(item: Selection) {
         if (state.photoSelection(item.entry) != item || state.busy || !canTransfer()) return
-        saveFile(item)
+        saveFiles(listOf(item))
     }
 
-    private fun saveFile(item: Selection) {
-        val initial = Transfer(item.entry.name, false, size = item.entry.version.size)
+    private fun saveFiles(items: List<Selection>) {
+        fun file(index: Int) = Transfer(items[index].entry.name, false, size = items[index].entry.version.size,
+            index = index + 1, count = items.size)
         val canStat = state.share?.stat == true
-        transfer(initial) { client, _, _, progress ->
+        transfer(file(0)) { client, index, _, progress ->
+            val initial = file(index)
+            val item = items[index]
+            progress(initial)
             // Finish retires the reader's grant. Never give it the browser's grant.
             suspend fun fresh() = client.freshFile(item, canStat)
             client.saveDownload(app, fresh(), ::fresh) { done, size ->
@@ -1993,6 +2150,7 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun choose(entry: Entry) {
+        if (state.multi != null) return toggleSelected(entry)
         val share = state.share ?: return
         if (!foreground || !state.available || state.busy || entry !in state.entries) return
         if (!entry.kind.opensDirectly) return actions(entry)
@@ -2163,6 +2321,10 @@ internal class LanViewModel @JvmOverloads constructor(
         if (state.busy && state.screen != Screen.PAIR) {
             action?.cancel()
             state = state.copy(busy = false)
+        }
+        if (state.screen == Screen.FOLDER && state.multi != null) {
+            state = state.copy(multi = null, destination = null, message = null)
+            return
         }
         when (state.screen) {
             Screen.PLAYER -> playback?.finish()

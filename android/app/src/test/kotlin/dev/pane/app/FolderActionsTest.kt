@@ -58,6 +58,12 @@ class FolderActionsTest {
     private val server = MockWebServer()
     private lateinit var vm: LanViewModel
     private val requests = CopyOnWriteArrayList<JsonObject>()
+    private val resolves = CopyOnWriteArrayList<RecordedRequest>()
+    private val tags = CopyOnWriteArrayList<JsonObject>()
+    @Volatile private var resolveStatus = 200
+    @Volatile private var collision = false
+    @Volatile private var failBook = false
+    @Volatile private var canWrite = true
     private val source = SharePath("videos", "Trips")
     private val version = fileVersion()
     private val folder get() = vm.state.entries.single { it.name == "Trips" }
@@ -76,7 +82,20 @@ class FolderActionsTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 if (request.target == "/v1/shares") return MockResponse.Builder().body(
-                    """[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":true,"stat":true,"preview":false,"upload":false,"download":false,"organize":true,"recycle":true}]""").build()
+                    """[{"kind":"permissions","shareId":"videos","overlapPolicy":"strictest_wins","browse":true,"search":true,"stat":true,"preview":false,"upload":false,"download":$canWrite,"organize":$canWrite,"recycle":$canWrite}]""").build()
+                if (request.target == "/v1/files/resolve") {
+                    resolves.add(request)
+                    return MockResponse.Builder().code(resolveStatus)
+                        .body("""{"shareId":"videos","relativePath":"Trips/Beach/Day1/leaf.txt"}""").build()
+                }
+                if (request.target == "/v1/trash/tag") {
+                    val item = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                    tags.add(item)
+                    if (item.string("relativePath") == "book.txt") return MockResponse.Builder().code(409).build()
+                    return MockResponse.Builder().body("""{"id":"tag","shareId":"videos","relativePath":"Trips",
+                        "name":"Trips","isDirectory":true,"fileVersion":${version.canonical},
+                        "taggedByDevice":"me","taggedAt":"2026-12-01T10:00:00Z"}""").build()
+                }
                 if (!request.target.startsWith("/v1/files/")) return standard.dispatch(request)
                 val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
                 val fields = envelope.getAsJsonObject("payload")
@@ -84,16 +103,21 @@ class FolderActionsTest {
                 val body = when (fields.string("kind")) {
                     "browse" -> {
                         val items = when (fields.getAsJsonObject("target").string("relativePath")) {
-                            "" -> listOf(entry("Trips", "old", expires = "2020-01-01T00:00:00Z"),
+                            "Trips2" -> if (collision) listOf(entry("BOOK.txt", "duplicate", false)) else emptyList()
+                            "" -> if (fields.has("cursor")) listOf(entry("more.txt", "more", false)) else listOf(entry("Trips", "old", expires = "2020-01-01T00:00:00Z"),
                                 entry("Trips2", "sibling"), entry("book.txt", "book", false))
                             "Trips" -> listOf(entry("Beach", "child"))
                             else -> emptyList()
                         }
-                        """{"kind":"page","entries":[${items.joinToString()}]}"""
+                        val cursor = if (items.size == 3) ""","nextCursor":"next"""" else ""
+                        """{"kind":"page","entries":[${items.joinToString()}]$cursor}"""
                     }
-                    "search" -> """{"kind":"page","entries":[]}"""
+                    "search" -> """{"kind":"page","entries":[${entry("leaf.txt", "opaque", false)}]}"""
                     "stat" -> entry("Trips", "renewed")
-                    "organize" -> """{"kind":"record","binding":${fields["binding"]},"state":"succeeded"}"""
+                    "organize" -> {
+                        val reject = failBook && fields.getAsJsonObject("source").string("fileId") == "book"
+                        """{"kind":"record","binding":${fields["binding"]},"state":"${if (reject) "failed" else "succeeded"}"}"""
+                    }
                     else -> error("Unexpected explorer request")
                 }
                 envelope.add("payload", Wire.parse(body.toByteArray()))
@@ -136,6 +160,169 @@ class FolderActionsTest {
         store.clear()
         server.close()
         db.close()
+    }
+
+    @Test fun selectionSurvivesGrantChangesViewPagingSortingAndBackClearsFirst() {
+        vm.toggleSelected(folder)
+        val selected = vm.state.multi!!
+        assertTrue(selected.contains(folder.copy(fileId = "new"), vm.state.directory, false))
+        assertFalse(selected.contains(folder.copy(directory = false), vm.state.directory, false))
+        assertFalse(selected.contains(folder.copy(version = fileVersion(55)), vm.state.directory, false))
+        assertFalse(selected.contains(folder, SharePath("other"), false))
+        vm.toggleView()
+        vm.more()
+        await()
+        assertSame(selected, vm.state.multi)
+        vm.selectLoaded()
+        assertEquals(4, vm.state.multi!!.items.size)
+        vm.sort(SortBy.SIZE, SortOrder.DESC)
+        await()
+        assertEquals(4, vm.state.multi!!.items.size)
+        vm.choose(folder)
+        assertEquals(3, vm.state.multi!!.items.size)
+        val directory = vm.state.directory
+        vm.back()
+        assertNull(vm.state.multi)
+        assertEquals(directory, vm.state.directory)
+        vm.beginSelection()
+        vm.selectLoaded()
+        assertNull(vm.state.disconnected(Connection.OFFLINE, null).multi)
+        vm.open(vm.state.share!!, "Trips")
+        await()
+        assertNull(vm.state.multi)
+    }
+
+    @Test fun selectionCannotElevateReadOnlySharePermissions() {
+        canWrite = false
+        vm.showShares()
+        vm.refresh()
+        await()
+        vm.open(vm.state.shares.single())
+        await()
+        vm.beginSelection()
+        vm.selectLoaded()
+        val reviewed = vm.state.multi!!
+        vm.downloadSelected()
+        assertNull(vm.state.transfer)
+        vm.pickBatchDestination()
+        assertNull(vm.state.destination)
+        vm.trashSelected(reviewed, AuthGate(Prompt { _, _, _ -> fail("Unexpected prompt") },
+            { 0L }, requireUnlock = false))
+        assertTrue(tags.isEmpty())
+        assertSame(reviewed, vm.state.multi)
+    }
+
+    @Test fun searchSelectionsKeepDistinctExactPathsAndRejectCollidingNames() {
+        val a = Selection(folder, source)
+        val b = Selection(folder.copy(fileId = "different", name = "trips"), SharePath("videos", "other/trips"))
+        val both = FileSelection().plus(listOf(a, b))
+        assertEquals(listOf(a, b), both.items)
+        assertEquals(R.string.batch_collision, both.moveError(SharePath("videos", "target"))?.id)
+        assertEquals(listOf(b), both.toggle(a).items)
+    }
+
+    @Test fun batchDownloadQueuesOnlyFilesAndRetainsIndependentRetryIndices() {
+        vm.beginSelection()
+        vm.selectLoaded()
+        vm.more()
+        await()
+        vm.selectLoaded()
+        vm.downloadSelected()
+        assertNull(vm.state.multi)
+        assertEquals(2, vm.state.transfer?.count)
+        assertEquals(false, vm.state.transfer?.upload)
+        await { vm.state.transfer == null }
+        // The fixture returns a mismatched stat for both files. Neither can be published.
+        assertEquals(2, vm.retry?.failed)
+        assertEquals(listOf(0, 1), vm.retry?.remaining)
+        assertEquals(listOf("book.txt", "more.txt"), requests.filter { it.string("kind") == "stat" }
+            .map { it.getAsJsonObject("target").string("relativePath") })
+    }
+
+    @Test fun batchMoveChecksDescendantsAndFileCollisionsThenSettlesSeparateReceipts() {
+        vm.toggleSelected(folder)
+        vm.toggleSelected(vm.state.entries.single { !it.directory })
+        vm.pickBatchDestination()
+        vm.browseDestination(source.child("Beach"))
+        assertEquals(R.string.invalid_folder_move, vm.state.message?.id)
+        assertNull(vm.state.destination?.folder)
+        collision = true
+        vm.browseDestination(SharePath("videos", "Trips2"))
+        await()
+        vm.moveSelected()
+        await()
+        assertEquals(R.string.batch_collision, vm.state.message?.id)
+        assertTrue(requests.none { it.string("kind") == "organize" })
+        collision = false
+        failBook = true
+        vm.moveSelected()
+        await()
+        val moves = requests.filter { it.string("kind") == "organize" }
+        val keys = moves.map { it.getAsJsonObject("binding").string("idempotencyKey") }
+        assertEquals(2, keys.distinct().size)
+        assertEquals(listOf("SUCCEEDED", "FAILED"), keys.map { db.state().ledger("pc", it)!!.state.toString() })
+        assertEquals(BatchResult(1, 1, 0), vm.state.message?.batch)
+        assertNull(vm.state.multi)
+        assertEquals("browse", requests.last().string("kind"))
+        assertEquals("", requests.last().getAsJsonObject("target").string("relativePath"))
+    }
+
+    @Test fun reviewedTrashNeedsOneFreshStrongPromptAndCountsEachExactTag() {
+        vm.toggleSelected(folder)
+        vm.toggleSelected(vm.state.entries.single { !it.directory })
+        val reviewed = vm.state.multi!!
+        val prompts = mutableListOf<dev.pane.app.auth.Policy>()
+        var approve = false
+        val gate = AuthGate(Prompt { _, policy, done -> prompts += policy; done(approve) },
+            { 0L }, requireUnlock = false)
+        vm.trashSelected(reviewed, gate)
+        assertTrue(tags.isEmpty())
+        assertEquals(R.string.trash_auth_failed, vm.state.message?.id)
+        approve = true
+        vm.toggleSelected(folder)
+        vm.trashSelected(reviewed, gate)
+        assertEquals(1, prompts.size)
+        vm.toggleSelected(folder)
+        vm.trashSelected(vm.state.multi!!, gate)
+        await()
+        assertEquals(List(2) { dev.pane.app.auth.Policy.STRONG }, prompts)
+        assertEquals(listOf("book.txt", "Trips"), tags.map { it.string("relativePath") })
+        assertTrue(tags.all { it["fileVersion"] == version.json() && it.string("shareId") == "videos" })
+        assertEquals(BatchResult(1, 1, 0), vm.state.message?.batch)
+        assertTrue(vm.state.available)
+        assertNull(vm.state.multi)
+    }
+
+    @Test fun directDeepSearchUsesExactUnenvelopedGrantAndNoDirectoryScan() {
+        vm.open(vm.state.share!!, "Trips")
+        await()
+        vm.search("leaf")
+        await()
+        requests.clear()
+        vm.actions(vm.state.entries.single())
+        await()
+        val call = resolves.single()
+        assertEquals("POST", call.method)
+        assertEquals("/v1/files/resolve", call.target)
+        val expected = Wire.parse("""{"shareId":"videos","rootPath":"Trips","fileId":"opaque","fileVersion":${version.canonical}}""".toByteArray())
+        assertEquals(expected, Wire.parse(call.body!!.toByteArray()))
+        assertEquals(SharePath("videos", "Trips/Beach/Day1/leaf.txt"), vm.state.selection!!.path)
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test fun deniedOrStaleSearchDoesNotScanOrDisconnect() {
+        vm.search("leaf")
+        await()
+        requests.clear()
+        for (status in listOf(409, 403)) {
+            resolveStatus = status
+            vm.actions(vm.state.entries.single())
+            await()
+            assertEquals(if (status == 409) R.string.source_changed else R.string.share_denied, vm.state.message?.id)
+            assertTrue(vm.isConnected("pc"))
+            assertNull(vm.state.selection)
+            assertTrue(requests.isEmpty())
+        }
     }
 
     @Test fun directoryMoveRejectsItsSubtreeAndCopyRemainsFilesOnly() {

@@ -400,4 +400,10 @@
     <string name="photo_save">Save</string>
     <string name="photo_share">Share</string>
     <string name="upload_still_pending">The PC could not confirm all uploads. No files were sent again.</string>
+    <string name="remote_layout_changed">Display layout changed. The monitor list was refreshed. Choose a monitor again.</string>
+    <string name="file_select">Select</string>
+    <string name="select_loaded">Select loaded</string>
+    <string name="selected_count">Selected %1$d</string>
+    <string name="batch_collision">A name already exists in this folder or appears twice in the selection. Choose another folder or change the selection.</string>
+    <string name="batch_result">Succeeded %1$d · Failed %2$d · Unconfirmed %3$d</string>
 </resources>

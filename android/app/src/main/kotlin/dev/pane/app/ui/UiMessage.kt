@@ -9,9 +9,14 @@ import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathState
 
 /** Keep unresolved resources in retained state so banners follow configuration changes. */
-internal data class UiMessage(@param:StringRes @get:StringRes val id: Int, val httpStatus: Int? = null) {
+internal data class UiMessage(@param:StringRes @get:StringRes val id: Int, val httpStatus: Int? = null,
+                              val batch: BatchResult? = null) {
     fun resolve(context: Context): String =
-        if (httpStatus == null) context.getString(id) else context.getString(id, httpStatus)
+        when {
+            batch != null -> context.getString(id, batch.succeeded, batch.failed, batch.uncertain)
+            httpStatus != null -> context.getString(id, httpStatus)
+            else -> context.getString(id)
+        }
 }
 
 @get:StringRes
