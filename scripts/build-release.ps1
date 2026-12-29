@@ -154,33 +154,126 @@ function Test-ReleaseApk([string]$Apk, [bool]$Signed) {
     Write-Host "PASS release manifest dev.pane.app $Version target 37"
 }
 
+# Ask the Windows loader to decode the icon and locate the resources.
+if (!('PaneReleaseResources' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PaneReleaseResources {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr LoadLibraryEx(string file, IntPtr reserved, uint flags);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+    [DllImport("kernel32.dll")]
+    static extern bool FreeLibrary(IntPtr module);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr LoadImage(IntPtr module, IntPtr name, uint type, int w, int h, uint flags);
+    [DllImport("user32.dll")]
+    static extern bool DestroyIcon(IntPtr icon);
+    public static void Check(string path) {
+        IntPtr module = LoadLibraryEx(path, IntPtr.Zero, 2);
+        if (module == IntPtr.Zero) throw new Exception("Cannot load " + path);
+        try {
+            foreach (int type in new int[] {14, 16, 24})
+                if (FindResource(module, (IntPtr)1, (IntPtr)type) == IntPtr.Zero)
+                    throw new Exception("Missing PE resource " + type + " in " + path);
+            foreach (int size in new int[] {32, 256}) {
+                IntPtr icon = LoadImage(module, (IntPtr)1, 1, size, size, 0);
+                if (icon == IntPtr.Zero) throw new Exception("Cannot load icon from " + path);
+                DestroyIcon(icon);
+            }
+        } finally { FreeLibrary(module); }
+    }
+}
+'@
+}
+
+function Test-WindowsBinary([string]$Exe, [string]$Name, [string]$Description, [string]$Original, [bool]$Gui) {
+    if ($Gui) {
+        $bytes = [IO.File]::ReadAllBytes($Exe)
+        $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+        if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) { throw "Expected Windows GUI subsystem 2 in $Exe" }
+    }
+    [PaneReleaseResources]::Check($Exe)
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe)
+    $numeric = ([version]($Version.Split('-')[0])).ToString(3) + '.0'
+    if ($info.ProductName -cne 'Pane' -or $info.ProductVersion -cne $Version -or $info.FileVersion -cne $numeric -or
+        $info.FileDescription -cne $Description -or $info.OriginalFilename -cne $Original -or $info.InternalName -cne $Name) {
+        throw "Unexpected VS_VERSIONINFO in $Exe ($info)"
+    }
+    $identity = Invoke-Checked $Exe @('--version')
+    if ($identity -cne "$Name $Version ($shortSha)") { throw "Unexpected version from $Name ($identity)" }
+    $help = Invoke-Checked $Exe @('--help')
+    if ($Name -eq 'pane-setup' -and !($help -match '--uninstall')) { throw 'Missing setup help' }
+    Write-Host "PASS $identity PE resources, --version and --help"
+}
+
+function Test-SetupPayload {
+    # TestReleaseInstall uses t.TempDir, a memory registry and a fake stopper.
+    $saved = @{}
+    foreach ($key in 'TEMP','TMP','GOTMPDIR','PANE_TEST_SETUP','PANE_TEST_IDENTITY') {
+        $saved[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
+    }
+    try {
+        $env:TEMP = $env:TMP = $env:GOTMPDIR = $stage
+        $env:PANE_TEST_SETUP = "$stage\$setupName"
+        $env:PANE_TEST_IDENTITY = "pane-desktop $Version ($shortSha)"
+        $log = Invoke-Checked "$go\go.exe" @('test','-mod=readonly','-count=1','-v','-run','^TestReleaseInstall$','./cmd/pane-setup')
+        if (!($log -cmatch '^--- PASS: TestReleaseInstall ')) { throw 'Missing isolated setup test' }
+        Write-Host "PASS isolated silent installation and $env:PANE_TEST_IDENTITY"
+    } finally {
+        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') }
+    }
+}
+
 function Build-Binaries {
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'
     $flags = "-s -w -X pane/daemon/internal/version.Version=$Version -X pane/daemon/internal/version.Commit=$shortSha"
     $buildArgs = @('build','-mod=readonly','-trimpath','-buildvcs=false')
+    $originals = @{}
     Push-Location "$root\daemon"
     try {
-        foreach ($name in 'pane-desktop','paned','panectl','pane-signal') {
-            $exe = "$windows\$name.exe"
-            $ld = $flags
-            if ($name -eq 'pane-desktop') { $ld += ' -H=windowsgui' }
-            Invoke-Checked "$go\go.exe" ($buildArgs + @("-ldflags=$ld",'-o',$exe,"./cmd/$name"))
-            if ($name -eq 'pane-desktop') {
-                $bytes = [IO.File]::ReadAllBytes($exe)
-                $pe = [BitConverter]::ToInt32($bytes, 0x3C)
-                if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) { throw 'Expected Windows GUI subsystem 2' }
+        foreach ($spec in @(
+            'pane-desktop|Pane Desktop|Pane.exe',
+            'paned|Pane Daemon|paned.exe',
+            'panectl|Pane CLI|panectl.exe',
+            'pane-signal|Pane Signal Relay|pane-signal.exe',
+            'pane-setup|Pane Setup|Pane-Setup.exe'
+        )) {
+            $name,$description,$original = $spec.Split('|')
+            if ($Version -cne '1.1.0') {
+                $object = "$root\daemon\cmd\$name\resource_windows_amd64.syso"
+                $originals[$object] = [IO.File]::ReadAllBytes($object)
+                Invoke-Checked "$go\go.exe" @('run','-mod=readonly','./cmd/pane-resgen','-version',$Version,
+                    '-out',$object,'-ico','internal/desktop/pane.ico','-desc',$description,'-internal',$name,'-original',$original)
             }
-            $identity = Invoke-Checked $exe @('--version')
-            if ($identity -cne "$name $Version ($shortSha)") { throw "Unexpected version from $name ($identity)" }
-            Invoke-Checked $exe @('--help') | Out-Null
-            Write-Host "PASS $identity --version and --help"
+            $exe = "$windows\$original"
+            $ld = $flags
+            $gui = $name -in 'pane-desktop','pane-setup'
+            if ($gui) { $ld += ' -H=windowsgui' }
+            $argsForBuild = $buildArgs
+            if ($name -eq 'pane-setup') {
+                Copy-Item -LiteralPath "$root\README.md","$root\README_ZH.md","$root\docs\p6\SIGNALING-SELF-HOST.md" -Destination $windows
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                [IO.Compression.ZipFile]::CreateFromDirectory($windows, "$stage\$zipName")
+                # Go resolves go:embed via the overlay. Nothing is ever written
+                # to cmd/pane-setup/payload.zip, even if compilation fails.
+                $overlay = @{ Replace = @{ "$root\daemon\cmd\pane-setup\payload.zip" = "$stage\$zipName" } }
+                [IO.File]::WriteAllText("$stage\overlay.json", ($overlay | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+                $argsForBuild += @('-tags','pane_release_setup',"-overlay=$stage\overlay.json")
+                $exe = "$stage\$setupName"
+            }
+            Invoke-Checked "$go\go.exe" ($argsForBuild + @("-ldflags=$ld",'-o',$exe,"./cmd/$name"))
+            Test-WindowsBinary $exe $name $description $original $gui
         }
+        Test-SetupPayload
         $env:GOOS = 'linux'
         Invoke-Checked "$go\go.exe" ($buildArgs + @("-ldflags=$flags",'-o',"$stage\$linuxName",'./cmd/pane-signal'))
     } finally {
         $env:GOOS = 'windows'
         Pop-Location
+        foreach ($object in $originals.Keys) { [IO.File]::WriteAllBytes($object, $originals[$object]) }
     }
 }
 
@@ -237,6 +330,7 @@ foreach ($name in $signingVars + @('PATH','GOFLAGS','GOOS','GOARCH','CGO_ENABLED
 }
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('pane-' + [Guid]::NewGuid().ToString('N'))
 $windows = "$stage\windows"
+$setupName = "Pane-Setup-v$Version-windows-amd64.exe"
 $zipName = "pane-windows-amd64-v$Version.zip"
 $linuxName = "pane-signal-linux-amd64-v$Version"
 New-Item -ItemType Directory -Path $stage | Out-Null
@@ -265,16 +359,12 @@ try {
     }
     [IO.Directory]::CreateDirectory($windows) | Out-Null
     Build-Binaries
-    Copy-Item -LiteralPath "$root\README.md","$root\README_ZH.md","$root\docs\p6\SIGNALING-SELF-HOST.md" -Destination $windows
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::CreateFromDirectory($windows, "$stage\$zipName")
-
     Invoke-Android @('assembleRelease',"-PpaneReleaseVersion=$Version")
     $suffix = if ($signed) { '' } else { '-unsigned' }
     $apkName = "pane-v$Version-release$suffix.apk"
     Copy-Item -LiteralPath "$root\android\app\build\outputs\apk\release\app-release$suffix.apk" -Destination "$stage\$apkName"
     Test-ReleaseApk "$stage\$apkName" $signed
-    $artifacts = @($zipName,$linuxName,$apkName)
+    $artifacts = @($setupName,$zipName,$linuxName,$apkName)
     Write-Checksums $artifacts
 
     [IO.Directory]::CreateDirectory($OutputDir) | Out-Null

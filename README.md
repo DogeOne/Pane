@@ -1,5 +1,5 @@
 <p align="center">
-  <strong>English</strong> · <a href="README_ZH.md">简体中文</a> · <a href="docs/README.md">Docs</a> · <a href="docs/p1/MANUAL-DEVICE-CHECKLIST.md">Device checklist</a> · <a href="docs/p0/SUMMARY.md">P0 results</a>
+  <strong>English</strong> · <a href="README_ZH.md">简体中文</a> · <a href="docs/README.md">Docs</a> · <a href="https://github.com/DogeOne/Pane/releases">Download</a>
 </p>
 
 <p align="center">
@@ -24,13 +24,24 @@
 - **Video.** Seek with a two-level adaptive filmstrip centered on the current frame. Long titles scroll in a marquee. Switch audio tracks, select WebVTT captions or use PGS subtitle burn-in.
 - **Stay connected.** Windows shares mDNS port 5353 with other responders and refreshes advertisements after DHCP changes. Android automatically recovers stale IPs via mDNS, lets you edit LAN settings on each computer card and reconnects when you return from the background. Windows tray autostart (`--minimized`) is off by default.
 - **Away from home.** Opt in to direct WAN over public IPv6, public IPv4 with DDNS, or a Tailscale/WireGuard overlay. LAN and direct WAN can coexist with proxies and VPNs when a physical route is available. Pairing stays LAN-only and both paths use pinned TLS 1.3 mutual authentication.
-- **Changing addresses.** The optional [P6.5 self-hosted `pane-signal` mailbox](docs/p6/SIGNALING-SELF-HOST.md) enables A1 encrypted dynamic rendezvous. This zero-knowledge relay holds short-lived ciphertext and can see connection metadata. Files and media travel directly between paired devices.
+- **Changing addresses.** The optional [self-hosted `pane-signal` mailbox](docs/p6/SIGNALING-SELF-HOST.md) enables A1 encrypted dynamic rendezvous. This zero-knowledge relay holds short-lived ciphertext and can see connection metadata. Files and media travel directly between paired devices.
 - **Native remote desktop (opt-in).** Enable remote control on the PC (strictly off by default, with separate input/clipboard toggles and one-click emergency stop in the desktop app, tray and `panectl remote-control`). Windows captures physical monitors via DXGI `ddagrab` (automatic `gdigrab` fallback) and streams low-latency H.264 (`h264_nvenc` / `libx264`) over pinned TLS 1.3 mTLS; Android decodes with hardware `MediaCodec` behind strong biometric confirmation, with Touch and Trackpad modes, pinch-to-zoom, sticky hotkeys, monitor/quality switching and two-way clipboard sync. The Moonlight shortcut for Sunshine hosts stays available right alongside it.
 - **Optional controls.** App Lock and Screenshot protection are separate Android settings, both off by default.
 
 ## Quick start
 
-**1 · Build both ends**
+### Download
+
+Choose your files on [GitHub Releases](https://github.com/DogeOne/Pane/releases).
+
+- **Windows installer** · Run `Pane-Setup-v1.1.0-windows-amd64.exe` for one-click setup with the Pane icon, optional desktop and Start Menu shortcuts, and removal from Windows Settings.
+- **Windows portable** · Extract `pane-windows-amd64-v1.1.0.zip` and open `Pane.exe`.
+- **Android** · Install `pane-v1.1.0-release.apk` on your phone.
+- **Linux relay** · Use `pane-signal-linux-amd64-v1.1.0` only if you [host signaling yourself](docs/p6/SIGNALING-SELF-HOST.md).
+
+For media playback, run `winget install Gyan.FFmpeg` or put `ffmpeg.exe` and `ffprobe.exe` in `ffmpeg\bin` under the Pane folder. If you downloaded the apps, skip to step 2.
+
+**1 · Build from source (optional)**
 
 Run Windows PowerShell 5.1 from the repository root. The reference setup uses Go 1.27.5, FFmpeg and FFprobe 9.1, JDK 17 and Android SDK 37 (Build Tools 36.0.0). For a first checkout, run the development checks with network access to populate the dependency caches.
 
@@ -42,11 +53,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
-The development script writes the Windows tools and `pane-debug.apk` to `build/`. The release script runs Go vet and tests, Android unit tests and lint, then packages four versioned Windows programs, the Linux amd64 relay and an R8-minified APK. Find these outputs in `build/release/` or set `-OutputDir`.
+The development script writes the Windows tools and `pane-debug.apk` to `build/`. The release script runs Go vet and tests, Android unit tests and lint, then packages the Windows installer, four versioned Windows programs, the Linux amd64 relay and an R8-minified APK. Find these outputs in `build/release/` or set `-OutputDir`.
 
 | Release file | Use |
 | --- | --- |
-| `pane-windows-amd64-v1.1.0.zip` | Extract to a permanent folder. Run the desktop app there, or use the CLI. |
+| `Pane-Setup-v1.1.0-windows-amd64.exe` | Install for the current user with optional shortcuts, updates and uninstall. |
+| `pane-windows-amd64-v1.1.0.zip` | Extract to a permanent folder. Run `Pane.exe` there, or use the CLI. |
 | `pane-v1.1.0-release.apk` | Install on Android. Updates require the same signing key. |
 | `pane-signal-linux-amd64-v1.1.0` | Optional Linux relay. Follow the [self-hosting guide](docs/p6/SIGNALING-SELF-HOST.md). |
 | `SHA256SUMS.txt` | Check each file with `Get-FileHash`. The manifest includes sizes, tool versions and the Git commit. |
@@ -61,7 +73,7 @@ The release builder accepts `PANE_GO_BIN`, `PANE_FFMPEG_BIN`, `JAVA_HOME` and `A
 
 Connect both devices to the same private LAN. You do not need to disable Clash / browser system proxies on Windows, nor everyday phone VPNs or Android Private DNS.
 
-1. Double-click `.\build\pane-desktop.exe` (if FFmpeg is not on `PATH`, pass `--ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'` or place `ffmpeg.exe` and `ffprobe.exe` beside `pane-desktop.exe` or under `build\ffmpeg\bin\`).
+1. Open Pane from Start or run the portable `Pane.exe`. For a development build, run `.\build\pane-desktop.exe`.
 2. In the bilingual desktop panel, click **Add share** to pick a folder with the native Windows dialog and select its permissions (for video playback, grant browse, stat and preview).
 3. Click **Generate pairing QR** (automatically filters out virtual/VPN adapters and embeds the physical LAN IP). On Android, open Pane → **Pair a computer** → **Scan QR code** → **Verify invitation**.
 4. Compare **all six digits** on both screens and click **Approve** on the PC only when they match. Closing the window minimizes Pane to the system tray without interrupting playback.
@@ -87,7 +99,7 @@ Android also supports mDNS discovery (**Find computers**) and manual numeric IP 
 > Discovery grants no access; keep invitations private and revoke devices anytime from Pane Desktop or `panectl revoke DEVICE_ID`. On Android 17 (API 37), general discovery and manual IP require `ACCESS_LOCAL_NETWORK`, while the system picker grants access only to the selected service.
 
 > [!WARNING]
-> Overlapping shares use the strictest permissions. Moving an item to Trash from Android only writes a soft-trash tag without touching the file on disk; physical removal into the Windows Recycle Bin happens only after local confirmation in `pane-desktop.exe` (Trash tab) or `panectl trash`, with no permanent-delete fallback. Legacy `files/recycle` remains `recycle_unavailable`.
+> Overlapping shares use the strictest permissions. Moving an item to Trash from Android only writes a soft-trash tag without touching the file on disk; physical removal into the Windows Recycle Bin happens only after local confirmation in Pane (Trash tab) or `panectl trash`, with no permanent-delete fallback. Legacy `files/recycle` remains `recycle_unavailable`.
 
 <br>
 
@@ -145,15 +157,7 @@ Use `.\build\` for the packaged programs. Run the last command from `daemon/` wi
 
 ## Documentation
 
-| Topic | Guides and evidence |
+| Topic | Guides |
 | --- | --- |
-| Start here | [Index](docs/README.md) · [Windows](daemon/README.md) · [Android](android/README.md) · [Roadmap](TASKS.md) |
-| Trial | [P0 gate](docs/p0/SUMMARY.md) · [P1 LAN](docs/p1/07-offline-lan.md) · [Device checklist](docs/p1/MANUAL-DEVICE-CHECKLIST.md) |
+| Start here | [Index](docs/README.md) · [Windows](daemon/README.md) · [Android](android/README.md) |
 | Protocol | [Wire rules and schemas](shared/protocol/README.md) · [Go ↔ Kotlin vectors](shared/vectors/v1-interop.json) |
-| Setup and trust | [01 Dependencies](docs/p0/01-build-and-deps.md) · [02 Pairing](docs/p0/02-pairing-and-revocation.md) · [03 Direct paths](docs/p0/03-direct-and-clash.md) |
-| Media and files | [04 Concurrency](docs/p0/04-playback-and-concurrency.md) · [05 Transcoding](docs/p0/05-transcode-and-seek.md) · [06 File boundaries](docs/p0/06-file-boundary-and-recycle.md) |
-| Desktop and recovery | [08 Receipts](docs/p0/08-idempotency-and-recovery.md) · [09 Notifications](docs/p0/09-notifications.md) · [10 Power](docs/p0/10-lid-and-login.md) |
-
-## Device testing
-
-The illustrations show the intended flow. Use the [device checklist](docs/p1/MANUAL-DEVICE-CHECKLIST.md) to check camera pairing, network changes, hardware decoding and background playback on your devices.

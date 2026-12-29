@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="docs/README.md">文档索引</a> · <a href="docs/p1/MANUAL-DEVICE-CHECKLIST.md">真机测试清单</a> · <a href="docs/p0/SUMMARY.md">P0 验证汇总</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="docs/README.md">文档索引</a> · <a href="https://github.com/DogeOne/Pane/releases">下载</a>
 </p>
 
 <p align="center">
@@ -24,13 +24,24 @@
 - **视频播放。** 两级自适应胶片条始终将当前帧居中，长标题以跑马灯滚动显示。支持切换多音轨、WebVTT 软字幕和 PGS 字幕烧录。
 - **自动恢复连接。** Windows 可与其他 mDNS 服务共用 5353 端口，DHCP 地址变化后自动刷新广播。安卓端通过 mDNS 自动修复失效的 IP，可在每张电脑卡片上编辑局域网地址，从后台返回时自动重连。Windows 登录后自动启动至托盘（`--minimized`）默认关闭。
 - **外网直连。** 可按需启用公网 IPv6、公网 IPv4 与 DDNS，或 Tailscale / WireGuard 私有组网。有可用物理直连路径时，局域网和公网直连均可与代理、VPN 共存。配对仅限局域网，两种连接均使用固定公钥的 TLS 1.3 双向认证。
-- **动态地址。** 可选的 [P6.5 自托管 `pane-signal` 零知识信令服务](docs/p6/SIGNALING-SELF-HOST.md)通过 A1 加密动态会合，让已配对设备在公网地址变化后重新找到对方。服务端仅短暂保留密文，可见连接元数据。文件与音视频仍由两端直传。
+- **动态地址。** 可选的 [自托管 `pane-signal` 零知识信令服务](docs/p6/SIGNALING-SELF-HOST.md)通过 A1 加密动态会合，让已配对设备在公网地址变化后重新找到对方。服务端仅短暂保留密文，可见连接元数据。文件与音视频仍由两端直传。
 - **原生低延迟远程桌面（默认关闭）。** 在电脑端手动开启后（含独立的键鼠/剪贴板细粒度开关，以及桌面端、托盘和 `panectl remote-control` 一键急停），Windows 通过 DXGI `ddagrab`（自动回退 `gdigrab`）与 `h264_nvenc` / `libx264` 经双向 TLS 1.3 直推低延迟 H.264 画面；安卓端经强生物识别验证后以 `MediaCodec` 硬件解码，支持直点 / 触控板双模式、双指缩放平移、粘滞快捷键条、多显示器与画质切换及双向剪贴板同步，同时保留 Moonlight / Sunshine 快捷入口。
 - **独立安全选项。** 安卓端的应用锁（App Lock）和截屏保护可分别开启，默认均关闭。
 
 ## 快速开始
 
-**1 · 构建电脑端和手机端**
+### 下载安装
+
+在 [GitHub Releases](https://github.com/DogeOne/Pane/releases) 选择所需文件。
+
+- **Windows 安装版** · 运行 `Pane-Setup-v1.1.0-windows-amd64.exe` 一键安装，带 Pane 图标，可创建桌面和开始菜单快捷方式，支持从 Windows 设置卸载。
+- **Windows 便携版** · 解压 `pane-windows-amd64-v1.1.0.zip`，双击 `Pane.exe`。
+- **安卓客户端** · 在手机上安装 `pane-v1.1.0-release.apk`。
+- **Linux 信令服务** · 仅[自托管信令](docs/p6/SIGNALING-SELF-HOST.md)时需要 `pane-signal-linux-amd64-v1.1.0`。
+
+如需播放媒体，请运行 `winget install Gyan.FFmpeg`，或将 `ffmpeg.exe` 和 `ffprobe.exe` 放入 Pane 安装目录下的 `ffmpeg\bin`。已下载安装的用户可直接跳到第 2 步。
+
+**1 · 从源码构建（可选）**
 
 在仓库根目录打开 Windows PowerShell 5.1。参考环境为 Go 1.27.5、FFmpeg 与 FFprobe 9.1、JDK 17 和 Android SDK 37（Build Tools 36.0.0）。首次构建请联网运行开发验证，缓存依赖。
 
@@ -42,11 +53,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
-开发验证会在 `build/` 下生成 Windows 程序和 `pane-debug.apk`。发布脚本先执行 Go vet、Go 测试、Android 单元测试和 lint，再打包四个带版本信息的 Windows 程序、Linux amd64 信令服务和经 R8 精简的 APK。产物默认位于 `build/release/`，可用 `-OutputDir` 指定其他目录。
+开发验证会在 `build/` 下生成 Windows 程序和 `pane-debug.apk`。发布脚本先执行 Go vet、Go 测试、Android 单元测试和 lint，再打包 Windows 安装程序、四个带版本信息的 Windows 程序、Linux amd64 信令服务和经 R8 精简的 APK。产物默认位于 `build/release/`，可用 `-OutputDir` 指定其他目录。
 
 | 发布文件 | 使用方式 |
 | --- | --- |
-| `pane-windows-amd64-v1.1.0.zip` | 解压到固定目录，运行桌面端或命令行工具。 |
+| `Pane-Setup-v1.1.0-windows-amd64.exe` | 当前用户安装程序，可选快捷方式，支持升级与卸载。 |
+| `pane-windows-amd64-v1.1.0.zip` | 解压到固定目录，运行 `Pane.exe` 或命令行工具。 |
 | `pane-v1.1.0-release.apk` | 安装到安卓手机。后续覆盖升级需使用同一签名密钥。 |
 | `pane-signal-linux-amd64-v1.1.0` | 可选的 Linux 信令服务，详见[自托管指南](docs/p6/SIGNALING-SELF-HOST.md)。 |
 | `SHA256SUMS.txt` | 用 `Get-FileHash` 逐项核对。清单还记录文件大小、工具版本和 Git 提交。 |
@@ -61,7 +73,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -G
 
 让电脑和手机接入同一私有局域网，无需关闭电脑的 Clash / 浏览器系统代理或手机的日常代理与私人 DNS。
 
-1. 双击 `.\build\pane-desktop.exe`（若系统 `PATH` 未包含 FFmpeg，也可在终端执行 `.\build\pane-desktop.exe --ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'`，或将 `ffmpeg.exe` / `ffprobe.exe` 放在同目录或 `build\ffmpeg\bin\` 下）。
+1. 从开始菜单启动 Pane，或双击便携版的 `Pane.exe`。开发构建请运行 `.\build\pane-desktop.exe`。
 2. 在桌面窗口（自带中/英文切换）点击**「添加共享」**，用原生文件夹选择器选定视频目录并勾选权限（仅看片建议只勾浏览、信息、预览）。
 3. 点击**「生成配对二维码」**（自动排除虚拟/VPN 网卡并填入本机物理局域网 IP），手机打开 Pane（自动简体中文）→ **配对电脑** → **扫描二维码** → **验证邀请**。
 4. 逐位核对两端显示的 **6 位核对码**，完全一致后在电脑桌面弹窗点击**「确认配对」**。关闭主窗会最小化到系统托盘不断播，右键托盘可随时打开面板或彻底退出。
@@ -87,7 +99,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -G
 > 局域网内默认不信任发现广播，请妥善保管配对邀请；可随时在桌面端或 `panectl revoke DEVICE_ID` 立即撤权。Android 17（API 37）上常规发现和手动 IP 需要 `ACCESS_LOCAL_NETWORK`，系统选择器只授权所选服务。
 
 > [!WARNING]
-> 共享目录重叠时按最严格的权限处理。手机端「移入回收站」只给目标打逻辑标签、不动原盘物理文件，需在电脑桌面端 `pane-desktop.exe` 的「回收站」页面或 `panectl trash` 确认后才移入 Windows 系统回收站（永不退回永久删除）。原协议 `files/recycle` 保持 `recycle_unavailable`。
+> 共享目录重叠时按最严格的权限处理。手机端「移入回收站」只给目标打逻辑标签、不动原盘物理文件，需在电脑桌面端 Pane 的「回收站」页面或 `panectl trash` 确认后才移入 Windows 系统回收站（永不退回永久删除）。原协议 `files/recycle` 保持 `recycle_unavailable`。
 
 <br>
 
@@ -145,15 +157,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -G
 
 ## 文档导航
 
-| 主题 | 指南与验证记录 |
+| 主题 | 指南 |
 | --- | --- |
-| 上手 | [文档索引](docs/README.md) · [Windows 服务端](daemon/README.md) · [Android 客户端](android/README.md) · [路线图](TASKS.md) |
-| 试用验收 | [P0 验证汇总](docs/p0/SUMMARY.md) · [P1 离线局域网](docs/p1/07-offline-lan.md) · [真机测试清单](docs/p1/MANUAL-DEVICE-CHECKLIST.md) |
+| 上手 | [文档索引](docs/README.md) · [Windows 服务端](daemon/README.md) · [Android 客户端](android/README.md) |
 | 协议 | [传输规则与六份 Schema](shared/protocol/README.md) · [Go ↔ Kotlin 共用向量](shared/vectors/v1-interop.json) |
-| 环境与信任 | [01 构建依赖](docs/p0/01-build-and-deps.md) · [02 配对与撤权](docs/p0/02-pairing-and-revocation.md) · [03 直连与 Clash](docs/p0/03-direct-and-clash.md) |
-| 媒体与文件 | [04 播放与并发](docs/p0/04-playback-and-concurrency.md) · [05 转码与跳转](docs/p0/05-transcode-and-seek.md) · [06 文件边界](docs/p0/06-file-boundary-and-recycle.md) |
-| 桌面与恢复 | [08 幂等与恢复](docs/p0/08-idempotency-and-recovery.md) · [09 通知](docs/p0/09-notifications.md) · [10 合盖与登录](docs/p0/10-lid-and-login.md) |
-
-## 真机验证
-
-以上配图为功能示意。请按[真机清单](docs/p1/MANUAL-DEVICE-CHECKLIST.md)在自己的设备上验证相机扫码配对、网络切换、硬件解码和后台播放。

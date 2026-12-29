@@ -1,5 +1,13 @@
 # Pane for Windows
 
+## Install or update
+
+Download `Pane-Setup-v1.1.0-windows-amd64.exe` from [GitHub Releases](https://github.com/DogeOne/Pane/releases). Setup runs without elevation and defaults to `%LOCALAPPDATA%\Programs\Pane`. Run it again with the same destination to upgrade. The portable ZIP also contains `Pane.exe`, the command-line tools and the guides.
+
+For unattended deployment, use `--install --silent --dir "D:\Apps\Pane" --no-shortcuts --no-launch`. Remove Pane through Windows **Settings → Apps → Installed apps**, or run `Pane-Uninstall.exe --uninstall --silent`. Pairings and settings stay in `%APPDATA%\Pane` unless you check the removal option or specify `--remove-data`.
+
+The Windows amd64 commands include checked-in PE resources. From `daemon/`, regenerate the icon with `go run ./cmd/pane-resgen -generate-icon`. For example, refresh the desktop object with `go run ./cmd/pane-resgen -version 1.1.0 -desc "Pane Desktop" -internal pane-desktop -original Pane.exe -out cmd/pane-desktop/resource_windows_amd64.syso`. The [release script](../scripts/build-release.ps1) builds setup with the portable payload. A plain developer build of setup has no payload.
+
 ## Desktop application
 
 Build from `daemon/` on Windows amd64 with Go 1.27 and the Microsoft Edge WebView2 Runtime installed. The GUI uses the pure-Go loader and COM bridge from `github.com/wailsapp/go-webview2` with direct Win32 calls. It loads the installed runtime without a C compiler, a separate loader DLL or a web server for the UI.
@@ -34,7 +42,7 @@ The embedded page uses WebView2 messages and bundled assets offline. Admin authe
 
 ## Standalone daemon and CLI
 
-[`paned`](cmd/paned/main.go) runs in the current Windows user's session. Build both commands with Go 1.27 on Windows amd64 and a separately verified FFmpeg and FFprobe pair. The [dependency audit](../docs/p0/01-build-and-deps.md) covers the original modules. The CLI uses the pinned pure-Go `github.com/skip2/go-qrcode` module to render QR codes offline.
+[`paned`](cmd/paned/main.go) runs in the current Windows user's session. Build both commands with Go 1.27 on Windows amd64 and a separately verified FFmpeg and FFprobe pair. The CLI uses the pinned pure-Go `github.com/skip2/go-qrcode` module to render QR codes offline.
 
 ```powershell
 $env:CGO_ENABLED = '0'
@@ -61,7 +69,7 @@ Only named permissions are granted. Use `--download`, `--upload`, `--organize` a
 
 The default LAN ports are TCP 44772 for pairing and 44771 for business requests. Use `--pair-addr` and `--mtls-addr` to change them. Local administration uses a separate, pinned loopback listener on an ephemeral port. The `_pane._tcp.local.` service advertises the business port, version, host ID, the first 16 hex digits of the SPKI digest and both ports. Discovery is best effort. Use `--disable-mdns` and supply `--lan-hint host:port` to the pair command for manual discovery. A hint identifies the pairing address.
 
-1. Scan the canonical invite or decode the unpadded base64url value in `pane://pair?invite=...`. Keep the displayed QR and token private. Pin the **full** SHA-256 SPKI digest from the QR before sending the invite. Use TLS 1.3, ALPN `h2`, a client identity certificate and the [signed challenge exchange](../docs/p0/02-pairing-and-revocation.md#v1-interoperability-decisions). The host returns its confirmation on `POST /pair/response` after the PC user compares the six digits and explicitly enters `y` or `yes`.
+1. Scan the canonical invite or decode the unpadded base64url value in `pane://pair?invite=...`. Keep the displayed QR and token private. Pin the **full** SHA-256 SPKI digest from the QR before sending the invite. Use TLS 1.3, ALPN `h2`, a client identity certificate and the [signed challenge exchange](../shared/protocol/README.md#v1-interoperability-decisions). The host returns its confirmation on `POST /pair/response` after the PC user compares the six digits and explicitly enters `y` or `yes`.
 2. On each LAN request, send the client's observed numeric TCP endpoints in `Pane-Client-Endpoint` and `Pane-Server-Endpoint` as IP and port pairs. Send `Pane-LAN-Permission` as `granted`, `system_picker` or `not_required` only when applicable. Send `Pane-Direct-Evidence: interfaces,routes,no-proxy,no-redirect` only after all four independent client checks pass. The PC independently checks the connected socket, listener, subnet, on-link route, adapter, proxy and WFP evidence. Incomplete checks pause the path. A path change cancels active sends. Local integration tests bind both endpoints explicitly to loopback. A wildcard listener does not get that exception.
 3. Connect to the business port using the approved certificate and the saved host pin. Keep a single HTTP/2 connection for a playback or staged upload. Disconnecting releases those resources. A fresh opaque file ID can be obtained by stat or browse. Renew short-lived grants before continuing a long playback. Discard previously buffered data on version mismatch or revocation.
 

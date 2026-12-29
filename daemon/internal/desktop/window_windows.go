@@ -24,14 +24,15 @@ const (
 )
 
 var (
-	errWindow     = errors.New("Could not open the Pane window.")
-	errListener   = errors.New("A Pane listener stopped unexpectedly.")
-	errRuntime    = errors.New("Cannot start Microsoft Edge WebView2. Install or repair the WebView2 Runtime and check the private data folder.")
-	defWindowProc = user32.NewProc("DefWindowProcW")
-	getDPI        = user32.NewProc("GetDpiForWindow")
-	copyMemory    = kernel32.NewProc("RtlMoveMemory")
-	windowProc    = windows.NewCallback(dispatch)
-	windowMap     sync.Map // HWND to *window, one callback for the lifetime of the process
+	errWindow       = errors.New("Could not open the Pane window.")
+	errListener     = errors.New("A Pane listener stopped unexpectedly.")
+	errRuntime      = errors.New("Cannot start Microsoft Edge WebView2. Install or repair the WebView2 Runtime and check the private data folder.")
+	defWindowProc   = user32.NewProc("DefWindowProcW")
+	getDPI          = user32.NewProc("GetDpiForWindow")
+	copyMemory      = kernel32.NewProc("RtlMoveMemory")
+	windowProc      = windows.NewCallback(dispatch)
+	setupQuit, _, _ = user32.NewProc("RegisterWindowMessageW").Call(uintptr(unsafe.Pointer(wide("DogeOne.Pane.SetupQuit"))))
+	windowMap       sync.Map // HWND to *window, one callback for the lifetime of the process
 )
 
 type point struct{ X, Y int32 }
@@ -107,6 +108,10 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	user32.NewProc("SetProcessDpiAwarenessContext").Call(^uintptr(3)) // PER_MONITOR_AWARE_V2 (-4)
+	appID := windows.NewLazySystemDLL("shell32.dll").NewProc("SetCurrentProcessExplicitAppUserModelID")
+	if appID.Find() == nil {
+		appID.Call(uintptr(unsafe.Pointer(wide("DogeOne.Pane"))))
+	}
 	name := className(cfg.DataDir)
 	mutex, e := acquireInstance(name)
 	if e == windows.ERROR_ALREADY_EXISTS {
@@ -312,6 +317,10 @@ func dispatch(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 				w.browser.Vtbl.NotifyParentWindowPositionChanged.Call(uintptr(unsafe.Pointer(w.browser)))
 			}
 		default:
+			if msg != 0 && uintptr(msg) == setupQuit {
+				w.quit()
+				return 0
+			}
 			if msg != 0 && uintptr(msg) == w.taskbarCreated && !w.tray(nimAdd) {
 				w.restore()
 			}

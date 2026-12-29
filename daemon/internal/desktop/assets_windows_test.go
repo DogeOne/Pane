@@ -98,7 +98,8 @@ func TestSharePermissionEditor(t *testing.T) {
 }
 
 func TestIconAndQRCode(t *testing.T) {
-	if binary.LittleEndian.Uint32(iconData) != 65536 || binary.LittleEndian.Uint16(iconData[4:]) < 4 {
+	sizes := []int{16, 20, 24, 32, 48, 64, 128, 256}
+	if binary.LittleEndian.Uint32(iconData) != 65536 || int(binary.LittleEndian.Uint16(iconData[4:])) != len(sizes) {
 		t.Fatal("invalid ico")
 	}
 	for i := range int(binary.LittleEndian.Uint16(iconData[4:])) {
@@ -106,7 +107,14 @@ func TestIconAndQRCode(t *testing.T) {
 		start, n := binary.LittleEndian.Uint32(e[12:]), binary.LittleEndian.Uint32(e[8:])
 		img, err := png.Decode(bytes.NewReader(iconData[start : start+n]))
 		check(t, err)
-		if img.Bounds().Dx() != int(e[0]) || img.Bounds().Dy() != int(e[1]) {
+		w, h := int(e[0]), int(e[1])
+		if w == 0 {
+			w = 256
+		}
+		if h == 0 {
+			h = 256
+		}
+		if w != sizes[i] || h != sizes[i] || img.Bounds().Dx() != w || img.Bounds().Dy() != h {
 			t.Fatal("icon dimensions")
 		}
 	}

@@ -75,7 +75,7 @@
 <text x="64" y="214" font-size="51" fill="#172D29" font-weight="700" text-anchor="start" >电脑里的电影，</text>
 <text x="64" y="277" font-size="51" fill="#006B59" font-weight="700" text-anchor="start" >手机上接着看。</text>
 <text x="66" y="327" font-size="22" fill="#466A61" font-weight="500" text-anchor="start" >同一局域网，断开外网也能播放。</text>
-<text x="66" y="386" font-size="17" fill="#006B59" font-weight="600" text-anchor="start" font-family="Consolas, monospace">WINDOWS   /   ANDROID    +    P1 LAN MVP</text>
+<text x="66" y="386" font-size="17" fill="#006B59" font-weight="600" text-anchor="start" font-family="Consolas, monospace">WINDOWS   /   ANDROID    +    DIRECT LAN</text>
 <rect x="586" y="66" width="491" height="303" rx="22" fill="#C6DBD4" stroke="none" opacity=".38"/>
 <rect x="575" y="56" width="494" height="298" rx="22" fill="#172D29" stroke="none" />
 <rect x="578" y="59" width="488" height="292" rx="20" fill="#102927" stroke="none" />
