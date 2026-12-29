@@ -49,11 +49,12 @@ import kotlin.math.abs
 
 @Composable internal fun ImageViewer(activity: MainActivity, vm: LanViewModel) {
     Immersive(activity)
-    ImageGallery(vm.state, vm::loadImage, vm::imagePage, vm::back)
+    ImageGallery(vm.state, vm::loadImage, vm::imagePage, vm::back, vm.previewGeneration)
 }
 
 @Composable internal fun ImageGallery(
-    folder: LanState, load: suspend (Entry) -> ImageBitmap?, pageAt: suspend (String) -> Page?, back: () -> Unit
+    folder: LanState, load: suspend (Entry) -> ImageBitmap?, pageAt: suspend (String) -> Page?, back: () -> Unit,
+    previewGeneration: Long = 0
 ) {
     val images = remember { folder.entries.filter { it.isImage }.toMutableStateList() }
     var index by remember { mutableIntStateOf(images.indexOf(folder.image).coerceAtLeast(0)) }
@@ -92,7 +93,7 @@ import kotlin.math.abs
 
     CompositionLocalProvider(LocalContentColor provides Color.White) {
         Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-            key(image) { ZoomableImage(image, load, ::move) { show = !show } }
+            key(image, previewGeneration) { ZoomableImage(image, load, ::move) { show = !show } }
             if (!show && loadingMore) CircularProgressIndicator(color = Color.White)
             if (show) {
                 Row(Modifier.align(Alignment.TopCenter).fillMaxWidth()

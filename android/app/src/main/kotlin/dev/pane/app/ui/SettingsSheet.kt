@@ -53,6 +53,27 @@ import dev.pane.app.data.SecuritySettings
             SectionTitle(R.string.settings_connection)
             SettingSwitch(R.string.auto_connect, vm.autoConnect, change = vm::rememberAutoConnect)
             HorizontalDivider()
+            SectionTitle(R.string.update_title)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.update_version, vm.currentVersion), Modifier.weight(1f))
+                TextButton(vm::checkUpdates, enabled = vm.updateStatus != R.string.update_checking &&
+                    vm.updateProgress == null) { Text(stringResource(R.string.update_check)) }
+            }
+            SettingSwitch(R.string.update_automatic, vm.automaticChecks, change = vm::setUpdateChecks)
+            vm.updateStatus?.let { Text(stringResource(it), style = MaterialTheme.typography.bodyMedium) }
+            vm.update?.let { release ->
+                Text(stringResource(R.string.update_available, release.tag))
+                val progress = vm.updateProgress
+                if (progress != null) {
+                    LinearProgressIndicator({ progress }, Modifier.fillMaxWidth())
+                    TextButton(vm::cancelUpdate) { Text(stringResource(R.string.cancel)) }
+                } else {
+                    Button({ vm.downloadUpdate(activity) }, enabled = vm.updateStatus != R.string.update_checking) {
+                        Text(stringResource(R.string.update_download))
+                    }
+                }
+            }
+            HorizontalDivider()
             SectionTitle(R.string.settings_security)
             Text(stringResource(R.string.app_lock), style = MaterialTheme.typography.titleMedium)
             Text(stringResource(R.string.app_lock_hint), style = MaterialTheme.typography.bodySmall,

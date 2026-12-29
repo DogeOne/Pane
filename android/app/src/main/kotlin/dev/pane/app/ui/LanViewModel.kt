@@ -11,6 +11,7 @@ import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pane.app.R
+import dev.pane.app.updater.*
 import dev.pane.app.api.*
 import dev.pane.app.auth.AuthGate
 import dev.pane.app.auth.OperationAuthToken
@@ -43,6 +44,8 @@ import dev.pane.app.transfer.TransferQueue
 import kotlinx.coroutines.*
 import java.io.Closeable
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.util.concurrent.atomic.AtomicReference
 import java.net.Inet6Address
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -106,6 +109,81 @@ internal class LanViewModel @JvmOverloads constructor(
         private set
 
     private val prefs = app.getSharedPreferences("browser", Context.MODE_PRIVATE)
+    private val updater by lazy { AppUpdater() }
+    val currentVersion by lazy { app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty() }
+    var update by mutableStateOf<Release?>(null)
+        private set
+    var updateStatus by mutableStateOf<Int?>(null)
+        private set
+    var updateProgress by mutableStateOf<Float?>(null)
+        private set
+    var automaticChecks by mutableStateOf(prefs.getBoolean("automaticChecks", false))
+        private set
+    private var updateJob: Job? = null
+    private var lastCheck = 0L
+
+    fun setUpdateChecks(enabled: Boolean) {
+        automaticChecks = enabled
+        prefs.edit { putBoolean("automaticChecks", enabled) }
+        checkAutomatically()
+    }
+
+    fun checkAutomatically() {
+        if (automaticChecks && (lastCheck == 0L || clockMs() - lastCheck >= 86_400_000L)) checkUpdates()
+    }
+
+    // Neither the updater nor its status shares the connection / transfer job or banners.
+    fun checkUpdates() {
+        if (updateJob?.isCompleted == false) return
+        lastCheck = clockMs()
+        updateStatus = R.string.update_checking
+        updateJob = viewModelScope.launch {
+            try {
+                update = withContext(Dispatchers.IO) { updater.check(currentVersion) }
+                updateStatus = if (update == null) R.string.update_current else null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateStatus = if (e is InvalidUpdate) R.string.update_invalid else R.string.update_failed
+            }
+        }
+    }
+
+    fun downloadUpdate(activity: Context) {
+        val release = update ?: return
+        if (updateJob?.isCompleted == false) return
+        if (!app.packageManager.canRequestPackageInstalls()) {
+            updateStatus = R.string.allow_install
+            try {
+                activity.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.fromParts("package", app.packageName, null)))
+            } catch (_: RuntimeException) { updateStatus = R.string.install_failed }
+            return
+        }
+        updateStatus = null
+        updateProgress = 0f
+        updateJob = viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    updater.download(release, { updateProgress = it }) { size, write ->
+                        installSession(app, size, app.packageName, write = write)
+                    }
+                }
+                updateStatus = R.string.update_verified
+            } catch (e: CancellationException) {
+                updateStatus = R.string.update_cancelled
+                throw e
+            } catch (e: Exception) {
+                updateStatus = if (!isActive) R.string.update_cancelled
+                    else if (e is InvalidUpdate) R.string.update_invalid else R.string.install_failed
+            } finally {
+                updateProgress = null
+            }
+        }
+    }
+
+    fun cancelUpdate() { if (updateProgress != null) updateJob?.cancel() }
+
     private val remoteStore = RemoteEndpointStore(prefs)
     private var addresses by mutableStateOf(emptyMap<String, RemoteAddresses>())
     private var handoff: Job? = null
@@ -184,6 +262,8 @@ internal class LanViewModel @JvmOverloads constructor(
     private var remoteController: RemoteController? = null
     private var remoteJob: Job? = null
     private var remoteOrigin: Screen? = null
+    var previewGeneration by mutableLongStateOf(0)
+        private set
     private var foreground = true
     private var backgroundedAtMs: Long? = null
     private var handoffActive by mutableStateOf(false)
@@ -605,25 +685,105 @@ internal class LanViewModel @JvmOverloads constructor(
         return false
     }
 
-    private suspend fun connectTarget(
-        repository: PaneRepository, id: String, target: RemoteTarget, generation: PaneRepository.PairingGeneration
-    ) {
-        host = id
-        hostGeneration = generation
-        var opened: PaneLanApi? = null
-        try {
-            val route = verify(target)
-            val client = withContext(Dispatchers.IO) {
-                PaneLanApi(BusinessClient.connect(repository, id, route.guard, generation) {}).also { opened = it }
-            }
-            val summary = withContext(Dispatchers.IO) { client.diagnostics() }
-            client.requireActive()
-            loadShares(client, repository, target, summary)
-            api = client
-            selected = null
-        } finally {
-            if (api !== opened) opened?.close()
+    private fun IOException.canFallBack() = !isTerminalProbeFailure() &&
+        (this !is InterruptedIOException || this is SocketTimeoutException)
+
+    // LAN stays serial, including picker scope and rediscovery. Remote candidates each own a monitor,
+    // client and cancellable call. The TCP winner alone is allowed to start TLS and send diagnostics.
+    private suspend fun connectTargets(
+        repository: PaneRepository, id: String, generation: PaneRepository.PairingGeneration,
+        plan: ArrayDeque<RemoteTarget>, attempted: (RemoteTarget) -> Unit
+    ) = coroutineScope {
+        val lan = plan.first().mode == TransportPathMode.LAN
+        if (!lan && monitor != null) {
+            // Retire any failed LAN attempt, including its permission and callback scope.
+            routeGeneration++
+            monitor?.close()
+            monitor = null
+            pickerLan = false
         }
+        val count = if (lan || plan.size == 1) 1 else 2
+        val winner = AtomicReference<MonitoredPath?>()
+        var lastFailure: IOException? = null
+        val workers = mutableListOf<Job>()
+        suspend fun dial() {
+            val job = currentCoroutineContext().job
+            while (plan.isNotEmpty() && winner.get() == null) {
+                job.ensureActive()
+                val target = plan.removeFirst()
+                if (!repository.isGenerationLive(id, generation)) throw IOException("Pairing retired")
+                if (!remoteStore.permits(id, target)) continue
+                attempted(target)
+                var path: MonitoredPath? = null
+                var opened: PaneLanApi? = null
+                var published = false
+                try {
+                    val route = if (lan) verify(target) else observeRemote(target) { state ->
+                        app.mainExecutor.execute {
+                            if (path != null && monitor === path && api != null && !state.isVerified) pathLost(state)
+                        }
+                    }
+                    path = route
+                    route.guard.requirePath()
+                    val claim = {
+                        if (job.isActive && winner.compareAndSet(null, route)) {
+                            workers.forEach { if (it !== job) it.cancel() }
+                        }
+                        job.isActive && winner.get() === route
+                    }
+                    // Single candidates retain OkHttp's normal IPv6/IPv4 DNS fallback.
+                    val dialGate = if (count == 1) null else claim
+                    val client = withContext(Dispatchers.IO) {
+                        var firstEpoch = true
+                        PaneLanApi(BusinessClient.connect(repository, id, route.guard, generation, dialGate) {
+                            if (firstEpoch) firstEpoch = false
+                            else app.mainExecutor.execute { if (monitor === route) clearPreviews() }
+                        }).also { opened = it }
+                    }
+                    val summary = withCall { client.diagnostics(it) }
+                    client.requireActive()
+                    check((count == 1 || winner.get() === route) && repository.isGenerationLive(id, generation))
+                    monitor = route
+                    host = id
+                    hostGeneration = generation
+                    api = client
+                    published = true
+                    loadShares(client, repository, target, summary)
+                    selected = null
+                    return
+                } catch (e: IOException) {
+                    job.ensureActive()
+                    if (e is LanFailure && e.status == 401) {
+                        // The rejection belongs to this generation even before publication.
+                        host = id
+                        hostGeneration = generation
+                    }
+                    if (count == 1 || (path != null && winner.get() === path) ||
+                        !e.canFallBack() || !repository.isGenerationLive(id, generation))
+                        throw e
+                    lastFailure = e
+                } finally {
+                    // A cancelled alternate never authenticated. It remains eligible if the winner
+                    // later times out before diagnostics, but never after a refusal.
+                    if (winner.get() != null && winner.get() !== path) plan.addFirst(target)
+                    // Once ownership transfers, disconnect is solely responsible for cleanup,
+                    // including Back while the shares request is still blocked.
+                    if (!published) {
+                        opened?.close()
+                        if (!lan) path?.close()
+                    }
+                }
+            }
+        }
+        repeat(count) { index ->
+            workers += launch(start = CoroutineStart.LAZY) {
+                if (index != 0) delay(250)
+                dial()
+            }
+        }
+        workers.forEach { it.start() }
+        workers.joinAll()
+        if (api == null) throw lastFailure ?: IOException("No eligible path")
     }
 
     fun connect(computer: Computer, manual: String, useSaved: Boolean = false, remoteOnly: Boolean = false) {
@@ -812,12 +972,13 @@ internal class LanViewModel @JvmOverloads constructor(
                     return@run
                 }
                 val initialRemote = remoteStore.read(computer.id)
-                val plan = ArrayDeque(buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan, initialRemote))
+                val initial = buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan, initialRemote)
+                val plan = ArrayDeque(interleaveRoutes(initial))
                 if (plan.isEmpty() && initialRemote.effectiveSignalUrl.isNotEmpty() && (netSnapshot.wan || netSnapshot.overlay)) {
                     rendezvousTried = true
                     discoverViaSignal(repository, computer.id, generation, initialRemote, netSnapshot, attemptedKeys)?.let { res ->
                         if (res.natType == "symmetric") symmetricNatDetected = true
-                        plan.addAll(res.targets)
+                        plan.addAll(interleaveRoutes(res.targets))
                     }
                     if (!pairingStillActive(repository, computer.id)) return@run
                 }
@@ -830,21 +991,22 @@ internal class LanViewModel @JvmOverloads constructor(
                     return@run
                 }
                 while (plan.isNotEmpty()) {
-                    val target = plan.removeFirst()
+                    val target = plan.first()
                     if (!repository.isGenerationLive(computer.id, generation)) {
                         if (pairingStillActive(repository, computer.id)) disconnect(Connection.OFFLINE, null)
                         return@run
                     }
                     if (!remoteStore.permits(computer.id, target)) {
+                        plan.removeFirst()
                         if (plan.isNotEmpty()) continue
                         disconnect(Connection.OFFLINE, UiMessage(R.string.path_unavailable), preserveResume = inPlace)
                         return@run
                     }
-                    attempted = target.authority()
-                    attemptedKeys.add(target.canonicalKey())
-                    tried += target.mode
                     try {
-                        connectTarget(repository, computer.id, target, generation)
+                        connectTargets(repository, computer.id, generation, plan) { candidate ->
+                            attempted = candidate.authority()
+                            if (attemptedKeys.add(candidate.canonicalKey())) tried += candidate.mode
+                        }
                         if (inPlace != null) {
                             restoreLocation(repository, inPlace)
                             if (resumeLocation == inPlace) resumeLocation = null
@@ -856,8 +1018,7 @@ internal class LanViewModel @JvmOverloads constructor(
                         currentCoroutineContext().ensureActive()
                         // Only reachability failures before authentication may try another route.
                         // Never replay a refusal, a protocol error or a TLS failure.
-                        if (api != null || e is LanFailure || e is InvalidResponse || e is SSLException ||
-                            e is java.net.ProtocolException) throw e
+                        if (api != null || !e.canFallBack()) throw e
                         // Revocation also interrupts diagnostics with an IOException. Check the live
                         // pairing before discovery, and again before retrying after a suspended scan.
                         if (!pairingStillActive(repository, computer.id)) return@run
@@ -873,7 +1034,7 @@ internal class LanViewModel @JvmOverloads constructor(
                             if (remoteInfo.effectiveSignalUrl.isNotEmpty() && (currentNet.wan || currentNet.overlay)) {
                                 discoverViaSignal(repository, computer.id, generation, remoteInfo, currentNet, attemptedKeys)?.let { res ->
                                     if (res.natType == "symmetric") symmetricNatDetected = true
-                                    plan.addAll(res.targets)
+                                    plan.addAll(interleaveRoutes(res.targets))
                                 }
                                 if (!pairingStillActive(repository, computer.id)) return@run
                             }
@@ -890,7 +1051,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 val terminal = state.connection == Connection.REVOKED ||
                     state.message?.id in setOf(R.string.host_key_changed, R.string.route_refused)
                 val keepResume = if (terminal) null else inPlace
-                if (monitor != null) disconnect(Connection.OFFLINE, state.message, preserveResume = keepResume)
+                if (monitor != null || state.connection == Connection.CHECKING) disconnect(Connection.OFFLINE, state.message, preserveResume = keepResume)
                 else resumeLocation = keepResume
                 val destination = if (inPlace != null && !terminal) Screen.SHARES else Screen.COMPUTERS
                 val unreachable = e is SocketTimeoutException || e is SocketException || e is UnknownHostException
@@ -944,12 +1105,12 @@ internal class LanViewModel @JvmOverloads constructor(
                                    target: RemoteTarget? = null, diagnostics: Diagnostics? = null) {
         val id = checkNotNull(host)
         val peer = target?.takeIf { it.mode == TransportPathMode.LAN }?.endpoint()
-        val (summary, shares, sync) = withContext(Dispatchers.IO) {
-            val summary = diagnostics ?: client.diagnostics()
-            val shares = client.shares()
+        val summary = diagnostics ?: withCall { client.diagnostics(it) }
+        val shares = withCall { client.shares(it) }
+        val sync = withContext(Dispatchers.IO) {
             val sync = repository.synced(id, peer)
             if (peer != null) prefs.edit { putBoolean(verifiedEndpointKey(id), true) }
-            Triple(summary, shares, sync)
+            sync
         }
         val mode = TransportPathMode.fromWire(summary.state) ?: when (monitor?.guard?.mode) {
             TransportPathMode.OVERLAY -> TransportPathMode.OVERLAY
@@ -1121,13 +1282,17 @@ internal class LanViewModel @JvmOverloads constructor(
     fun displayRemote(session: RemoteControlSession, factory: () -> RemoteFrameSink): Closeable? =
         if (state.remoteSession === session) remoteController?.display(factory) else null
 
+    fun remoteCounters() = remoteController?.let { it.decoded to it.bytes }
+
     fun remoteInput(event: RemoteInput) {
         if (!foreground || state.remoteSession?.allowInput != true) return
         if (remoteController?.offer(event) == false) leaveRemoteControl(UiMessage(R.string.remote_ended))
     }
 
     fun remoteClipboard(push: String?, complete: (String?) -> Unit) {
-        if (foreground && state.remoteSession?.allowClipboard == true) remoteController?.clipboard(push, complete)
+        if (foreground && state.remoteSession?.allowClipboard == true) remoteController?.clipboard(push, {
+            note(UiMessage(R.string.remote_no_text))
+        }, complete)
     }
 
     private fun leaveRemoteControl(message: UiMessage? = null) {
@@ -1574,7 +1739,9 @@ internal class LanViewModel @JvmOverloads constructor(
         note(UiMessage(if (current.upload) R.string.upload_cancelled else R.string.transfer_cancelled))
     }
 
-    private fun clearPreviews() {
+    fun trimPreviews() = thumbnails.clear()
+
+    private fun clearPreviews(evictThumbnails: Boolean = true) {
         previewJobs.toList().forEach { it.cancel() }
         filmstripLoad?.cancel()
         filmstripLoad = null
@@ -1582,13 +1749,14 @@ internal class LanViewModel @JvmOverloads constructor(
         filmstripChunkLoad = null
         loadingChunkIndex = null
         spriteChunkCache.clear()
-        thumbnails.clear()
+        if (evictThumbnails) thumbnails.clear()
         sprite = null
         spriteChunks = emptyList()
     }
 
     // UI and cache publication run on Main. Cancel before eviction so a late decode cannot repopulate the cache.
-    private suspend fun <T> preview(thumbnail: Boolean = false, block: suspend (String, PaneLanApi) -> T): T? = coroutineScope {
+    private suspend fun <T> preview(thumbnail: Boolean = false, optional: Boolean = thumbnail,
+                                    block: suspend (String, PaneLanApi) -> T): T? = coroutineScope {
         val computer = host ?: return@coroutineScope null
         val client = api ?: return@coroutineScope null
         if (!foreground || !state.available || state.share?.preview != true) return@coroutineScope null
@@ -1617,6 +1785,17 @@ internal class LanViewModel @JvmOverloads constructor(
                         note(UiMessage(R.string.source_changed))
                     }
                     e is DocumentFailure || e is InvalidResponse || e is android.graphics.ImageDecoder.DecodeException -> Unit
+                    optional && e is IOException && e !is SSLException && route?.isVerified == true -> {
+                        val generation = hostGeneration
+                        if (generation == null || local.await()?.isGenerationLive(computer, generation) != true) {
+                            disconnect(Connection.REVOKED, UiMessage(R.string.pairing_revoked))
+                        } else try {
+                            client.requireActive()
+                        } catch (_: IOException) {
+                            pathLost(monitor?.guard?.state?.takeUnless { it.isVerified }
+                                ?: DirectPathState.PAUSED_NETWORK_CHANGE)
+                        }
+                    }
                     e is IOException -> disconnect(Connection.OFFLINE, UiMessage(R.string.disconnected), recoverable = true)
                 }
             }
@@ -1642,14 +1821,16 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     // Original reads pin a grant. Close that connection as soon as this one preview is done.
-    private suspend fun <T> withReader(block: suspend (PaneLanApi) -> T): T? = preview { computer, _ ->
-        check(state.share?.stat == true)
-        val guard = checkNotNull(monitor).guard
-        val repository = checkNotNull(local.await())
-        withContext(Dispatchers.IO) {
-            PaneLanApi(BusinessClient.connect(repository, computer, guard) {}).use { block(it) }
+    private suspend fun <T> withReader(optional: Boolean = false, block: suspend (PaneLanApi) -> T): T? =
+        preview(optional = optional) { computer, _ ->
+            check(state.share?.stat == true)
+            val guard = checkNotNull(monitor).guard
+            val repository = checkNotNull(local.await())
+            val generation = checkNotNull(hostGeneration)
+            withContext(Dispatchers.IO) {
+                PaneLanApi(BusinessClient.connect(repository, computer, guard, generation) {}).use { block(it) }
+            }
         }
-    }
 
     suspend fun imagePage(cursor: String): Page? = preview { _, client ->
         val folder = state
@@ -1669,7 +1850,7 @@ internal class LanViewModel @JvmOverloads constructor(
         val job = currentCoroutineContext().job
         filmstripLoad = job
         try {
-            val result = withReader { it.sprite(movie.share, movie.path, movie.version) }
+            val result = withReader(optional = true) { it.sprite(movie.share, movie.path, movie.version) }
             if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER) sprite = result
         } finally {
             if (filmstripLoad === job) filmstripLoad = null
@@ -1829,12 +2010,12 @@ internal class LanViewModel @JvmOverloads constructor(
                 // Audio-only media has no video stream for the PC probe. Media3 extracts its timeline.
                 if (entry.kind == FileKind.AUDIO) Movie(computer, share.id, path, entry.version, 0, audioOnly = true)
                 else {
-                    val info = grant.withId { probe.probeMedia(it, entry.version) }
+                    val info = grant.withId { id -> withCall { probe.probeMedia(id, entry.version, it) } }
                     Movie(computer, share.id, path, entry.version, info.durationMs, info.tracks)
                 }
             }
             val progress = ResumeProgress(movie, repository, client)
-            PlaybackRequest(movie, if (movie.audioOnly) 0 else progress.load(), progress, ::connect) { reason ->
+            PlaybackRequest(movie, if (movie.audioOnly) 0 else withCall { progress.load(it) }, progress, ::connect) { reason ->
                 if (api === client) playbackClosed(reason)
             }
         }
@@ -1929,7 +2110,9 @@ internal class LanViewModel @JvmOverloads constructor(
         when (state.screen) {
             Screen.PLAYER -> playback?.finish()
             Screen.IMAGE, Screen.PDF_VIEWER, Screen.TEXT_VIEWER, Screen.DOC_VIEWER, Screen.INSTALL -> {
-                clearPreviews()
+                val origin = mediaOrigin
+                clearPreviews(evictThumbnails = origin != null &&
+                    (origin.share?.id != state.share?.id || origin.path != state.path))
                 returnFromMedia()
             }
             Screen.FOLDER -> if (state.query != null) {
@@ -1954,6 +2137,7 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun foreground() {
+        if (!foreground) previewGeneration++
         foreground = true
         val awayMs = backgroundedAtMs?.let { clockMs() - it } ?: 0L
         backgroundedAtMs = null

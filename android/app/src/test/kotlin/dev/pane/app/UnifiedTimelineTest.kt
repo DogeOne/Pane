@@ -182,7 +182,7 @@ class UnifiedTimelineTest {
         var local: PlaybackProgressEntity? = null
         var saved = 0L
         var pc: () -> SavedProgress? = { null }
-        val store = ResumeProgress(movie, { pc() }, { local }, { local = it }, { saved = it })
+        val store = ResumeProgress(movie, { pc() }, { local }, { local = it }, { at, _ -> saved = at })
         assertEquals(0, store.load())
         store.save(91_234)
         assertEquals(91_234, saved)

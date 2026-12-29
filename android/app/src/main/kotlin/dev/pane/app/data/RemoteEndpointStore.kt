@@ -72,6 +72,14 @@ internal data class RemoteAddresses(
     }.distinctBy { it.canonicalKey() }
 }
 
+/** Retain the preferred first route and the original order within each family. */
+internal fun interleaveRoutes(routes: List<RemoteTarget>): List<RemoteTarget> {
+    val families = routes.groupBy { it.mode }.values.map { ArrayDeque(it) }
+    return buildList {
+        while (size < routes.size) families.forEach { queue -> queue.removeFirstOrNull()?.let(::add) }
+    }
+}
+
 internal fun buildConnectPlan(lan: Endpoint?, hasLan: Boolean, remote: RemoteAddresses): List<RemoteTarget> =
     buildList {
         if (hasLan && lan != null) add(RemoteTarget.lan(lan))

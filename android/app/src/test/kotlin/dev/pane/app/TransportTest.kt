@@ -302,6 +302,22 @@ class TransportTest {
         }
     }
 
+    @Test fun mediaStopHasABoundedDeadlineAndCanBeCancelledEarlier() {
+        start()
+        api().use { api ->
+            repeat(2) { server.enqueue(MockResponse.Builder().code(204).headersDelay(5, TimeUnit.SECONDS).build()) }
+            runBlocking {
+                val stop = launch(Dispatchers.Default) { withCall { api.stopPlayback("old", it) } }
+                assertEquals("/v1/media/stop", server.takeRequest(4, TimeUnit.SECONDS)?.target)
+                withTimeout(1_000) { stop.cancelAndJoin() }
+            }
+            val start = System.nanoTime()
+            assertThrows(IOException::class.java) { api.stopPlayback("current") }
+            assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3))
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun cancellingPreviewCoroutinesInterruptsBlockingStreamsAndKeepsBrowserUsable() {
         start()
         api().use { api ->

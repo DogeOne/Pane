@@ -21,6 +21,7 @@ internal data class Preview(val bitmap: ImageBitmap, val durationMs: Long?)
 
 internal class ThumbnailStore(bytes: Int = 24 shl 20) {
     private val permits = Semaphore(3)
+    private var generation = 0L
     private val cache = object : LruCache<ThumbnailKey, Preview>(bytes) {
         override fun sizeOf(key: ThumbnailKey, value: Preview) = value.bitmap.asAndroidBitmap().allocationByteCount
     }
@@ -28,13 +29,17 @@ internal class ThumbnailStore(bytes: Int = 24 shl 20) {
     operator fun get(key: ThumbnailKey): Preview? = cache.get(key)
     suspend fun load(key: ThumbnailKey, fetch: suspend () -> Preview): Preview =
         get(key) ?: permits.withPermit {
+            val ticket = generation
             get(key) ?: fetch().also {
                 currentCoroutineContext().ensureActive()
-                cache.put(key, it)
+                if (ticket == generation) cache.put(key, it)
             }
         }
 
-    fun clear() = cache.evictAll()
+    fun clear() {
+        generation++
+        cache.evictAll()
+    }
 }
 
 internal suspend fun <T> request(block: (MediaCall) -> T): T = withCall(block)

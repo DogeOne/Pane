@@ -52,12 +52,28 @@ class InstallStatusReceiver : BroadcastReceiver() {
 
 internal suspend fun streamInstall(
     context: Context, vm: LanViewModel, item: Selection, progress: (Float) -> Unit
+) = installSession(context, item.entry.version.size, checkAccess = { vm.requireInstallAccess(item) }) { output ->
+    val size = item.entry.version.size
+    var written = 0L
+    check(withContext(Dispatchers.Main.immediate) {
+        vm.stream(item) { chunk ->
+            output.write(chunk)
+            written += chunk.size
+            progress(written.toFloat() / size)
+        }
+    })
+    check(written == size)
+}
+
+internal suspend fun installSession(
+    context: Context, size: Long, packageName: String? = null, checkAccess: () -> Unit = {},
+    write: suspend (java.io.OutputStream) -> Unit
 ) = withContext(Dispatchers.IO) {
     val manager = context.packageManager.packageInstaller
-    val size = item.entry.version.size
     require(size > 0)
     val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
         setSize(size)
+        packageName?.let { setAppPackageName(it) }
         if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
     }
     val id = manager.createSession(params)
@@ -67,15 +83,7 @@ internal suspend fun streamInstall(
         val session = manager.openSession(id)
         opened = session
         session.openWrite("base.apk", 0, size).use { output ->
-            var written = 0L
-            check(withContext(Dispatchers.Main.immediate) {
-                vm.stream(item) { chunk ->
-                    output.write(chunk)
-                    written += chunk.size
-                    progress(written.toFloat() / size)
-                }
-            })
-            check(written == size)
+            write(output)
             session.fsync(output)
         }
         val callback = Intent(context, InstallStatusReceiver::class.java).setAction("${context.packageName}.INSTALL.$id")
@@ -83,7 +91,8 @@ internal suspend fun streamInstall(
         val receiver = PendingIntent.getBroadcast(context, id, callback, flags)
         withContext(Dispatchers.Main.immediate) {
             // Serialize this final gate check and commit with Cancel, disconnect and lock.
-            vm.requireInstallAccess(item)
+            ensureActive()
+            checkAccess()
             session.commit(receiver.intentSender)
             committed = true
         }

@@ -95,7 +95,7 @@ class RoomTest {
     @Test fun offlineRestartKeepsSyncAndProgress() {
         val movie = Movie("pc", "movies", "nested/test.mp4", fileVersion(), 60000)
         fun resume(target: Movie) = ResumeProgress(target, { throw IOException() },
-            { repo.progress("pc", movie.share, movie.path) }, repo::save, { throw IOException() })
+            { repo.progress("pc", movie.share, movie.path) }, repo::save, { _, _ -> throw IOException() })
         repo.synced("pc")
         assertThrows(IOException::class.java) { resume(movie).save(12345) }
         db.close()

@@ -11,16 +11,28 @@ import dev.pane.app.transport.withCall
 import kotlinx.coroutines.*
 import java.io.Closeable
 import java.io.EOFException
+import java.util.concurrent.atomic.AtomicLong
 
 /** Serialize construction and release, including destruction while the IO task is still starting.
  * Never hold this monitor for network reads or submit, which can overlap a synchronous close. */
-private class RemoteDisplay : Closeable {
+private class RemoteDisplay(private val factory: () -> RemoteFrameSink) : Closeable {
     private var closed = false
     private var decoder: RemoteFrameSink? = null
 
-    @Synchronized fun open(factory: () -> RemoteFrameSink): RemoteFrameSink? {
-        if (closed) return null
-        return factory().also { decoder = it }
+    fun submit(frame: RemoteFrame, config: RemoteFrame?) {
+        var sendConfig = false
+        val sink = synchronized(this) {
+            if (closed) return
+            decoder ?: run {
+                if (frame.flags and FLAG_KEYFRAME == 0 || frame.payload.isEmpty()) return
+                factory().also {
+                    decoder = it
+                    sendConfig = frame.flags and FLAG_CONFIG == 0
+                }
+            }
+        }
+        if (sendConfig && config != null) sink.submit(config)
+        sink.submit(frame)
     }
 
     @Synchronized override fun close() {
@@ -37,7 +49,11 @@ internal class RemoteController(private val client: PaneLanApi) {
     private var input: RemoteInputBatcher? = null
     private lateinit var scope: CoroutineScope
     private lateinit var session: RemoteControlSession
-    private var video: Closeable? = null
+    @Volatile private var display: RemoteDisplay? = null
+    private var streaming = false
+    private var expiry: Job? = null
+    val bytes = AtomicLong()
+    val decoded = AtomicLong()
     private var clipboard: Job? = null
 
     suspend fun run(
@@ -70,6 +86,9 @@ internal class RemoteController(private val client: PaneLanApi) {
         } catch (e: Exception) {
             failed(e)
         } finally {
+            input = null
+            display?.close()
+            display = null
             created?.let { active ->
                 withContext(NonCancellable) {
                     runCatching {
@@ -81,28 +100,41 @@ internal class RemoteController(private val client: PaneLanApi) {
     }
 
     fun display(factory: () -> RemoteFrameSink): Closeable {
-        video?.close()
-        val display = RemoteDisplay()
-        val sessionId = session.sessionId
-        val job = scope.launch {
-            withCall { call ->
-                display.use {
-                    val sink = it.open(factory) ?: return@withCall
-                    client.streamRemote(sessionId, call, sink::submit)
+        expiry?.cancel()
+        display?.close()
+        val next = RemoteDisplay(factory)
+        display = next
+        if (!streaming) {
+            streaming = true
+            val id = session.sessionId
+            scope.launch {
+                withCall { call ->
+                    var config: RemoteFrame? = null
+                    client.streamRemote(id, call) { frame ->
+                        bytes.addAndGet(13L + frame.payload.size)
+                        if (frame.flags and (FLAG_CONFIG or FLAG_KEYFRAME) == FLAG_CONFIG) config = frame
+                        display?.submit(frame, config)
+                    }
                 }
+                throw EOFException("Remote stream ended")
             }
-            throw EOFException("Remote stream ended")
         }
         return Closeable {
-            // withCall cancels the HTTP/2 MediaCall immediately. Do not join the main-dispatched job.
-            job.cancel()
-            display.close()
-        }.also { video = it }
+            // Surface callbacks run on Main. An obsolete handle must never detach its replacement.
+            if (display === next) {
+                display = null
+                next.close()
+                expiry = scope.launch {
+                    delay(3_000)
+                    throw EOFException("Remote surface lost")
+                }
+            }
+        }
     }
 
     fun offer(event: RemoteInput): Boolean = input?.offer(event) ?: true
 
-    fun clipboard(push: String?, complete: (String?) -> Unit) {
+    fun clipboard(push: String?, noText: () -> Unit, complete: (String?) -> Unit) {
         if (!session.allowClipboard || clipboard?.isActive == true) return
         val sessionId = session.sessionId
         clipboard = scope.launch {
@@ -116,6 +148,10 @@ internal class RemoteController(private val client: PaneLanApi) {
                 }
             } catch (e: Exception) {
                 if (e is CancellationException || e is HostKeyChangedException) throw e
+                if (e is LanFailure && e.code == "clipboard_no_text" && push == null) {
+                    noText()
+                    return@launch
+                }
                 if (e is LanFailure && e.status in setOf(401, 403, 409) &&
                     !(e.denied && e.code == "remote_clipboard_disabled")) throw e
                 null

@@ -34,7 +34,7 @@ internal class RemoteFrameGate {
 
 /** Feed Annex-B access units on the stream thread. Drain independently so the last frame
  * of an idle desktop renders immediately, even if the next packet is a distant heartbeat. */
-internal class RemoteVideoDecoder(width: Int, height: Int, surface: Surface) : RemoteFrameSink {
+internal class RemoteVideoDecoder(width: Int, height: Int, surface: Surface, rendered: () -> Unit) : RemoteFrameSink {
     private val codec: MediaCodec
     private val output: Thread
     @Volatile private var closed = false
@@ -68,7 +68,10 @@ internal class RemoteVideoDecoder(width: Int, height: Int, surface: Surface) : R
                 while (!closed) {
                     val index = codec.dequeueOutputBuffer(info, 5_000)
                     if (index >= 0) synchronized(renderLock) {
-                        if (!closed) codec.releaseOutputBuffer(index, true)
+                        if (!closed) {
+                            codec.releaseOutputBuffer(index, true)
+                            if (info.size > 0) rendered()
+                        }
                     }
                 }
             } catch (e: Exception) {

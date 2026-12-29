@@ -104,7 +104,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
         exo.addListener(this)
         io.launch {
             for ((request, at) in saves) {
-                try { request.progress.save(at) }
+                try { withCall { request.progress.save(at, it) } }
                 catch (e: Exception) {
                     // Transient progress failures can retry from Room. Never ignore a changed pin.
                     if (e is MediaVersionMismatchException || e is HostKeyChangedException)
@@ -130,11 +130,9 @@ internal class PlaybackController(context: Context) : Player.Listener {
                 val report = time.window.copy(position = playhead)
                 heartbeat = launch {
                     try {
-                        withContext(Dispatchers.IO) {
-                            media.api.diagnostics()
-                            if (session != null && playhead in report.start until report.end)
-                                media.api.reportPosition(session, report)
-                        }
+                        withCall { media.api.diagnostics(it) }
+                        if (session != null && playhead in report.start until report.end)
+                            withCall { media.api.reportPosition(session, report, it) }
                     } catch (e: Exception) {
                         if (loads === media && isActive) failed(e)
                     }
@@ -293,7 +291,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
             pending?.join()
             old?.api?.use {
                 it.flushCancellation()
-                if (session != null) runCatching { it.stopPlayback(session) }
+                if (session != null) runCatching { withCall { call -> it.stopPlayback(session, call) } }
             }
         }
     }
@@ -375,7 +373,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
                     withContext(NonCancellable + Dispatchers.IO) {
                         opened.use {
                             it.flushCancellation()
-                            delivery?.let { d -> runCatching { it.stopPlayback(d.sessionId) } }
+                            delivery?.let { d -> runCatching { withCall { call -> it.stopPlayback(d.sessionId, call) } } }
                         }
                     }
                 }

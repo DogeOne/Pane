@@ -14,7 +14,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import dev.pane.app.R
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.*
 import java.io.File
 import java.util.UUID
 
@@ -37,36 +37,44 @@ internal class TemporaryOpens(private val context: Context) {
     var handedOff = false
         private set
 
-    fun clear() {
+    fun clear(): Job {
         handedOff = false
-        root.listFiles()?.forEach { file ->
-            runCatching {
-                context.revokeUriPermission(FileProvider.getUriForFile(context, authority, file),
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        return cleanup.launch {
+            root.listFiles()?.forEach { file ->
+                runCatching {
+                    context.revokeUriPermission(FileProvider.getUriForFile(context, authority, file),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                file.delete()
             }
-            file.delete()
         }
     }
 
     suspend fun stage(vm: LanViewModel, item: Selection): File? {
         val extension = item.entry.extension
         require(extension in types)
-        val file = File(root, "${UUID.randomUUID()}.$extension")
-        var complete = false
-        try {
-            check(root.isDirectory || root.mkdirs())
-            // Open once before suspending. A cancelled writer cannot recreate an unlinked file.
-            file.outputStream().use { output ->
-                if (!vm.stream(item) { output.write(it) }) return null
+        val generation = vm.previewGeneration
+        return withContext(files) {
+            val file = File(root, "${UUID.randomUUID()}.$extension")
+            var complete = false
+            try {
+                check(root.isDirectory || root.mkdirs())
+                // Create once on the same serial IO dispatcher as cleanup. A late writer cannot
+                // recreate an unlinked file, and an old sweep cannot remove the new generation.
+                file.outputStream().use { output ->
+                    if (!withContext(Dispatchers.Main.immediate) {
+                        generation == vm.previewGeneration && vm.stream(item) { output.write(it) }
+                    }) return@withContext null
+                }
+                complete = file.length() == item.entry.version.size && generation == vm.previewGeneration
+                file.takeIf { complete }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } finally {
+                if (!complete) file.delete()
             }
-            complete = file.length() == item.entry.version.size
-            return file.takeIf { complete }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return null
-        } finally {
-            if (!complete) file.delete()
         }
     }
 
@@ -78,12 +86,16 @@ internal class TemporaryOpens(private val context: Context) {
             activity.startActivity(intent)
             handedOff = true
         } catch (_: RuntimeException) {
-            file.delete()
+            cleanup.launch { file.delete() }
             Toast.makeText(activity, R.string.no_viewer, Toast.LENGTH_LONG).show()
         }
     }
 
     companion object {
+        // Process lifetime so startup and ViewModel teardown share the same ordering.
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val files = Dispatchers.IO.limitedParallelism(1)
+        private val cleanup = CoroutineScope(SupervisorJob() + files)
         private val types = mapOf(
             "pdf" to "application/pdf", "doc" to "application/msword", "xls" to "application/vnd.ms-excel",
             "ppt" to "application/vnd.ms-powerpoint",

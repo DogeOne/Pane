@@ -22,10 +22,11 @@ import kotlinx.coroutines.*
     val extension = item.entry.extension
     val builtIn = extension == "docx" || extension == "xlsx"
     val large = item.entry.version.size > OFFICE_LIMIT
-    var document by remember { mutableStateOf<OfficeDocument?>(null) }
-    var failed by remember { mutableStateOf(false) }
+    var document by remember(item, vm.previewGeneration) { mutableStateOf<OfficeDocument?>(null) }
+    var failed by remember(item, vm.previewGeneration) { mutableStateOf(false) }
     var staging by remember { mutableStateOf(false) }
-    if (builtIn && !large) LaunchedEffect(item) {
+    if (builtIn && !large) LaunchedEffect(item, vm.previewGeneration) {
+        failed = false
         val data = vm.bytes(item, OFFICE_LIMIT)
         if (data != null) document = withContext(Dispatchers.Default) {
             try { OfficeParser.parse(data, extension == "xlsx") } catch (_: Exception) { null }

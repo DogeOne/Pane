@@ -2,6 +2,7 @@ package dev.pane.app.transport
 
 import com.google.gson.JsonElement
 import com.google.gson.JsonPrimitive
+import dev.pane.app.api.LanFailure
 import dev.pane.app.lan.Endpoint
 import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathGuard
@@ -23,6 +24,7 @@ import java.io.Closeable
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.net.*
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -32,6 +34,16 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 import javax.net.ssl.SSLPeerUnverifiedException
 import java.security.cert.X509Certificate
+
+internal fun IOException.isTerminalProbeFailure(): Boolean = generateSequence<Throwable>(this) { it.cause }.any {
+    it is javax.net.ssl.SSLException || it is ProtocolException || it is InvalidResponse ||
+        it is HostKeyChangedException || it is LanFailure ||
+        (it is StreamResetException && it.errorCode == ErrorCode.PROTOCOL_ERROR)
+}
+
+internal fun IOException.isCallDeadline(callCancelled: Boolean, token: MediaCall?): Boolean =
+    javaClass == InterruptedIOException::class.java && message == "timeout" && callCancelled &&
+        token?.isCancelled != true && !isTerminalProbeFailure()
 
 internal class InvalidResponse(message: String) : IOException(message)
 
@@ -72,6 +84,8 @@ internal class DirectClient(
     private val onEpochChanged: (Long) -> Unit = {}
 ) : Closeable {
     private val closed = AtomicBoolean()
+    // Installed before the first call. Only one guarded route may proceed to TLS.
+    @Volatile internal var claimDial: (() -> Boolean)? = null
     private val trust = HostTrust(pin)
     private val peer = guard.target
     @Volatile var activeEndpoint: Endpoint? = null
@@ -112,6 +126,13 @@ internal class DirectClient(
                     verified.local?.let { bind(InetSocketAddress(it, 0)) }
                     super.connect(endpoint, timeout)
                     checkPath(verified)
+                    claimDial?.let { claim ->
+                        if (!claim()) {
+                            close()
+                            throw SocketException("Another route connected")
+                        }
+                        claimDial = null
+                    }
                 }
                 override fun close() {
                     sockets.remove(this)
@@ -291,7 +312,7 @@ internal class DirectClient(
             if (request.url.encodedPath.startsWith("/v1/remote-desktop") && bytes.size <= 64) {
                 val code = bytes.decodeToString().trim()
                 if (code in setOf("remote_control_disabled", "remote_input_disabled", "remote_clipboard_disabled",
-                        "desktop_unavailable", "ffmpeg_unavailable")) return JsonPrimitive(code)
+                        "desktop_unavailable", "clipboard_no_text", "ffmpeg_unavailable")) return JsonPrimitive(code)
             }
             null
         }
@@ -324,13 +345,23 @@ internal class DirectClient(
             query.forEach { (name, value) -> addQueryParameter(name, value) }
         }.build()
         val exchange = Exchange(verified).also(onExchange)
-        val call = http.newCall(Request.Builder().url(url).headers(headers)
+        // An outer family race already occupies both dial slots. Do not start nested DNS races.
+        val dialer = if (claimDial != null && peer.mode != TransportPathMode.LAN)
+            http.newBuilder().fastFallback(false).build() else http
+        val call = dialer.newCall(Request.Builder().url(url).headers(headers)
             .tag(Exchange::class.java, exchange)
             .method(method, payload?.toRequestBody("application/json".toMediaType())).build())
-        // Limit the initial probe, including TLS and the response, without cutting off media or pairing.
-        if (path == "/v1/diagnostics" && activeEndpoint == null) {
-            call.timeout().timeout(if (peer.mode == TransportPathMode.LAN) 2500L else 8000L, TimeUnit.MILLISECONDS)
+        // Whole-call deadlines include socket setup, TLS and reading the response body.
+        val deadlineMs = when (path) {
+            "/v1/diagnostics" -> if (activeEndpoint != null) 4_000L
+                else if (peer.mode == TransportPathMode.LAN) 2_500L else 8_000L
+            "/v1/shares", "/v1/media/probe" -> 8_000L
+            "/v1/media/position", "/v1/playback/progress", "/v1/remote-desktop/clipboard" -> 3_000L
+            "/v1/remote-desktop/input" -> 2_000L
+            "/v1/remote-desktop/stop", "/v1/media/stop", "/v1/media/cancel" -> 1_500L
+            else -> null
         }
+        deadlineMs?.let { call.timeout().timeout(it, TimeUnit.MILLISECONDS) }
         mediaCall?.attach(call, replace = replaceCall)
         try {
             call.execute().use { response ->
@@ -341,6 +372,12 @@ internal class DirectClient(
             if (trust.changed) {
                 close()
                 throw HostKeyChangedException()
+            }
+            // OkHttp cancels its own call on deadline. An explicit MediaCall cancel, a retired
+            // client or a changed path must never masquerade as a carrier timeout.
+            if (path == "/v1/diagnostics" && e.isCallDeadline(call.isCanceled(), mediaCall)) {
+                checkPath(verified)
+                throw SocketTimeoutException("Diagnostics deadline").apply { initCause(e) }
             }
             throw e
         }

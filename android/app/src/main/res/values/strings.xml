@@ -372,4 +372,19 @@
     <string name="remote_send">Send</string>
     <string name="remote_backspace">Backspace</string>
     <string name="remote_enter">Enter</string>
+    <string name="update_title">App updates</string>
+    <string name="update_version">Current version %1$s</string>
+    <string name="update_check">Check for updates</string>
+    <string name="update_automatic">Check GitHub automatically</string>
+    <string name="update_available">Update available %1$s</string>
+    <string name="update_current">Up to date</string>
+    <string name="update_checking">Checking for updates…</string>
+    <string name="update_download">Download &amp; Install</string>
+    <string name="update_verified">Update verified. Follow the system installation prompt.</string>
+    <string name="update_invalid">Missing or invalid release files or SHA-256 checksum. Installation stopped.</string>
+    <string name="update_failed">Could not check GitHub for updates. Try again later.</string>
+    <string name="update_cancelled">Update cancelled.</string>
+    <string name="remote_no_text">No text on PC clipboard</string>
+    <string name="remote_send_enter">Send + Enter</string>
+    <string name="remote_diagnostics">Stream statistics</string>
 </resources>

@@ -86,7 +86,7 @@ class PlaybackControllerTest {
             }
         }
         val guard = loopbackGuard(server.port)
-        val progress = ResumeProgress(movie, { null }, { null }, {}, {})
+        val progress = ResumeProgress(movie, { null }, { null }, {}, { _, _ -> })
         controller.play(PlaybackRequest(movie, 54_321, progress, { onEpoch ->
             PaneLanApi(BusinessClient("pc", DirectClient(guard, phone, host.pin, onEpoch)) { closed.incrementAndGet() })
         }) {})

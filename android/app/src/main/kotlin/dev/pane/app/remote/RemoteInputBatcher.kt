@@ -98,12 +98,22 @@ internal class RemoteInputBatcher {
     private val RemoteInput.urgent get() = this !is RemoteInput.Move && this !is RemoteInput.Relative
 
     suspend fun sendBatches(send: suspend (List<RemoteInput>) -> Unit) {
-        while (true) {
-            if (pending.isEmpty()) wake.receive()
-            wake.tryReceive()
-            if (pending.none { it.urgent }) withTimeoutOrNull(20L) { wake.receive() }
-            val batch = List(minOf(pending.size, 64)) { pending.removeFirst() }
-            send(batch)
+        var sentAt = 0L
+        try {
+            while (true) {
+                if (pending.isEmpty()) {
+                    wake.receive()
+                    sentAt = System.nanoTime()
+                }
+                wake.tryReceive()
+                val remaining = 12L - (System.nanoTime() - sentAt) / 1_000_000
+                if (remaining > 0 && pending.none { it.urgent }) withTimeoutOrNull(remaining) { wake.receive() }
+                val batch = List(minOf(pending.size, 64)) { pending.removeFirst() }
+                sentAt = System.nanoTime()
+                send(batch)
+            }
+        } finally {
+            pending.clear()
         }
     }
 }

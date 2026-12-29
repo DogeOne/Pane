@@ -79,19 +79,22 @@ class BusinessClient internal constructor(
     companion object {
         fun connect(
             repository: PaneRepository, host: String, guard: DirectPathGuard, invalidateCache: (Long) -> Unit
-        ): BusinessClient = connect(repository, host, guard, null, invalidateCache)
+        ): BusinessClient = connect(repository, host, guard, null, invalidateCache = invalidateCache)
 
         internal fun connect(
             repository: PaneRepository, host: String, guard: DirectPathGuard,
-            expected: PaneRepository.PairingGeneration?, invalidateCache: (Long) -> Unit
+            expected: PaneRepository.PairingGeneration?, claimDial: (() -> Boolean)? = null,
+            invalidateCache: (Long) -> Unit
         ): BusinessClient = repository.track(host, expected, guard.target) { pin, detach ->
-            BusinessClient(host, DirectClient(guard, repository.identity, pin, invalidateCache), repository, detach)
+            val client = DirectClient(guard, repository.identity, pin, invalidateCache)
+            client.claimDial = claimDial
+            BusinessClient(host, client, repository, detach)
         }
     }
 
     val activeEndpoint get() = client.activeEndpoint
-    fun diagnostics() = client.execute("GET", "/v1/diagnostics", null)
-    fun shares() = client.execute("GET", "/v1/shares", null)
+    fun diagnostics(call: MediaCall = MediaCall()) = client.execute("GET", "/v1/diagnostics", null, mediaCall = call)
+    fun shares(call: MediaCall = MediaCall()) = client.execute("GET", "/v1/shares", null, mediaCall = call)
     fun listTrash() = client.execute("GET", "/v1/trash/list", null)
     fun remoteDesktop(call: MediaCall? = null) = client.execute("GET", "/v1/remote-desktop", null, mediaCall = call)
 
@@ -119,12 +122,12 @@ class BusinessClient internal constructor(
     fun requireActive() = client.requireActive()
     fun evictIdleConnections() = client.evictIdleConnections()
 
-    fun getPlaybackProgress(shareId: String, relativePath: String) =
+    fun getPlaybackProgress(shareId: String, relativePath: String, call: MediaCall = MediaCall()) =
         client.execute("GET", "/v1/playback/progress", null,
-            query = mapOf("shareId" to shareId, "relativePath" to relativePath))
+            query = mapOf("shareId" to shareId, "relativePath" to relativePath), mediaCall = call)
 
     fun savePlaybackProgress(shareId: String, relativePath: String, fileVersion: FileVersion,
-                             positionMs: Long, durationMs: Long): Reply {
+                             positionMs: Long, durationMs: Long, call: MediaCall = MediaCall()): Reply {
         require(positionMs in 0..durationMs && durationMs in 1..9007199254740991L)
         return client.execute("PUT", "/v1/playback/progress", JsonObject().apply {
             addProperty("shareId", shareId)
@@ -132,7 +135,7 @@ class BusinessClient internal constructor(
             add("fileVersion", fileVersion.json())
             addProperty("positionMs", positionMs)
             addProperty("durationMs", durationMs)
-        })
+        }, mediaCall = call)
     }
 
     fun post(route: String, value: JsonObject, call: MediaCall? = null,
