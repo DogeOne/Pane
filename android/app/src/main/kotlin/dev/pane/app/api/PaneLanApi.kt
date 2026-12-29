@@ -164,9 +164,14 @@ private fun remoteOptions(monitorIndex: Int, quality: RemoteQuality) = JsonObjec
 // Only recognized desktop errors are local to the viewer. A bare denial still rejects the route.
 private fun Reply.remoteChecked(expected: Int = 200): JsonElement? {
     val obj = body as? JsonObject
-    val code = (obj?.get("code") ?: obj?.get("error") ?: body) as? JsonPrimitive
-    if (code?.isString == true && (status == 403 && code.asString == "remote_control_disabled" ||
-            status == 409 && code.asString == "desktop_unavailable")) throw LanFailure(status, code.asString)
+    val code = ((obj?.get("code") ?: obj?.get("error") ?: body) as? JsonPrimitive)?.takeIf { it.isString }?.asString
+    val recognized = when (code) {
+        "remote_control_disabled", "remote_input_disabled", "remote_clipboard_disabled" -> status == 403
+        "desktop_unavailable" -> status == 409
+        "ffmpeg_unavailable" -> status == 503
+        else -> false
+    }
+    if (recognized) throw LanFailure(status, code)
     return checked(expected)
 }
 
@@ -277,6 +282,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     }
 
     fun pushRemoteClipboard(sessionId: String, text: String, call: MediaCall = MediaCall()) {
+        require(text.length <= 65_536 && '\u0000' !in text)
+        require(text.encodeToByteArray(throwOnInvalidSequence = true).size <= 65_536)
         client.remotePost("clipboard", session(sessionId).apply { addProperty("text", text) }, call).remoteChecked(204)
     }
 

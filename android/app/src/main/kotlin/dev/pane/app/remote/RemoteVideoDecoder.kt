@@ -7,8 +7,29 @@ import android.view.Surface
 import java.io.Closeable
 import kotlin.concurrent.thread
 
+/** close() can race submission on the stream thread. It must return with the surface released. */
 internal interface RemoteFrameSink : Closeable {
     fun submit(frame: RemoteFrame)
+}
+
+/** A standalone SPS/PPS config is not a reference picture, even if the codec accepts it. */
+internal class RemoteFrameGate {
+    private var synchronizedVideo = false
+
+    fun feed(frame: RemoteFrame, enqueue: (Int) -> Boolean) {
+        if (frame.payload.isEmpty()) return
+        val key = frame.flags and FLAG_KEYFRAME != 0
+        val config = frame.flags and FLAG_CONFIG != 0
+        if (!synchronizedVideo && !key && !config) return
+        // A keyframe can include inline SPS/PPS. Marking it CONFIG would discard its picture.
+        val flags = when {
+            key -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+            config -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+            else -> 0
+        }
+        if (!enqueue(flags)) synchronizedVideo = false
+        else if (key) synchronizedVideo = true
+    }
 }
 
 /** Feed Annex-B access units on the stream thread. Drain independently so the last frame
@@ -18,7 +39,8 @@ internal class RemoteVideoDecoder(width: Int, height: Int, surface: Surface) : R
     private val output: Thread
     @Volatile private var closed = false
     @Volatile private var failure: Exception? = null
-    private var synchronizedVideo = false
+    private val gate = RemoteFrameGate()
+    private val renderLock = Any()
 
     init {
         fun start(lowLatency: Boolean): MediaCodec {
@@ -45,7 +67,9 @@ internal class RemoteVideoDecoder(width: Int, height: Int, surface: Surface) : R
             try {
                 while (!closed) {
                     val index = codec.dequeueOutputBuffer(info, 5_000)
-                    if (index >= 0) codec.releaseOutputBuffer(index, true)
+                    if (index >= 0) synchronized(renderLock) {
+                        if (!closed) codec.releaseOutputBuffer(index, true)
+                    }
                 }
             } catch (e: Exception) {
                 if (!closed) failure = e
@@ -54,34 +78,26 @@ internal class RemoteVideoDecoder(width: Int, height: Int, surface: Surface) : R
     }
 
     @Synchronized override fun submit(frame: RemoteFrame) {
+        if (closed) return
         failure?.let { throw it }
-        if (closed || frame.payload.isEmpty()) return
-        val key = frame.flags and FLAG_KEYFRAME != 0
-        val config = frame.flags and FLAG_CONFIG != 0
-        if (!synchronizedVideo && !key && !config) return
-        val index = codec.dequeueInputBuffer(15_000)
-        if (index < 0) {
-            // A dropped reference picture makes subsequent deltas unsafe.
-            synchronizedVideo = false
-            return
+        gate.feed(frame) { flags ->
+            val index = codec.dequeueInputBuffer(15_000)
+            if (index < 0) return@feed false
+            checkNotNull(codec.getInputBuffer(index)).apply { clear(); put(frame.payload) }
+            codec.queueInputBuffer(index, 0, frame.payload.size, frame.ptsUs, flags)
+            true
         }
-        checkNotNull(codec.getInputBuffer(index)).apply { clear(); put(frame.payload) }
-        // A keyframe can include inline SPS/PPS. Marking it CONFIG would discard its picture.
-        val flags = when {
-            key -> MediaCodec.BUFFER_FLAG_KEY_FRAME
-            config -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-            else -> 0
-        }
-        codec.queueInputBuffer(index, 0, frame.payload.size, frame.ptsUs, flags)
-        synchronizedVideo = true
     }
 
     @Synchronized override fun close() {
         if (closed) return
-        closed = true
+        // Output never acquires the submit lock. Exclude late renders even if dequeue outlasts join.
+        synchronized(renderLock) { closed = true }
         try {
             output.join(100)
             codec.stop()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         } catch (_: IllegalStateException) {
             // An invalidated surface can leave a codec in the error state.
         } finally {

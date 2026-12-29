@@ -287,10 +287,11 @@ internal class DirectClient(
         return try { Wire.parse(bytes) }
         catch (_: IllegalArgumentException) {
             if (isSuccessful) throw InvalidResponse("Invalid response JSON")
-            // Accept only the two exact desktop denial codes from a plain-text response.
+            // Keep plain-text errors confined to desktop codes. The API verifies the matching status.
             if (request.url.encodedPath.startsWith("/v1/remote-desktop") && bytes.size <= 64) {
                 val code = bytes.decodeToString().trim()
-                if (code == "remote_control_disabled" || code == "desktop_unavailable") return JsonPrimitive(code)
+                if (code in setOf("remote_control_disabled", "remote_input_disabled", "remote_clipboard_disabled",
+                        "desktop_unavailable", "ffmpeg_unavailable")) return JsonPrimitive(code)
             }
             null
         }
@@ -313,7 +314,12 @@ internal class DirectClient(
                              read: (Response, Exchange, Call) -> T): T {
         val verified = checkPath()
         val payload = body?.let(Wire::canonical)
-        require((payload?.size ?: 0) <= if (path == "/v1/files/upload/chunk") 1500 * 1024 else 65536)
+        val limit = when (path) {
+            "/v1/files/upload/chunk" -> 1500 * 1024
+            "/v1/remote-desktop/input", "/v1/remote-desktop/clipboard" -> 512 * 1024
+            else -> 65_536
+        }
+        require((payload?.size ?: 0) <= limit)
         val url = base.newBuilder().encodedPath(path).apply {
             query.forEach { (name, value) -> addQueryParameter(name, value) }
         }.build()

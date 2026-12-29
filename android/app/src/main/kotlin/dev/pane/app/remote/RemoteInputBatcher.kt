@@ -5,24 +5,45 @@ import com.google.gson.JsonObject
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 
+private val relativeRange = -2000..2000
+private val wheelRange = -2400..2400
+
 sealed class RemoteInput(private val kind: String) {
     data class Move(val point: VideoPoint) : RemoteInput("mouse_move")
-    data class Relative(val dx: Int, val dy: Int) : RemoteInput("mouse_move_rel")
+    data class Relative(val dx: Int, val dy: Int) : RemoteInput("mouse_move_rel") {
+        init { require(dx in relativeRange && dy in relativeRange) }
+    }
     data class Button(val button: String, val action: String, val point: VideoPoint? = null) : RemoteInput("mouse_button") {
         init {
             require(button in setOf("left", "right", "middle"))
             require(action in setOf("down", "up", "click", "dblclick"))
         }
     }
-    data class Wheel(val dy: Int, val dx: Int = 0) : RemoteInput("mouse_wheel")
+    class Wheel(dy: Int, dx: Int = 0) : RemoteInput("mouse_wheel") {
+        val dy = dy.coerceIn(wheelRange)
+        val dx = dx.coerceIn(wheelRange)
+    }
     data class Key(val vk: Int, val modifiers: Set<String> = emptySet(), val action: String = "tap") : RemoteInput("key") {
         init {
-            require(vk in 1..255 && action in setOf("down", "up", "tap"))
-            require(modifiers.all { it in setOf("ctrl", "alt", "shift", "win") })
+            require(allowed(vk, modifiers) && action in setOf("down", "up", "tap"))
+        }
+
+        companion object {
+            private val supported = setOf("ctrl", "alt", "shift", "win")
+            private fun allowed(vk: Int, modifiers: Set<String>) =
+                vk in 1..254 && supported.containsAll(modifiers) &&
+                    !(vk == 0x2e && "ctrl" in modifiers && "alt" in modifiers)
+
+            fun tapOrNull(vk: Int, modifiers: Set<String>): Key? =
+                if (allowed(vk, modifiers)) Key(vk, modifiers) else null
         }
     }
     data class Text(val text: String) : RemoteInput("text") {
-        init { require(text.length in 1..512) }
+        init { require(allowed(text)) }
+
+        companion object {
+            fun allowed(text: String) = text.length in 1..512 && '\u0000' !in text
+        }
     }
 
     fun json() = JsonObject().also { out ->
@@ -63,10 +84,10 @@ internal class RemoteInputBatcher {
         val last = pending.lastOrNull()
         when {
             last is RemoteInput.Move && event is RemoteInput.Move -> pending[pending.lastIndex] = event
-            last is RemoteInput.Relative && event is RemoteInput.Relative -> {
-                fun sum(a: Int, b: Int) = (a.toLong() + b).coerceIn(-32767, 32767).toInt()
-                pending[pending.lastIndex] = RemoteInput.Relative(sum(last.dx, event.dx), sum(last.dy, event.dy))
-            }
+            // Preserve both axes. Start a new event if either sum would exceed the PC's limit.
+            last is RemoteInput.Relative && event is RemoteInput.Relative &&
+                last.dx + event.dx in relativeRange && last.dy + event.dy in relativeRange ->
+                pending[pending.lastIndex] = RemoteInput.Relative(last.dx + event.dx, last.dy + event.dy)
             pending.size >= 256 -> return false // End a stalled session instead of losing a button-up.
             else -> pending.addLast(event)
         }
@@ -81,14 +102,7 @@ internal class RemoteInputBatcher {
             if (pending.isEmpty()) wake.receive()
             wake.tryReceive()
             if (pending.none { it.urgent }) withTimeoutOrNull(20L) { wake.receive() }
-            // Keep even heavily escaped Unicode text within the control request size limit.
-            val batch = buildList {
-                while (pending.isNotEmpty() && size < 64) {
-                    val event = pending.removeFirst()
-                    add(event)
-                    if (event is RemoteInput.Text) break
-                }
-            }
+            val batch = List(minOf(pending.size, 64)) { pending.removeFirst() }
             send(batch)
         }
     }

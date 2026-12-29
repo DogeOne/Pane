@@ -93,7 +93,8 @@ private val accent = Color(0xff83eed6)
                 }
                 return@Box
             }
-            key(session) {
+            // A permission downgrade must not recreate the surface and close the PC's live stream.
+            key(session.sessionId) {
                 DesktopSurface(vm, session, trackpad)
                 Box(Modifier.fillMaxSize().displayCutoutPadding().imePadding().padding(6.dp)) {
                     if (collapsed) {
@@ -125,6 +126,7 @@ private val accent = Color(0xff83eed6)
         val h = constraints.maxHeight
         if (w <= 0 || h <= 0) return@BoxWithConstraints
         val fit = remember(w, h) { RemoteTouchMath.fitRect(w, h, session.streamWidth, session.streamHeight) }
+        val currentSession by rememberUpdatedState(session)
         var transform by remember(fit) { mutableStateOf(VideoTransform()) }
         // Keep the producer buffer fixed while resizing the view. Only the compositor scales the AVC image.
         AndroidView(factory = { context ->
@@ -135,12 +137,13 @@ private val accent = Color(0xff83eed6)
                     private var display: Closeable? = null
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         val surface = holder.surface
-                        display = vm.displayRemote(session) {
+                        display = vm.displayRemote(currentSession) {
                             RemoteVideoDecoder(session.streamWidth, session.streamHeight, surface)
                         }
                     }
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        // The handle cancels the read and releases the codec before we return this Surface.
                         display?.close()
                         display = null
                     }
@@ -279,7 +282,7 @@ private val shortcuts = listOf(
 @Composable private fun RemoteKeys(keyboard: Boolean, showStrip: Boolean, modifier: Modifier, send: (RemoteInput) -> Unit) {
     var armed by remember(showStrip) { mutableStateOf(emptySet<String>()) }
     fun tap(vk: Int, modifiers: Set<String> = emptySet()) {
-        send(RemoteInput.Key(vk, armed + modifiers))
+        RemoteInput.Key.tapOrNull(vk, armed + modifiers)?.let(send)
         armed = emptySet()
     }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -288,7 +291,7 @@ private val shortcuts = listOf(
             val focus = remember { FocusRequester() }
             LaunchedEffect(Unit) { focus.requestFocus() }
             fun submit() {
-                if (text.isNotEmpty()) {
+                if (RemoteInput.Text.allowed(text)) {
                     send(RemoteInput.Text(text))
                     armed = emptySet()
                     text = ""
@@ -296,7 +299,7 @@ private val shortcuts = listOf(
             }
             Surface(shape = RoundedCornerShape(16.dp), color = panel) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextField(text, { if (it.length <= 512) text = it },
+                    TextField(text, { if (it.isEmpty() || RemoteInput.Text.allowed(it)) text = it },
                         Modifier.weight(1f).focusRequester(focus), singleLine = true,
                         placeholder = { Text(stringResource(R.string.remote_type)) },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),

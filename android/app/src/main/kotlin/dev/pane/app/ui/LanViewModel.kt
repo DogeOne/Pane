@@ -1100,8 +1100,11 @@ internal class LanViewModel @JvmOverloads constructor(
                 // A PC allows only one live session. Finish the old stop before creating its replacement.
                 if (previous != null) withContext(NonCancellable) { previous.join() }
                 ensureActive()
-                controller.run(monitorIndex, quality, gate, token, ready = {
-                    state = state.copy(remoteSession = it)
+                controller.run(monitorIndex, quality, gate, token, onSession = { session ->
+                    if (remoteController === controller) state = state.copy(
+                        remoteSession = session,
+                        remoteDesktop = state.remoteDesktop?.copy(allowInput = session.allowInput, allowClipboard = session.allowClipboard)
+                    )
                 }, failed = { error ->
                     if (remoteController === controller) {
                         leaveRemoteControl(remoteError(error, R.string.remote_ended))

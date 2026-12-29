@@ -1,5 +1,6 @@
 package dev.pane.app
 
+import android.media.MediaCodec
 import android.os.Looper
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -91,6 +92,31 @@ class RemoteControlTest {
         assertEquals(2_097_152, RemoteStreamReader.readFrame(max)!!.payload.size)
     }
 
+    @Test fun configDoesNotUnlockDeltasBeforeAQueuedKeyframeOrAfterDroppingAReference() {
+        val gate = RemoteFrameGate()
+        val queued = mutableListOf<Int>()
+        fun feed(flags: Int, accepted: Boolean = true) {
+            gate.feed(RemoteFrame(flags, 0L, picture)) { codecFlags ->
+                if (accepted) queued.add(codecFlags)
+                accepted
+            }
+        }
+        feed(FLAG_CONFIG)
+        feed(0)
+        assertEquals(listOf(MediaCodec.BUFFER_FLAG_CODEC_CONFIG), queued)
+        feed(FLAG_KEYFRAME)
+        feed(0)
+        assertEquals(listOf(MediaCodec.BUFFER_FLAG_KEY_FRAME, 0), queued.takeLast(2))
+        queued.clear()
+        feed(0, accepted = false)
+        feed(FLAG_CONFIG)
+        feed(FLAG_KEYFRAME, accepted = false)
+        feed(0)
+        feed(FLAG_CONFIG or FLAG_KEYFRAME)
+        feed(0)
+        assertEquals(listOf(MediaCodec.BUFFER_FLAG_CODEC_CONFIG, MediaCodec.BUFFER_FLAG_KEY_FRAME, 0), queued)
+    }
+
     @Test fun fittedVideoRejectsLetterboxesOnEitherAxis() = with(RemoteTouchMath) {
         val portrait = fitRect(720, 1280, 1920, 1080)
         assertEquals(VideoRect(0f, 437.5f, 720f, 405f), portrait)
@@ -147,6 +173,26 @@ class RemoteControlTest {
         assertThrows(IllegalArgumentException::class.java) { RemoteInput.Text("😀".repeat(256) + "a") }
     }
 
+    @Test fun fastDragsSplitWithoutLostMovementAcrossBatchesAndWheelIsBounded() = runBlocking {
+        val batcher = RemoteInputBatcher()
+        val deltas = List(201) { RemoteInput.Relative(512, -41) } + List(9) { RemoteInput.Relative(3, -500) }
+        deltas.forEach { assertTrue(batcher.offer(it)) }
+        assertTrue(batcher.offer(RemoteInput.Wheel(Int.MIN_VALUE, Int.MAX_VALUE)))
+        val batches = mutableListOf<List<RemoteInput>>()
+        val sender = launch { batcher.sendBatches { batches.add(it) } }
+        withTimeout(1000L) { while (batches.lastOrNull()?.lastOrNull() !is RemoteInput.Wheel) yield() }
+        sender.cancelAndJoin()
+        assertTrue(batches.size > 1 && batches.all { it.size in 1..64 })
+        val moves = batches.flatten().filterIsInstance<RemoteInput.Relative>()
+        assertTrue(moves.all { it.dx in -2000..2000 && it.dy in -2000..2000 })
+        assertEquals(deltas.sumOf { it.dx }, moves.sumOf { it.dx })
+        assertEquals(deltas.sumOf { it.dy }, moves.sumOf { it.dy })
+        assertThrows(IllegalArgumentException::class.java) { RemoteInput.Relative(-2001, 0) }
+        val wheel = batches.last().last().json()
+        assertEquals(2400, wheel["dx"].asInt)
+        assertEquals(-2400, wheel["dy"].asInt)
+    }
+
     private fun await(condition: () -> Boolean) {
         val main = shadowOf(Looper.getMainLooper())
         repeat(800) {
@@ -185,6 +231,7 @@ class RemoteControlTest {
         @Volatile var denial: Pair<String, MockResponse>? = null
         lateinit var vm: LanViewModel
         lateinit var report: (DirectPathState) -> Unit
+        private var connections = 0
 
         init {
             repo.paired(pc.id, pc.name, host.pin, "192.168.1.2:44771", ByteArray(32) { 7 })
@@ -231,6 +278,7 @@ class RemoteControlTest {
             val factory = viewModelFactory {
                 initializer {
                     LanViewModel(app, { repo }) { _, notify ->
+                        connections++
                         report = notify
                         object : MonitoredPath {
                             override val guard = loopbackGuard(server.port)
@@ -266,6 +314,24 @@ class RemoteControlTest {
         }
 
         fun count(route: String) = requests.count { it.target.substringBefore('?') == REMOTE + route }
+
+        fun assertCanAutoReconnect() {
+            assertEquals(Connection.VERIFIED, vm.state.connection)
+            assertTrue(vm.isConnected(pc.id))
+            vm.rememberAutoConnect(true)
+            val before = connections
+            report(DirectPathState.OFFLINE)
+            await { connections > before && vm.state.available && !vm.state.busy }
+            assertEquals(Screen.SHARES, vm.state.screen)
+        }
+
+        fun clipboard(push: String?): String? {
+            var result: String? = null
+            var completed = false
+            vm.remoteClipboard(push) { result = it; completed = true }
+            await { completed }
+            return result
+        }
 
         fun api() = PaneLanApi(BusinessClient(pc.id, DirectClient(loopbackGuard(server.port), repo.identity, host.pin)) {})
 
@@ -414,6 +480,11 @@ class RemoteControlTest {
         await { f.vm.state.screen == Screen.SHARES }
         assertEquals(R.string.remote_locked, f.vm.state.message?.id)
         assertTrue(f.vm.state.available)
+        f.denial = "/session" to MockResponse.Builder().code(503).body("""{"code":"ffmpeg_unavailable"}""").build()
+        f.vm.startRemoteControl(f.gate, 0, RemoteQuality.BALANCED)
+        await { f.vm.state.screen == Screen.SHARES }
+        assertEquals(R.string.remote_ended, f.vm.state.message?.id)
+        assertTrue(f.vm.state.available)
         f.denial = "/stream" to MockResponse.Builder().code(403).body("""{"error":"remote_control_disabled"}""").build()
         f.start()
         val sink = Sink()
@@ -421,7 +492,61 @@ class RemoteControlTest {
         await { f.count("/stop") == 1 && sink.closed.get() == 1 }
         assertEquals(Screen.SHARES, f.vm.state.screen)
         assertEquals(R.string.remote_disabled, f.vm.state.message?.id)
-        assertTrue(f.vm.state.available)
+        f.assertCanAutoReconnect()
+    }
+
+    @Test fun inputRevocationDropsQueuedEventsAndKeepsVideoClipboardAndReconnect() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        val session = checkNotNull(f.vm.state.remoteSession)
+        f.denial = "/input" to MockResponse.Builder().code(403).body("""{"code":"remote_input_disabled"}""").build()
+        f.vm.remoteInput(RemoteInput.Key(67))
+        f.vm.remoteInput(RemoteInput.Key(68))
+        await { f.vm.state.remoteSession?.allowInput == false }
+        assertEquals(session.copy(allowInput = false), f.vm.state.remoteSession)
+        assertFalse(checkNotNull(f.vm.state.remoteDesktop).allowInput)
+        assertEquals(Screen.REMOTE_DESKTOP, f.vm.state.screen)
+        f.vm.remoteInput(RemoteInput.Key(69))
+        assertEquals("from PC 你好", f.clipboard(null))
+        assertEquals(1, f.count("/input"))
+        assertEquals(1, f.count("/stream"))
+        assertEquals(0, f.count("/stop"))
+        assertEquals(0, sink.closed.get())
+        f.vm.back()
+        await { f.count("/stop") == 1 && sink.closed.get() == 1 }
+        f.assertCanAutoReconnect()
+    }
+
+    @Test fun clipboardPermissionDenialsAreLocalToPullAndPushAndDoNotSuppressReconnect() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        f.denial = "/clipboard" to MockResponse.Builder().code(403).body("""{"code":"remote_clipboard_disabled"}""").build()
+        assertNull(f.clipboard(null))
+        assertNull(f.clipboard("phone"))
+        assertEquals(2, f.count("/clipboard"))
+        assertEquals(Screen.REMOTE_DESKTOP, f.vm.state.screen)
+        assertEquals(Connection.VERIFIED, f.vm.state.connection)
+        f.vm.remoteInput(RemoteInput.Key(67))
+        await { f.count("/input") == 1 }
+        f.denial = null
+        assertEquals("retry", f.clipboard("retry"))
+        assertEquals(0, sink.closed.get())
+        assertEquals(0, f.count("/stop"))
+        f.vm.back()
+        await { f.count("/stop") == 1 && sink.closed.get() == 1 }
+        f.assertCanAutoReconnect()
+    }
+
+    @Test fun bareClipboardDenialStillRejectsTheRoute() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        f.denial = "/clipboard" to MockResponse.Builder().code(403).build()
+        f.vm.remoteClipboard(null) { fail("Bare denial was treated as a clipboard error") }
+        await { f.vm.state.connection == Connection.UNVERIFIED && sink.closed.get() == 1 }
+        assertEquals(R.string.route_refused, f.vm.state.message?.id)
     }
 
     @Test fun disabledDuringInputImmediatelyCancelsVideoAndStops() = Fixture().use { f ->
@@ -435,6 +560,60 @@ class RemoteControlTest {
         assertTrue(f.vm.state.available)
     }
 
+    @Test fun escapedClipboardAndInputFitTheRemoteBodyLimitAndBadClipboardNeverLeavesPhone() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        val escaped = "\n".repeat(65_536)
+        assertEquals(escaped, f.clipboard(escaped))
+        val request = f.requests.single { it.target == "$REMOTE/clipboard" }
+        assertTrue(request.body!!.size > 65_536)
+        assertEquals(escaped, request.json().string("text"))
+        assertNull(f.clipboard("a".repeat(65_537)))
+        assertNull(f.clipboard("é".repeat(32_769)))
+        assertNull(f.clipboard("a\u0000b"))
+        assertEquals(1, f.count("/clipboard"))
+        assertEquals("from PC 你好", f.clipboard(null))
+        assertEquals(0, sink.closed.get())
+        assertEquals(Screen.REMOTE_DESKTOP, f.vm.state.screen)
+        f.api().use { api ->
+            api.remoteInput("sid-0", List(64) { RemoteInput.Text("\u0001".repeat(512)) })
+        }
+        val input = f.requests.single { it.target == "$REMOTE/input" }
+        assertTrue(input.body!!.size > 65_536)
+        assertEquals(64, input.json().getAsJsonArray("events").size())
+        f.vm.back()
+        await { f.count("/stop") == 1 }
+    }
+
+    @Test fun forbiddenShortcutInvalidVirtualKeysAndNulTextStayLocalWhileValidInputContinues() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        val sticky = setOf("ctrl", "alt", "shift")
+        assertNull(RemoteInput.Key.tapOrNull(46, sticky))
+        assertThrows(IllegalArgumentException::class.java) { RemoteInput.Key(46, sticky) }
+        for (vk in listOf(0, 255)) {
+            assertNull(RemoteInput.Key.tapOrNull(vk, emptySet()))
+            assertThrows(IllegalArgumentException::class.java) { RemoteInput.Key(vk) }
+        }
+        assertNotNull(RemoteInput.Key.tapOrNull(254, emptySet()))
+        for (invalid in listOf("hello\u0000world", "😀".repeat(256) + "x")) {
+            assertFalse(RemoteInput.Text.allowed(invalid))
+            assertThrows(IllegalArgumentException::class.java) { RemoteInput.Text(invalid) }
+        }
+        f.vm.remoteInput(checkNotNull(RemoteInput.Key.tapOrNull(46, emptySet())))
+        await { f.count("/input") == 1 }
+        val key = f.requests.single { it.target == "$REMOTE/input" }.json().getAsJsonArray("events").single().asJsonObject
+        assertEquals(46, key["vk"].asInt)
+        assertFalse(key.has("modifiers"))
+        assertEquals("from PC 你好", f.clipboard(null))
+        assertEquals(0, sink.closed.get())
+        assertEquals(Screen.REMOTE_DESKTOP, f.vm.state.screen)
+        f.vm.back()
+        await { f.count("/stop") == 1 }
+    }
+
     @Test fun closingSurfaceReleasesItsDecoderAndNoInvalidBatchesReachTheServer() = Fixture().use { f ->
         f.api().use { api ->
             assertThrows(IllegalArgumentException::class.java) { api.remoteInput("id", emptyList()) }
@@ -446,11 +625,44 @@ class RemoteControlTest {
         val handle = checkNotNull(f.vm.displayRemote(f.vm.state.remoteSession!!) { sink })
         await { sink.received.size == 1 }
         handle.close()
-        await { sink.closed.get() == 1 }
+        assertEquals(1, sink.closed.get())
+        handle.close()
         f.vm.back()
         await { f.count("/stop") == 1 }
         assertEquals(0, f.count("/input"))
         assertEquals(1, sink.closed.get())
+    }
+
+    @Test fun surfaceCloseReleasesSinkSynchronouslyEvenWhileItsProducerIsSubmitting() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val closed = AtomicInteger()
+        var timedOut = false
+        val sink = object : RemoteFrameSink {
+            override fun submit(frame: RemoteFrame) {
+                entered.countDown()
+                timedOut = !release.await(3, TimeUnit.SECONDS)
+                done.countDown()
+            }
+
+            override fun close() {
+                closed.incrementAndGet()
+                release.countDown()
+            }
+        }
+        val handle = checkNotNull(f.vm.displayRemote(f.vm.state.remoteSession!!) { sink })
+        await { entered.count == 0L }
+        handle.close()
+        assertEquals("close must not wait for the main looper", 1, closed.get())
+        assertTrue(done.await(1, TimeUnit.SECONDS))
+        assertFalse("submit held the display lock", timedOut)
+        assertEquals(Screen.REMOTE_DESKTOP, f.vm.state.screen)
+        f.vm.back()
+        await { f.count("/stop") == 1 }
+        assertEquals(1, closed.get())
     }
 
     @Test fun unauthorizedControlRequestRetiresPairingAndStream() = Fixture().use { f ->
