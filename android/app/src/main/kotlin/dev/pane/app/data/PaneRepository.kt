@@ -173,6 +173,10 @@ class PaneRepository internal constructor(
     @Synchronized fun connected(host: String, peer: Endpoint? = null) = active(host) { _, _ ->
         dao.connected(host, now(), peer?.authority())
     }
+    // Editing a destination is not a successful connection. Preserve the last-used ordering.
+    @Synchronized internal fun saveLanAddress(host: String, peer: Endpoint) = active(host) { row, _ ->
+        dao.save(row.copy(lanHint = peer.authority()))
+    }
     @Synchronized fun synced(host: String, peer: Endpoint? = null): Long = active(host) { _, _ ->
         val time = now()
         transaction {

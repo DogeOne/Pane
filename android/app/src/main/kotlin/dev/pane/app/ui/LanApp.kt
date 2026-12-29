@@ -32,7 +32,8 @@ import java.util.Date
 @Composable internal fun LanApp(vm: LanViewModel, activity: MainActivity, pip: Boolean, gate: AuthGate) {
     InstallStatusReceiver.ConfirmWhenUnlocked()
     val state = vm.state
-    BackHandler(state.screen != Screen.COMPUTERS || state.transfer != null && !state.collapsed) { vm.back() }
+    BackHandler(state.screen != Screen.COMPUTERS || state.transfer != null && !state.collapsed ||
+        state.busy && state.connection == Connection.CHECKING) { vm.back() }
     if (state.screen == Screen.PLAYER) {
         vm.playback?.let { PlayerScreen(activity, it, pip, vm) }
         return

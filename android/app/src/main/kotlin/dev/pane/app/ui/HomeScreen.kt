@@ -11,6 +11,8 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -25,6 +27,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,6 +85,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
     var expanded by remember(empty) { mutableStateOf(empty || needsPermission) }
     LaunchedEffect(vm.grant) { if (needsPermission) expanded = true }
     var manual by remember(vm.selected) { mutableStateOf("") }
+    var editingLan by remember { mutableStateOf<Computer?>(null) }
     var editing by remember { mutableStateOf<Computer?>(null) }
     var revoking by remember { mutableStateOf<Computer?>(null) }
     val scroll = rememberScrollState()
@@ -121,7 +125,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                 val active = vm.isConnected(pc.id)
                 ComputerCard(pc, vm.lanAddress(pc.id), vm.remoteAddresses(pc.id), active, !state.busy,
                     open = { if (active) vm.showShares() else connect(pc) },
-                    remote = { editing = pc }, revoke = { revoking = pc })
+                    editLan = { editingLan = pc }, remote = { editing = pc }, revoke = { revoking = pc })
             }
         }
         DiscoveryCard(vm, activity, expanded, { expanded = !expanded }, broad, ::find, addressFocus, manual) { manual = it }
@@ -134,6 +138,13 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
         if (focusAddress && broad) addressFocus.requestFocus()
         focusAddress = false
         reveal = false
+    }
+    editingLan?.let { pc ->
+        LanAddressDialog(pc, vm, broad, dismiss = { editingLan = null }) { address, connect ->
+            manual = ""
+            editingLan = null
+            vm.saveLanAddress(pc.id, address, connect)
+        }
     }
     editing?.let { RemoteAddressDialog(it, vm) { editing = null } }
     revoking?.let { RetireDialog(vm, it) { revoking = null } }
@@ -188,7 +199,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
 
 @Composable private fun ComputerCard(
     pc: Computer, address: String?, remoteAddresses: RemoteAddresses, active: Boolean, enabled: Boolean,
-    open: () -> Unit, remote: () -> Unit, revoke: () -> Unit
+    open: () -> Unit, editLan: () -> Unit, remote: () -> Unit, revoke: () -> Unit
 ) {
     var menu by remember { mutableStateOf(false) }
     val canOpen = enabled && !pc.revoked
@@ -207,6 +218,8 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                 if (!pc.revoked) Box {
                     GlyphButton(Glyph.MoreVertical, R.string.computer_options, enabled = enabled) { menu = true }
                     DropdownMenu(menu, { menu = false }) {
+                        DropdownMenuItem(text = { Text(stringResource(R.string.edit_lan_address)) },
+                            onClick = { menu = false; editLan() }, enabled = enabled)
                         DropdownMenuItem(text = { Text(stringResource(R.string.remote_address)) },
                             onClick = { menu = false; remote() }, enabled = enabled)
                         DropdownMenuItem(text = { Text(stringResource(R.string.revoke), color = MaterialTheme.colorScheme.error) },
@@ -302,7 +315,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
             if (expanded) Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (broad) {
-                    OutlinedButton(find) { Text(stringResource(R.string.scan_lan)) }
+                    OutlinedButton(find, enabled = !vm.state.busy) { Text(stringResource(R.string.scan_lan)) }
                 } else if (Build.VERSION.SDK_INT >= 37) {
                     if (vm.state.message?.id != vm.grant.guidanceRes) {
                         Text(stringResource(vm.grant.guidanceRes), style = MaterialTheme.typography.bodyMedium)
@@ -324,10 +337,21 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                             label = { Text(stringResource(R.string.nearby_pc, index + 1, hint.fingerprintPrefix.takeLast(6))) })
                     }
                 }
-                if (broad) OutlinedTextField(manual, changeAddress, singleLine = true,
-                    modifier = Modifier.fillMaxWidth().focusRequester(addressFocus), shape = RoundedCornerShape(12.dp),
-                    label = { Text(stringResource(R.string.business_address)) },
-                    placeholder = { Text(stringResource(R.string.business_example)) })
+                if (broad) {
+                    val invalid = remember(manual) { manual.isNotBlank() && parseLanAddress(manual) == null }
+                    OutlinedTextField(manual, changeAddress, singleLine = true, isError = invalid,
+                        modifier = Modifier.fillMaxWidth().focusRequester(addressFocus), shape = RoundedCornerShape(12.dp),
+                        label = { Text(stringResource(R.string.business_address)) },
+                        placeholder = { Text(stringResource(R.string.business_example)) },
+                        supportingText = { Text(stringResource(if (invalid) R.string.invalid_endpoint else R.string.lan_address_hint)) },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = {
+                            if (!invalid) {
+                                defaultKeyboardAction(ImeAction.Done)
+                                vm.connectManual(manual)
+                            }
+                        }))
+                }
             }
         }
     }
@@ -344,6 +368,39 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
             }
         },
         dismissButton = { TextButton(dismiss) { Text(stringResource(R.string.cancel)) } })
+}
+
+@Composable private fun LanAddressDialog(
+    pc: Computer, vm: LanViewModel, broad: Boolean, dismiss: () -> Unit, save: (String, Boolean) -> Unit
+) {
+    var value by remember(pc.id) { mutableStateOf(vm.lanAddress(pc.id).orEmpty()) }
+    val valid = remember(value) { parseLanAddress(value) != null }
+    val invalid = value.isNotBlank() && !valid
+    val enabled = valid && !vm.state.busy
+    AlertDialog(onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.edit_lan_address)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(pc.name, style = MaterialTheme.typography.titleSmall)
+                OutlinedTextField(value, { value = it }, singleLine = true, isError = invalid,
+                    modifier = Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.business_address)) },
+                    supportingText = { Text(stringResource(if (invalid) R.string.invalid_endpoint else R.string.lan_address_hint)) })
+                if (!broad) Text(stringResource(vm.grant.guidanceRes), style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            Button({ save(value, broad) }, enabled = enabled) {
+                Text(stringResource(if (broad) R.string.save_and_connect else R.string.remote_save))
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(dismiss) { Text(stringResource(R.string.cancel)) }
+                if (broad) TextButton({ save(value, false) }, enabled = enabled) {
+                    Text(stringResource(R.string.save_only))
+                }
+            }
+        })
 }
 
 @Composable private fun RemoteAddressDialog(pc: Computer, vm: LanViewModel, dismiss: () -> Unit) {
