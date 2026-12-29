@@ -22,9 +22,11 @@ import (
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/pairing"
 	"pane/daemon/internal/store"
+	"pane/daemon/internal/version"
 )
 
-const usage = `panectl [--data-dir DIR] status | devices | revoke DEVICE
+const usage = `panectl --version
+panectl [--data-dir DIR] status | devices | revoke DEVICE
 panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT]
 panectl [--data-dir DIR] wan status | disable
 panectl [--data-dir DIR] wan enable [--overlay] [--endpoint host:port]
@@ -53,10 +55,18 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	f.SetOutput(out)
 	f.Usage = func() { fmt.Fprintln(out, usage) }
 	dir := f.String("data-dir", admin.DefaultDir(), "paned data directory")
+	printVersion := f.Bool("version", false, "print the version and exit")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	args = f.Args()
+	if *printVersion {
+		if len(args) != 0 {
+			return errors.New(usage)
+		}
+		_, err := fmt.Fprintln(out, version.Format("panectl"))
+		return err
+	}
 	if len(args) == 0 {
 		return errors.New(usage)
 	}

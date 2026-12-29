@@ -14,9 +14,8 @@ import (
 
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/desktop"
+	"pane/daemon/internal/version"
 )
-
-var version = "dev"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -52,7 +51,7 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer, start f
 		return 2
 	}
 	if *printVersion {
-		fmt.Fprintln(out, "pane-desktop", version)
+		fmt.Fprintln(out, version.Format("pane-desktop"))
 		return 0
 	}
 	if cfg.DataDir == "" {

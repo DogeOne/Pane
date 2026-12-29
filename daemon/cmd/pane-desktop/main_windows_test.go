@@ -8,6 +8,7 @@ import (
 
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/desktop"
+	"pane/daemon/internal/version"
 )
 
 func TestCLI(t *testing.T) {
@@ -15,7 +16,7 @@ func TestCLI(t *testing.T) {
 		arg, want string
 		code      int
 	}{
-		{"--version", "pane-desktop " + version + "\n", 0}, {"--help", "", 0}, {"--unknown=private", "", 2}, {"unexpected", "", 2},
+		{"--version", version.Format("pane-desktop") + "\n", 0}, {"--help", "", 0}, {"--unknown=private", "", 2}, {"unexpected", "", 2},
 	} {
 		var out, diag bytes.Buffer
 		code := run(t.Context(), []string{tc.arg}, &out, &diag, nil)

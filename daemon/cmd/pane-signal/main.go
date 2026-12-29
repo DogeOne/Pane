@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -15,23 +17,38 @@ import (
 	"time"
 
 	"pane/daemon/internal/signalrelay"
+	"pane/daemon/internal/version"
 )
 
-func main() {
+func parseArgs(args []string, out io.Writer) (signalrelay.Config, string) {
 	var cfg signalrelay.Config
-	addr := flag.String("listen", "127.0.0.1:8080", "HTTP host:port")
-	flag.IntVar(&cfg.MaxChannels, "max-channels", 2048, "maximum live channels")
-	flag.IntVar(&cfg.MaxPerChannel, "max-per-channel", 16, "messages retained per channel")
-	flag.DurationVar(&cfg.TTL, "ttl", time.Minute, "retention (clamped to 10s..120s)")
-	flag.Int64Var(&cfg.MaxBodyBytes, "max-body-bytes", signalrelay.MaxBody, "POST limit (maximum 16384)")
-	flag.Parse()
+	f := flag.NewFlagSet("pane-signal", flag.ExitOnError)
+	printVersion := f.Bool("version", false, "print the version and exit")
+	addr := f.String("listen", "127.0.0.1:8080", "HTTP host:port")
+	f.IntVar(&cfg.MaxChannels, "max-channels", 2048, "maximum live channels")
+	f.IntVar(&cfg.MaxPerChannel, "max-per-channel", 16, "messages retained per channel")
+	f.DurationVar(&cfg.TTL, "ttl", time.Minute, "retention (clamped to 10s..120s)")
+	f.Int64Var(&cfg.MaxBodyBytes, "max-body-bytes", signalrelay.MaxBody, "POST limit (maximum 16384)")
+	f.Parse(args)
+	if *printVersion && f.NArg() == 0 {
+		fmt.Fprintln(out, version.Format("pane-signal"))
+		return cfg, ""
+	}
 	_, port, err := net.SplitHostPort(*addr)
 	_, portErr := strconv.ParseUint(port, 10, 16)
-	if err != nil || portErr != nil || cfg.MaxChannels < 1 || cfg.MaxPerChannel < 1 || cfg.MaxBodyBytes < 1 || flag.NArg() != 0 {
+	if err != nil || portErr != nil || cfg.MaxChannels < 1 || cfg.MaxPerChannel < 1 || cfg.MaxBodyBytes < 1 || f.NArg() != 0 {
 		log.Fatal("expected host:port and positive limits")
 	}
 	cfg.TTL = max(10*time.Second, cfg.TTL)
-	ln, err := net.Listen("tcp", *addr)
+	return cfg, *addr
+}
+
+func main() {
+	cfg, addr := parseArgs(os.Args[1:], os.Stdout)
+	if addr == "" {
+		return
+	}
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
 	}

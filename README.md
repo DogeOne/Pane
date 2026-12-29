@@ -10,30 +10,51 @@
 </p>
 
 <p align="center">
-  <img alt="Pane P1 LAN MVP" src="https://img.shields.io/badge/Pane-P1%20LAN%20MVP-006b59?style=flat-square&color=006b59&labelColor=172d29">
+  <img alt="Pane v1.0.0" src="https://img.shields.io/badge/Pane-v1.0.0-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Windows Go 1.27" src="https://img.shields.io/badge/Windows-Go%201.27-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Android API 28+" src="https://img.shields.io/badge/Android-API%2028%2B-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Player Media3" src="https://img.shields.io/badge/Player-Media3-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
 </p>
 
-Share folders and local AI agents from Windows and access them directly over LAN or WAN on Android — combining **Explorer-grade file management, zero-download direct viewers & APK stream-install, an iOS-style filmstrip media player, and direct LAN ↔ WAN connectivity**. Includes Windows `StrCmpLogicalW` natural sorting, multi-color file-type icons & verified-handle APK real app icon extraction, long-press breadcrumb full-path popup, in-memory TXT/MD/GBK/DOCX/XLSX & native PDF viewers, `PackageInstaller` APK stream-install, original audio streaming, background foreground-service transfer queue with selective retry, remembered IP/port with optional auto-connect, in-place desktop share permission editing, tag-based soft trash, multi-audio & WebVTT/PGS subtitles, **opt-in direct WAN access (global IPv6, public IPv4/DDNS, and optional Tailscale/WireGuard overlay with auto-learned PC remote endpoints, automatic LAN → WAN failover on 5G/external Wi-Fi, LAN-only pairing, and pinned TLS 1.3 mTLS throughout)**, plus local Orca bridge and Moonlight remote entry. Currently shipping the **P1–P6 LAN + Direct WAN feature-complete debug build**.
+**Pane v1.0.0** lets you browse Windows shares, open documents and stream media from an Android phone. Pair once on your LAN. Files stay on the PC until you choose to transfer them.
+
+- **Explorer on Android.** Browse in Windows natural order, search, pin favorites and rename or move folders atomically. Multi-color file icons distinguish formats, including app icons extracted from compiled APKs. Long-press a breadcrumb to see the full path. Soft trash hides items until you restore them or confirm recycling on the PC.
+- **Open without a separate download.** Read TXT and Markdown (including GBK), PDF, DOCX and XLSX. Stream APKs into Android’s package installer, listen to original audio or queue background transfers with selective retries.
+- **Video.** Seek with a two-level adaptive filmstrip centered on the current frame. Long titles scroll in a marquee. Switch audio tracks, select WebVTT captions or use PGS subtitle burn-in.
+- **Stay connected.** Windows shares mDNS port 5353 with other responders and refreshes advertisements after DHCP changes. Android automatically recovers stale IPs via mDNS, lets you edit LAN settings on each computer card and reconnects when you return from the background. Windows tray autostart (`--minimized`) is off by default.
+- **Away from home.** Opt in to direct WAN over public IPv6, public IPv4 with DDNS, or a Tailscale/WireGuard overlay. LAN and direct WAN can coexist with proxies and VPNs when a physical route is available. Pairing stays LAN-only and both paths use pinned TLS 1.3 mutual authentication.
+- **Changing addresses.** The optional [P6.5 self-hosted `pane-signal` mailbox](docs/p6/SIGNALING-SELF-HOST.md) enables A1 encrypted dynamic rendezvous. This zero-knowledge relay holds short-lived ciphertext and can see connection metadata. Files and media travel directly between paired devices.
+- **Optional controls.** A standalone remote desktop shortcut opens Moonlight for a Sunshine host. App Lock and Screenshot protection are separate Android settings, both off by default.
 
 ## Quick start
 
 **1 · Build both ends**
 
-Open Windows PowerShell 5.1 in the repository root. The scripts use Go 1.27.5 at `D:\Agent\Tools\go\bin`, FFmpeg and FFprobe 9.1 at `D:\Agent\Tools\ffmpeg\bin`, JDK 17.0.4 at `D:\Program Files\Java\jdk-17.0.4` and the Android SDK at `D:\Android\Sdk` (API 37, Build Tools 36.0.0). The first build needs internet access for dependencies.
+Run Windows PowerShell 5.1 from the repository root. The reference setup uses Go 1.27.5, FFmpeg and FFprobe 9.1, JDK 17 and Android SDK 37 (Build Tools 36.0.0). For a first checkout, run the development checks with network access to populate the dependency caches.
 
 ```powershell
+# Development verification and debug builds
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
+
+# Offline v1.0.0 release with a reusable local signing key
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
-After all six stages pass, install `build/pane-debug.apk` on the phone (automatically follows Simplified Chinese or English system locales). Beside it are the lightweight desktop app `build/pane-desktop.exe`, CLI tools `paned.exe` / `panectl.exe`, and `build/SHA256SUMS.txt`. For an Android-only build, run the command below and install `android/app/build/outputs/apk/debug/app-debug.apk`.
+The development script writes the Windows tools and `pane-debug.apk` to `build/`. The release script runs Go vet and tests, Android unit tests and lint, then packages four versioned Windows programs, the Linux amd64 relay and an R8-minified APK. Find these outputs in `build/release/` or set `-OutputDir`.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug
-```
+| Release file | Use |
+| --- | --- |
+| `pane-windows-amd64-v1.0.0.zip` | Extract to a permanent folder. Run the desktop app there, or use the CLI. |
+| `pane-v1.0.0-release.apk` | Install on Android. Updates require the same signing key. |
+| `pane-signal-linux-amd64-v1.0.0` | Optional Linux relay. Follow the [self-hosting guide](docs/p6/SIGNALING-SELF-HOST.md). |
+| `SHA256SUMS.txt` | Check each file with `Get-FileHash`. The manifest includes sizes, tool versions and the Git commit. |
+
+**Signing.** The release builder prefers the complete set of `PANE_KEYSTORE_PATH`, `PANE_KEYSTORE_PASSWORD`, `PANE_KEY_ALIAS` and `PANE_KEY_PASSWORD`. Alternatively, set `storeFile`, `storePassword`, `keyAlias` and `keyPassword` in the ignored `android/keystore.properties`. Relative paths start at `android/`. Incomplete credentials fail the build.
+
+Without either source, `-GenerateLocalKeystore` creates or reuses a PKCS12 key and plaintext password file in `build/release-signing/`. Back up both privately before cleaning `build/`. Never distribute them. Omitting the flag with no credentials yields `pane-v1.0.0-release-unsigned.apk`, which requires signing before installation.
+
+The release builder accepts `PANE_GO_BIN`, `PANE_FFMPEG_BIN`, `JAVA_HOME` and `ANDROID_HOME` or `ANDROID_SDK_ROOT`. It also searches `PATH` and the reference tool locations. Use `-SkipTests` only after verification. The examples below use the development output paths. For a release, substitute your extracted Windows folder.
 
 **2 · Option A: Double-click the Windows desktop app (recommended)**
 
@@ -41,7 +62,7 @@ Connect both devices to the same private LAN. You do not need to disable Clash /
 
 1. Double-click `.\build\pane-desktop.exe` (if FFmpeg is not on `PATH`, pass `--ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'` or place `ffmpeg.exe` and `ffprobe.exe` beside `pane-desktop.exe` or under `build\ffmpeg\bin\`).
 2. In the bilingual desktop panel, click **Add share** to pick a folder with the native Windows dialog and select its permissions (for video playback, grant browse, stat and preview).
-3. Click **Generate pairing QR** (automatically filters out virtual/VPN adapters and embeds the physical LAN IP). On Android, unlock Pane → **Pair a computer** → **Scan QR code** → **Verify invitation**.
+3. Click **Generate pairing QR** (automatically filters out virtual/VPN adapters and embeds the physical LAN IP). On Android, open Pane → **Pair a computer** → **Scan QR code** → **Verify invitation**.
 4. Compare **all six digits** on both screens and click **Approve** on the PC only when they match. Closing the window minimizes Pane to the system tray without interrupting playback.
 
 **3 · Option B: Headless CLI (optional)**
@@ -61,7 +82,7 @@ Android also supports mDNS discovery (**Find computers**) and manual numeric IP 
 
 > [!IMPORTANT]
 > **Security boundaries and proxy coexistence**<br>
-> Windows browser proxies / Clash (including TUN mode with LAN direct) and Android VPNs / Private DNS can remain enabled: Android binds LAN sockets directly to the physical Wi-Fi/Ethernet `Network`, while Windows verifies hardware interface status, on-link subnet routing, kernel Winsock 4-tuples, and pinned TLS 1.3 mTLS. Traffic routed into a virtual/VPN interface, off-subnet hop or captive portal still fails closed.<br>
+> Windows browser proxies / Clash (including TUN mode with LAN direct) and Android VPNs / Private DNS can remain enabled: Android binds LAN sockets directly to the physical Wi-Fi/Ethernet `Network`, while Windows verifies hardware interface status, on-link subnet routing, kernel Winsock 4-tuples, and pinned TLS 1.3 mTLS. On the LAN, traffic routed into a virtual/VPN interface, off-subnet hop or captive portal still fails closed.<br>
 > Discovery grants no access; keep invitations private and revoke devices anytime from Pane Desktop or `panectl revoke DEVICE_ID`. On Android 17 (API 37), general discovery and manual IP require `ACCESS_LOCAL_NETWORK`, while the system picker grants access only to the selected service.
 
 > [!WARNING]
@@ -108,7 +129,7 @@ Android also supports mDNS discovery (**Find computers**) and manual numeric IP 
 
 ## Command reference
 
-Use `.\build\` for the packaged programs. Run the last two commands from `daemon/` with Go on PATH and `CGO_ENABLED=0`.
+Use `.\build\` for the packaged programs. Run the last command from `daemon/` with Go on PATH and `CGO_ENABLED=0`.
 
 | Command | Purpose |
 | --- | --- |
@@ -118,7 +139,7 @@ Use `.\build\` for the packaged programs. Run the last two commands from `daemon
 | `scripts/verify-all.ps1` | Audit, test, build, verify the APK and write `build/SHA256SUMS.txt`. |
 | `scripts/build-android.ps1` | Run Android unit tests and assemble debug by default. Accepts Gradle task names. |
 | `scripts/check-env.ps1 -Json` | Inspect tool versions and availability without changing system settings. |
-| `go run ./cmd/pane-agent-probe` | Inspect local Codex and Antigravity CLI capabilities without writing to sessions. |
+| `pane-signal` | Optional encrypted signaling mailbox. All four programs accept `--version` and `--help`. |
 | `go run ./cmd/pane-bench -duration 5s` | Compare synthetic HTTP/2 and Pion DataChannel traffic on loopback. |
 
 ## Documentation
@@ -130,10 +151,8 @@ Use `.\build\` for the packaged programs. Run the last two commands from `daemon
 | Protocol | [Wire rules and schemas](shared/protocol/README.md) · [Go ↔ Kotlin vectors](shared/vectors/v1-interop.json) |
 | Setup and trust | [01 Dependencies](docs/p0/01-build-and-deps.md) · [02 Pairing](docs/p0/02-pairing-and-revocation.md) · [03 Direct paths](docs/p0/03-direct-and-clash.md) |
 | Media and files | [04 Concurrency](docs/p0/04-playback-and-concurrency.md) · [05 Transcoding](docs/p0/05-transcode-and-seek.md) · [06 File boundaries](docs/p0/06-file-boundary-and-recycle.md) |
-| Desktop and recovery | [07 Agents](docs/p0/07-agent-adapters.md) · [08 Receipts](docs/p0/08-idempotency-and-recovery.md) · [09 Notifications](docs/p0/09-notifications.md) · [10 Power](docs/p0/10-lid-and-login.md) |
+| Desktop and recovery | [08 Receipts](docs/p0/08-idempotency-and-recovery.md) · [09 Notifications](docs/p0/09-notifications.md) · [10 Power](docs/p0/10-lid-and-login.md) |
 
-## Current status and test coverage
+## Device testing
 
-- **Verified locally (P0–P4).** Covers the Windows tray/WebView2 desktop app `pane-desktop.exe`, proxy/VPN-coexisting direct LAN binding, Windows `StrCmpLogicalW` sorting, verified thumbnails & filmstrips, search/favorites/SHA-256 transfers/organize, tag-based soft trash & desktop OS Recycle Bin confirmation, multi-audio/WebVTT/PGS playback, Codex App Server & Antigravity ACP managed sessions/approvals/direct event catch-up, and Sunshine probe + official Moonlight launch. Both runtimes verify the same v1 vectors.
-- **Pending on physical hardware.** The diagrams illustrate the design. Newly integrated P2 file mutations, P3 subtitle tracks and P4 live model turns passed scripted/offline suites; run the [physical checklist](docs/p1/MANUAL-DEVICE-CHECKLIST.md) on real hardware for full end-to-end validation.
-- **Planned next (P5–P6).** Public IPv6/IPv4 WebRTC direct connectivity, deep lockscreen/lid remote desktop validation, and signed Release APK / Windows installer packages remain separate milestones.
+The illustrations show the intended flow. Use the [device checklist](docs/p1/MANUAL-DEVICE-CHECKLIST.md) to check camera pairing, network changes, hardware decoding and background playback on your devices.
