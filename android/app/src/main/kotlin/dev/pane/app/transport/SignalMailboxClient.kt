@@ -114,9 +114,11 @@ internal fun isLoopbackSignalUrl(origin: String): Boolean {
         rest == "[::1]" || rest.startsWith("[::1]:")
 }
 
-data class SignalReceipt(val seq: Long, val expiresAtUtc: Instant)
+private const val BOOT_HEADER = "Pane-Relay-Boot"
+internal class RelayThrottled(val retrySeconds: Long) : IOException("Signal relay HTTP 429")
+data class SignalReceipt(val seq: Long, val expiresAtUtc: Instant, val boot: String? = null)
 data class SignalPollResult(val plaintexts: List<ByteArray>, val nextAfter: Long)
-data class SignalBoxBatch(val envelopes: List<SignalBoxEnvelope>, val nextAfter: Long)
+data class SignalBoxBatch(val envelopes: List<SignalBoxEnvelope>, val nextAfter: Long, val boot: String? = null)
 
 /**
  * Blind relay client for pane-signal. Never follows redirects, enforces 1 MiB response cap,
@@ -182,12 +184,12 @@ class SignalMailboxClient(
             .url("$baseUrl/v1/signal/channels/$channelId/messages")
             .post(bodyBytes.toRequestBody("application/json".toMediaType()))
             .build()
-        val obj = executeJson(request, expectedStatus = 201, timeoutSeconds = 6L, call = call)
+        val (obj, boot) = executeJson(request, expectedStatus = 201, timeoutSeconds = 6L, call = call)
         return try {
             obj.exactly("seq", "expiresAtUtc")
             val seq = obj.number("seq")
             require(seq > 0)
-            SignalReceipt(seq, obj.utc("expiresAtUtc"))
+            SignalReceipt(seq, obj.utc("expiresAtUtc"), boot)
         } catch (e: RuntimeException) {
             throw InvalidResponse("Invalid signal receipt")
         }
@@ -197,15 +199,17 @@ class SignalMailboxClient(
         channelId: String,
         after: Long = 0L,
         waitSeconds: Int = 0,
-        call: MediaCall = MediaCall()
+        call: MediaCall = MediaCall(),
+        expectedBoot: String? = null
     ): SignalBoxBatch {
         require(SignalBox.isValidChannel(channelId))
         require(after >= 0L && waitSeconds in 0..25)
         val request = Request.Builder()
             .url("$baseUrl/v1/signal/channels/$channelId/messages?after=$after&wait=$waitSeconds")
+            .apply { if (expectedBoot != null) header(BOOT_HEADER, expectedBoot) }
             .get()
             .build()
-        val obj = executeJson(request, expectedStatus = 200, timeoutSeconds = (waitSeconds + 6).toLong(), call = call)
+        val (obj, boot) = executeJson(request, expectedStatus = 200, timeoutSeconds = (waitSeconds + 6).toLong(), call = call)
         return try {
             obj.exactly("messages")
             val messagesEl = obj["messages"]
@@ -213,22 +217,21 @@ class SignalMailboxClient(
             var cursor = after
             val out = mutableListOf<SignalBoxEnvelope>()
             for (el in messagesEl.asJsonArray) {
-                require(el.isJsonObject)
-                val item = el.asJsonObject
-                item.exactly("seq", "receivedAtUtc", "expiresAtUtc", "envelope")
-                val seq = item.number("seq")
-                item.utc("receivedAtUtc")
-                item.utc("expiresAtUtc")
+                val item = el as? JsonObject ?: continue
+                val seq = runCatching { item.number("seq") }.getOrNull() ?: continue
                 if (seq <= cursor) continue
                 cursor = seq
                 val envelope = runCatching {
+                    item.exactly("seq", "receivedAtUtc", "expiresAtUtc", "envelope")
+                    item.utc("receivedAtUtc")
+                    item.utc("expiresAtUtc")
                     val envEl = item["envelope"]
                     require(envEl != null && envEl.isJsonObject)
                     SignalBoxEnvelope.parse(envEl.asJsonObject)
                 }.getOrNull()
                 if (envelope != null) out.add(envelope)
             }
-            SignalBoxBatch(out, cursor)
+            SignalBoxBatch(out, cursor, boot)
         } catch (e: RuntimeException) {
             throw InvalidResponse("Invalid signal batch")
         }
@@ -253,11 +256,15 @@ class SignalMailboxClient(
         expectedStatus: Int,
         timeoutSeconds: Long,
         call: MediaCall
-    ): JsonObject {
+    ): Pair<JsonObject, String?> {
         val okCall = http.newCall(request)
         okCall.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS)
         call.attach(okCall)
         okCall.execute().use { response ->
+            if (response.code == 429) {
+                val seconds = response.header("Retry-After")?.toLongOrNull() ?: 1L
+                throw RelayThrottled(seconds.coerceIn(1L, 30L))
+            }
             if (response.code != expectedStatus) {
                 throw IOException("Signal relay HTTP ${response.code}")
             }
@@ -272,7 +279,7 @@ class SignalMailboxClient(
                 throw InvalidResponse("Invalid signal JSON")
             }
             if (!parsed.isJsonObject) throw InvalidResponse("Expected JSON object")
-            return parsed.asJsonObject
+            return parsed.asJsonObject to response.header(BOOT_HEADER)?.takeIf { it.length in 1..128 && it.all { c -> c in '!'..'~' } }
         }
     }
 

@@ -1,5 +1,6 @@
 package dev.pane.app.transport
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
 import dev.pane.app.auth.*
@@ -140,7 +141,7 @@ class BusinessClient internal constructor(
 
     fun post(route: String, value: JsonObject, call: MediaCall? = null,
              query: Map<String, String> = emptyMap(), gate: AuthGate? = null, token: OperationAuthToken? = null): Reply {
-        require(route in setOf("files/browse", "files/search", "files/stat", "files/organize",
+        require(route in setOf("files/browse", "files/search", "files/resolve", "files/stat", "files/organize",
             "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/upload/status", "files/download/chunk",
             "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
             "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
@@ -157,6 +158,31 @@ class BusinessClient internal constructor(
         value.exactly("shareId", "relativePath", "fileVersion")
         val label = hostId + " / " + value.string("shareId") + "/" + value.string("relativePath")
         return Target(OperationType.DELETE_FILE, label, Wire.canonical(value).sha256().hex())
+    }
+
+    internal fun trashBatchTarget(requests: List<JsonObject>): Target {
+        require(requests.isNotEmpty())
+        val snapshot = JsonArray()
+        requests.forEach {
+            it.exactly("shareId", "relativePath", "fileVersion")
+            snapshot.add(it)
+        }
+        return Target(OperationType.DELETE_FILE, hostId, Wire.canonical(snapshot).sha256().hex())
+    }
+
+    // Consume the strong grant exactly once. Each resulting operation can send only its
+    // own frozen payload, only once, even on an ambiguous network failure.
+    internal fun authorizeTrashBatch(requests: List<JsonObject>, gate: AuthGate, token: OperationAuthToken): List<() -> Reply> {
+        val snapshot = requests.map { it.deepCopy() }
+        check(gate.consume(token, trashBatchTarget(snapshot)))
+        return snapshot.map { request ->
+            val used = java.util.concurrent.atomic.AtomicBoolean()
+            val send: () -> Reply = {
+                check(used.compareAndSet(false, true))
+                client.execute("POST", "/v1/trash/tag", request)
+            }
+            send
+        }
     }
 
     fun deleteTarget(envelope: JsonObject): Target {

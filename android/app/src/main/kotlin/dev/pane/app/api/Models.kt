@@ -26,7 +26,7 @@ data class Diagnostics(
 )
 data class RemoteMonitor(
     val index: Int, val name: String, val width: Int, val height: Int,
-    val x: Int = 0, val y: Int = 0, val primary: Boolean = false
+    val x: Int = 0, val y: Int = 0, val primary: Boolean = false, val displayId: String? = null
 )
 
 data class RemoteDesktop(

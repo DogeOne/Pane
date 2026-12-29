@@ -391,4 +391,10 @@
     <string name="photo_save">保存</string>
     <string name="photo_share">分享</string>
     <string name="upload_still_pending">电脑未能确认所有上传结果。未重新发送任何文件。</string>
+    <string name="remote_layout_changed">显示器布局已变化，已刷新列表。请重新选择显示器。</string>
+    <string name="file_select">选择</string>
+    <string name="select_loaded">全选已加载</string>
+    <string name="selected_count">已选择 %1$d 项</string>
+    <string name="batch_collision">目标文件夹中已有同名项目，或所选项目重名。请选择其他文件夹或调整选择。</string>
+    <string name="batch_result">成功 %1$d 项，失败 %2$d 项，待确认 %3$d 项。</string>
 </resources>

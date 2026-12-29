@@ -84,14 +84,15 @@ private val SortBy.labelRes get() = when (this) {
         Text(pluralStringResource(if (state.nextCursor != null) R.plurals.loaded_items else R.plurals.item_count, count, count),
             modifier = Modifier.padding(start = 8.dp).weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (state.share?.search == true) GlyphButton(if (search) Glyph.Close else Glyph.Search,
+        if (state.multi != null) BatchActions(vm, gate, state.multi)
+        else if (state.share?.search == true) GlyphButton(if (search) Glyph.Close else Glyph.Search,
             if (search) R.string.close_search else R.string.file_search, enabled = !state.busy, click = vm::toggleSearch)
-        if (state.query == null && state.share?.let { it.upload || it.organize } == true)
+        if (state.multi == null && state.query == null && state.share?.let { it.upload || it.organize } == true)
             AddMenu(vm, pickDocument)
         GlyphButton(if (grid) Glyph.List else Glyph.Grid, if (grid) R.string.list_view else R.string.grid_view,
             enabled = !state.busy, click = vm::toggleView)
     }
-    if (search) FileSearch(vm)
+    if (search && state.multi == null) FileSearch(vm)
     state.selection?.let { FileActions(vm, gate, it) }
     PullToRefreshBox(isRefreshing = state.busy && (state.transfer == null || state.collapsed), onRefresh = vm::refreshVisible, modifier = Modifier.fillMaxSize()) {
         if (state.empty) Text(stringResource(when {
@@ -253,15 +254,21 @@ internal fun breadcrumbs(directory: SharePath): List<Breadcrumb> = buildList {
         }
     }
     val preview = visible && state.share?.preview == true && entry?.kind?.thumbnail == true
-    Surface(onClick = { if (entry != null) vm.choose(entry) else vm.open(checkNotNull(share)) },
-        modifier = Modifier.fillMaxWidth(), enabled = !state.busy, shape = RoundedCornerShape(16.dp)) {
+    val checked = entry != null && state.multi?.contains(entry, state.directory, state.query != null) == true
+    val shape = RoundedCornerShape(16.dp)
+    Surface(modifier = Modifier.fillMaxWidth().clip(shape).combinedClickable(
+        enabled = !state.busy,
+        onLongClickLabel = stringResource(R.string.file_select),
+        onLongClick = entry?.let { { vm.toggleSelected(it) } },
+        onClick = { if (entry != null) vm.choose(entry) else vm.open(checkNotNull(share)) }),
+        shape = shape, color = if (checked) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface) {
         if (grid) {
             Column(Modifier.padding(7.dp)) {
                 Artwork(vm, entry, true, preview)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(title, Modifier.weight(1f).padding(5.dp, 7.dp, 5.dp, 4.dp), minLines = 2, maxLines = 2,
                         overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                    if (entry != null) GlyphButton(Glyph.More, R.string.item_actions, enabled = !state.busy) { vm.actions(entry) }
+                    if (entry != null) TileAction(vm, entry, checked)
                 }
                 if (share != null) Text(detail, Modifier.padding(horizontal = 5.dp), style = MaterialTheme.typography.labelSmall)
             }
@@ -274,10 +281,15 @@ internal fun breadcrumbs(directory: SharePath): List<Breadcrumb> = buildList {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (entry == null) Icon(Glyph.Next.image, null, Modifier.size(18.dp))
-                else GlyphButton(Glyph.More, R.string.item_actions, enabled = !state.busy) { vm.actions(entry) }
+                else TileAction(vm, entry, checked)
             }
         }
     }
+}
+
+@Composable private fun TileAction(vm: LanViewModel, entry: Entry, checked: Boolean) {
+    if (vm.state.multi != null) Checkbox(checked, onCheckedChange = { vm.toggleSelected(entry) }, enabled = !vm.state.busy)
+    else GlyphButton(Glyph.More, R.string.item_actions, enabled = !vm.state.busy) { vm.actions(entry) }
 }
 
 @Composable private fun Artwork(vm: LanViewModel, entry: Entry?, grid: Boolean, load: Boolean) {

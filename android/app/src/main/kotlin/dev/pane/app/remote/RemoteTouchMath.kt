@@ -44,6 +44,24 @@ object RemoteTouchMath {
         return if (x in 0f..1f && y in 0f..1f) VideoPoint(x, y) else null
     }
 
+    // Speeds in dp/ms give the same gain for an equal stroke sampled at 60 or 120 Hz.
+    fun trackpad(point: VideoPoint, dx: Float, dy: Float, density: Float, dtMs: Long, aspect: Float): VideoPoint {
+        require(density > 0 && aspect > 0)
+        val speed = hypot(dx, dy) / density / dtMs.coerceIn(4L, 50L)
+        val gain = (0.65f + 1.85f * speed / (speed + 0.7f)) / (density * 420f)
+        return VideoPoint((point.x + dx * gain * min(1f, 1f / aspect)).coerceIn(0f, 1f),
+            (point.y + dy * gain * min(1f, aspect)).coerceIn(0f, 1f))
+    }
+
+    // Follow the pointer while zoomed so the aim point stays inside the viewport.
+    fun follow(fit: VideoRect, current: VideoTransform, point: VideoPoint): VideoTransform {
+        val rect = videoRect(fit, current)
+        val x = rect.left + point.x * rect.width
+        val y = rect.top + point.y * rect.height
+        return transform(fit, current, 1f, x.coerceIn(0f, fit.width + 2 * fit.left) - x,
+            y.coerceIn(0f, fit.height + 2 * fit.top) - y)
+    }
+
     fun relative(dragDx: Float, dragDy: Float, sensitivity: Float = 1f): RemoteInput.Relative {
         val distance = hypot(dragDx, dragDy)
         val gain = sensitivity * (0.75f + 1.75f * (distance / (distance + 16f)))

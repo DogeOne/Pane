@@ -21,6 +21,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
@@ -127,6 +128,7 @@ private val accent = Color(0xff83eed6)
 }
 
 @Composable private fun DesktopSurface(vm: LanViewModel, session: RemoteControlSession, trackpad: Boolean) {
+    val pointer = remember(session.sessionId, session.monitorIndex) { DesktopPointer() }
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
         val w = constraints.maxWidth
         val h = constraints.maxHeight
@@ -134,6 +136,7 @@ private val accent = Color(0xff83eed6)
         val fit = remember(w, h) { RemoteTouchMath.fitRect(w, h, session.streamWidth, session.streamHeight) }
         val currentSession by rememberUpdatedState(session)
         var transform by remember(fit) { mutableStateOf(VideoTransform()) }
+        fun visibleTransform() = if (trackpad) RemoteTouchMath.follow(fit, transform, pointer.point) else transform
         // Keep the producer buffer fixed while resizing the view. Only the compositor scales the AVC image.
         AndroidView(factory = { context ->
             SurfaceView(context).apply {
@@ -159,14 +162,22 @@ private val accent = Color(0xff83eed6)
                 })
             }
         }, modifier = Modifier.layout { measurable, _ ->
-            val rect = RemoteTouchMath.videoRect(fit, transform)
+            val rect = RemoteTouchMath.videoRect(fit, visibleTransform())
             val child = measurable.measure(Constraints.fixed(rect.width.roundToInt().coerceAtLeast(1),
                 rect.height.roundToInt().coerceAtLeast(1)))
             layout(w, h) { child.place(rect.left.roundToInt(), rect.top.roundToInt()) }
         })
         Box(Modifier.fillMaxSize().pointerInput(fit, trackpad, session) {
-            remoteGestures(fit, trackpad, session.allowInput, { transform }, { transform = it }, vm::remoteInput)
+            remoteGestures(fit, trackpad, session.allowInput, pointer, ::visibleTransform, { transform = it }, vm::remoteInput)
         })
+        if (trackpad && session.allowInput) Canvas(Modifier.fillMaxSize()) {
+            val rect = RemoteTouchMath.videoRect(fit, visibleTransform())
+            val center = Offset(rect.left + rect.width * pointer.point.x, rect.top + rect.height * pointer.point.y)
+            drawCircle(Color.Black.copy(alpha = .72f), 10.dp.toPx(), center, style = Stroke(3.dp.toPx()))
+            drawCircle(accent, 10.dp.toPx(), center, style = Stroke(1.5.dp.toPx()))
+            drawCircle(Color.Black, 2.5.dp.toPx(), center)
+            drawCircle(Color.White, 1.5.dp.toPx(), center)
+        }
     }
 }
 

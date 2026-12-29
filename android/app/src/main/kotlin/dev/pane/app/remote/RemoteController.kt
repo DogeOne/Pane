@@ -58,7 +58,7 @@ internal class RemoteController(private val client: PaneLanApi) {
 
     suspend fun run(
         monitor: Int, quality: RemoteQuality, gate: AuthGate, token: OperationAuthToken,
-        onSession: (RemoteControlSession) -> Unit, failed: suspend (Exception) -> Unit
+        displayId: String?, onSession: (RemoteControlSession) -> Unit, failed: suspend (Exception) -> Unit
     ) {
         var created: RemoteControlSession? = null
         try {
@@ -66,7 +66,7 @@ internal class RemoteController(private val client: PaneLanApi) {
                 scope = this
                 session = withCall { call ->
                     // Keep the ID even when cancellation wins the dispatch back to Main.
-                    client.startRemoteControl(monitor, quality, gate, token, call).also { created = it }
+                    client.startRemoteControl(monitor, quality, gate, token, call, displayId).also { created = it }
                 }
                 if (session.allowInput) input = RemoteInputBatcher()
                 onSession(session)

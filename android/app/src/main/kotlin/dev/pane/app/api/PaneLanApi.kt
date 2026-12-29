@@ -158,9 +158,10 @@ private fun JsonObject.coordinate(field: String): Int {
     return value.asString.toInt()
 }
 
-private fun remoteOptions(monitorIndex: Int, quality: RemoteQuality) = JsonObject().apply {
+private fun remoteOptions(monitorIndex: Int, quality: RemoteQuality, displayId: String?) = JsonObject().apply {
     require(monitorIndex >= 0)
     addProperty("monitorIndex", monitorIndex)
+    if (!displayId.isNullOrBlank()) addProperty("displayId", displayId)
     addProperty("maxWidth", quality.maxWidth)
     addProperty("fps", quality.fps)
     addProperty("bitrateKbps", quality.bitrateKbps)
@@ -172,7 +173,7 @@ private fun Reply.remoteChecked(expected: Int = 200): JsonElement? {
     val code = ((obj?.get("code") ?: obj?.get("error") ?: body) as? JsonPrimitive)?.takeIf { it.isString }?.asString
     val recognized = when (code) {
         "remote_control_disabled", "remote_input_disabled", "remote_clipboard_disabled" -> status == 403
-        "desktop_unavailable", "clipboard_no_text" -> status == 409
+        "desktop_unavailable", "clipboard_no_text", "monitor_changed" -> status == 409
         "ffmpeg_unavailable" -> status == 503
         else -> false
     }
@@ -243,7 +244,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
                     monitors = get("monitors")?.takeUnless { it.isJsonNull }?.asJsonArray?.map { el ->
                         with(el.asJsonObject) {
                             RemoteMonitor(Math.toIntExact(number("index")), string("name"), positiveInt("width"),
-                                positiveInt("height"), coordinate("x"), coordinate("y"), optionalFlag("primary"))
+                                positiveInt("height"), coordinate("x"), coordinate("y"), optionalFlag("primary"),
+                                get("displayId")?.takeUnless { it.isJsonNull }?.let { string("displayId").takeIf(String::isNotBlank) })
                         }
                     }.orEmpty()
                 )
@@ -251,11 +253,12 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         }
     }
 
-    fun remoteTarget(monitorIndex: Int, quality: RemoteQuality) = client.remoteTarget(remoteOptions(monitorIndex, quality))
+    fun remoteTarget(monitorIndex: Int, quality: RemoteQuality, displayId: String? = null) =
+        client.remoteTarget(remoteOptions(monitorIndex, quality, displayId))
 
     fun startRemoteControl(monitorIndex: Int, quality: RemoteQuality, gate: AuthGate, token: OperationAuthToken,
-                           call: MediaCall = MediaCall()): RemoteControlSession {
-        val reply = client.startRemote(remoteOptions(monitorIndex, quality), gate, token, call)
+                           call: MediaCall = MediaCall(), displayId: String? = null): RemoteControlSession {
+        val reply = client.startRemote(remoteOptions(monitorIndex, quality, displayId), gate, token, call)
         return decode {
             with(reply.remoteChecked()!!.asJsonObject) {
                 RemoteControlSession(id("sessionId"), Math.toIntExact(number("monitorIndex")),
@@ -327,12 +330,51 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         send("files/search", "search", fields, call, lane = "control").page()
     }
 
+    // A legacy daemon has no route. T43 also uses a structured 404 for expired grants.
+    fun resolveSearchHit(root: SharePath, hit: Entry, call: MediaCall = MediaCall()): SharePath? = decode {
+        val request = source(hit.fileId, hit.version).apply {
+            addProperty("shareId", root.shareId)
+            addProperty("rootPath", root.relativePath)
+        }
+        val reply = client.post("files/resolve", request, call)
+        if (reply.status == 404) {
+            if ((reply.body as? JsonObject)?.get("code") == JsonPrimitive("file_id_expired"))
+                throw MediaVersionMismatchException()
+            return@decode null
+        }
+        with(reply.checked()!!.asJsonObject) {
+            exactly("shareId", "relativePath")
+            val path = SharePath(id("shareId"), string("relativePath"))
+            require(path.shareId == root.shareId && path.relativePath.substringAfterLast('/') == hit.name)
+            require(root.relativePath.isEmpty() || path.relativePath.startsWith(root.relativePath + "/"))
+            path
+        }
+    }
+
     fun trashTarget(path: SharePath, version: FileVersion) = client.trashTarget(trashRequest(path, version))
 
     fun tagTrash(path: SharePath, version: FileVersion, gate: AuthGate, token: OperationAuthToken): TrashItem {
         val reply = client.post("trash/tag", trashRequest(path, version), gate = gate, token = token)
         return decode {
             reply.checked()!!.asJsonObject.trashItem().also { require(it.path == path && it.version == version) }
+        }
+    }
+
+    internal fun trashBatchTarget(items: List<Pair<SharePath, FileVersion>>) =
+        client.trashBatchTarget(items.map { (path, version) -> trashRequest(path, version) })
+
+    internal fun authorizeTrashBatch(items: List<Pair<SharePath, FileVersion>>, gate: AuthGate,
+                                     token: OperationAuthToken): List<() -> TrashItem> {
+        val requests = items.map { (path, version) -> trashRequest(path, version) }
+        return client.authorizeTrashBatch(requests, gate, token).mapIndexed { index, send ->
+            val (path, version) = items[index]
+            val tag: () -> TrashItem = {
+                val reply = send()
+                decode {
+                    reply.checked()!!.asJsonObject.trashItem().also { require(it.path == path && it.version == version) }
+                }
+            }
+            tag
         }
     }
 

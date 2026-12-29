@@ -30,6 +30,10 @@ import dev.pane.app.netguard.DirectPathState.*
 import dev.pane.app.protocol.*
 import dev.pane.app.security.DeviceIdentity
 import dev.pane.app.transport.SignalMailboxClient
+import dev.pane.app.transport.RelayCursors
+import dev.pane.app.transport.RelayThrottled
+import dev.pane.app.transport.SignalBoxBatch
+import dev.pane.app.transport.SignalReceipt
 import dev.pane.app.ui.Computer
 import dev.pane.app.ui.LanViewModel
 import kotlinx.coroutines.Dispatchers
@@ -509,6 +513,99 @@ class T33SignalAndVpnTest {
             server.close()
             relay.close()
             db.close()
+        }
+    }
+
+    @Test fun channelOffsetsRecoverFromBootAndPostRegressionWithoutResettingSignedState(): Unit = SignalFixture().use { fx ->
+        with(fx) {
+            val signed = Rendezvous.signAnnounceForTest(host, pc.id, repo.identity.id, "cone", emptyList(), fixedNow)
+            val message = Rendezvous.verifyAnnounceSignatureAndContent(Wire.canonical(signed), pc.id, host.pin, repo.identity.id, fixedNow)
+            assertTrue(endpoints.applyRendezvous(message, fixedNow, origin).applied)
+            val channels = Channels.window(pairingKey, pc.id, repo.identity.id, fixedNow.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
+            val first = channels[0].channelId
+            val second = channels[1].channelId
+            val cursors = RelayCursors()
+            val relayState = cursors.origin(origin)
+            fun cursor(ch: String) = checkNotNull(relayState.begin(ch, 0L))
+            val foreign = SignalBox.seal(ByteArray(32), first, Wire.canonical(signed))
+            val noise = """{"messages":[{"seq":17,"receivedAtUtc":"$fixedNow","expiresAtUtc":"$fixedNow",
+                "envelope":${Wire.canonical(foreign.toJson()).decodeToString()}},{"seq":18,"envelope":{}},
+                {"seq":19,"receivedAtUtc":"$fixedNow","expiresAtUtc":"$fixedNow","envelope":{"version":999}}]}"""
+            fun enqueue(code: Int, boot: String, body: String) {
+                relay.enqueue(MockResponse.Builder().code(code).addHeader("Pane-Relay-Boot", boot).body(body).build())
+            }
+            SignalMailboxClient(origin).use { client ->
+                enqueue(200, "a", noise)
+                val batch = client.pollBoxes(first)
+                assertEquals(1, batch.envelopes.size)
+                assertTrue(runCatching { SignalBox.open(pairingKey, first, batch.envelopes.single()) }.isFailure)
+                assertTrue(relayState.received(first, cursor(first), batch))
+                assertEquals(19L, cursor(first).after)
+                assertEquals(0L, cursor(second).after)
+                assertEquals(0L, cursors.origin("other").begin(first, 0)!!.after)
+                assertTrue(relayState.received(second, cursor(second), SignalBoxBatch(emptyList(), 5L, "a")))
+                val late = cursor(second)
+                enqueue(200, "b", """{"messages":[]}""")
+                val restart = client.pollBoxes(first, 19, expectedBoot = cursor(first).boot)
+                assertFalse(relayState.received(first, cursor(first), restart))
+                assertFalse(relayState.received(second, late, SignalBoxBatch(emptyList(), 999L, "a")))
+                assertEquals(0L, cursor(first).after)
+                assertEquals(0L, cursor(second).after)
+                assertEquals("b", cursor(first).boot)
+                relay.takeRequest()
+                assertEquals("a", relay.takeRequest().headers["Pane-Relay-Boot"])
+                assertTrue(relayState.received(first, cursor(first), SignalBoxBatch(emptyList(), 30L, "b")))
+                enqueue(201, "b", """{"seq":1,"expiresAtUtc":"$fixedNow"}""")
+                val receipt = client.postBox(first, foreign)
+                assertEquals("b", receipt.boot)
+                assertTrue(relayState.posted(first, cursor(first), receipt))
+                assertEquals(0L, cursor(first).after)
+                assertTrue(relayState.received(first, cursor(first), SignalBoxBatch(emptyList(), 7L, "b")))
+                assertTrue(relayState.posted(second, cursor(second), SignalReceipt(100, fixedNow, "c")))
+                assertEquals(0L, cursor(first).after)
+                assertEquals(0L, cursor(second).after)
+            }
+            assertEquals(fixedNow, endpoints.latestAnnouncedIssuedAt(pc.id))
+            assertFalse(endpoints.applyRendezvous(pc.id, fixedNow.minusSeconds(1), "symmetric", emptyList()).applied)
+            assertThrows(RendezvousReplayException::class.java) { Rendezvous.recordNonce(endpoints.replayCache, message, fixedNow) }
+        }
+    }
+
+    @Test fun throttlingIsBoundedAndDoesNotConsumeOrResetACursor() = SignalFixture().use { fx ->
+        with(fx) {
+            val channel = Channels.window(pairingKey, pc.id, repo.identity.id, fixedNow.epochSecond, RENDEZVOUS_EPOCH_SECONDS)[1].channelId
+            val cursors = RelayCursors().origin(origin)
+            cursors.received(channel, cursors.begin(channel, 0L)!!, SignalBoxBatch(emptyList(), 73L, "old"))
+            relay.enqueue(MockResponse.Builder().code(429).addHeader("Retry-After", "600").addHeader("Pane-Relay-Boot", "new").build())
+            SignalMailboxClient(origin).use { client ->
+                val error = assertThrows(RelayThrottled::class.java) { client.pollBoxes(channel, 73) }
+                assertEquals(30L, error.retrySeconds)
+                cursors.throttle(channel, error.retrySeconds * 1000)
+                assertNull(cursors.begin(channel, 29999))
+                val next = cursors.begin(channel, 30000)!!
+                assertEquals(73L, next.after)
+                assertEquals("old", next.boot)
+            }
+        }
+    }
+
+    @Test fun lookupImmediatelyRePollsAtZeroWhenRelayRestartsDuringQuery() = SignalFixture().use { fx ->
+        with(fx) {
+            val offsets = CopyOnWriteArrayList<Long>()
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.method == "POST") return MockResponse.Builder().code(201)
+                        .addHeader("Pane-Relay-Boot", "old").body("""{"seq":1,"expiresAtUtc":"$fixedNow"}""").build()
+                    offsets.add(request.target.substringAfter("after=").substringBefore('&').toLong())
+                    if (offsets.size == 3) return announcement(request)
+                    return MockResponse.Builder().addHeader("Pane-Relay-Boot", if (offsets.size == 1) "old" else "new")
+                        .body("""{"messages":[]}""").build()
+                }
+            }
+            connectViaSignal()
+            await { !vm.state.busy }
+            assertEquals(listOf(0L, 1L, 0L), offsets.toList())
+            assertTrue(vm.state.available)
         }
     }
 
