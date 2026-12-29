@@ -1,9 +1,11 @@
 package discovery
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -17,7 +19,37 @@ import (
 	"pane/daemon/internal/netguard"
 )
 
+func TestWindowsReuseAddrLoopback(t *testing.T) {
+	cfg := net.ListenConfig{Control: reuseAddrControl}
+	first, err := cfg.ListenPacket(context.Background(), "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := cfg.ListenPacket(context.Background(), "udp4", first.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("SO_REUSEADDR failed to share loopback UDP port: %v", err)
+	}
+	defer second.Close()
+	for _, pc := range []net.PacketConn{first, second} {
+		raw, err := pc.(*net.UDPConn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var val int
+		var optErr error
+		if err := raw.Control(func(fd uintptr) {
+			val, optErr = windows.GetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_REUSEADDR)
+		}); err != nil || optErr != nil || val == 0 {
+			t.Fatalf("SO_REUSEADDR=%d err=%v optErr=%v", val, err, optErr)
+		}
+	}
+}
+
 func TestWindowsMulticastCoexistence(t *testing.T) {
+	if os.Getenv("PANE_LIVE_SOCKET_TESTS") != "1" {
+		t.Skip("set PANE_LIVE_SOCKET_TESTS=1 to bind live UDP 5353 multicast sockets")
+	}
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		t.Fatal(err)

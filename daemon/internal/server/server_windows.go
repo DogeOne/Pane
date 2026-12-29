@@ -30,6 +30,7 @@ import (
 type Config struct {
 	DataDir, MTLSAddr, PairAddr, AdminAddr, FFmpegDir string
 	DisableMDNS                                       bool
+	wrapListener                                      func(net.Listener) net.Listener
 }
 
 type Server struct {
@@ -160,6 +161,10 @@ func Start(c Config) (*Server, error) {
 	s.businessListener, err = listen(c.MTLSAddr)
 	if err != nil {
 		return nil, err
+	}
+	if c.wrapListener != nil {
+		s.pairListener = c.wrapListener(s.pairListener)
+		s.businessListener = c.wrapListener(s.businessListener)
 	}
 	original := s.pair.Handler
 	s.pair.ConnContext = func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, socketKey{}, c) }

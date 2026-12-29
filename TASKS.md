@@ -358,8 +358,8 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- [ ] **T30｜电脑端自适应两级预览雪碧图（按时长自动调间隔 + 分段窗口加密）与彻底移除 Agent 模块（保留 Sunshine 远程桌面探测）**
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+- [x] **T30｜电脑端自适应两级预览雪碧图（按时长自动调间隔 + 分段窗口加密）与彻底移除 Agent 模块（保留 Sunshine 远程桌面探测）**（已在 `c1308a8` 合并 `8cb4604` 并完成 Neon 交叉独立复审 PASS）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)` / `antigravity / gemini-4-neon (high)`
   - **目标与交付物**：
     - 升级 `daemon/internal/media` 的 `/v1/media/filmstrip`：支持按视频时长自动选择全局帧数（上限放宽至 `120` 帧，短片 1–2 秒/张、中长片自适应）与可选 `startMs`/`endMs` 分段窗口高密抽帧（5–10 秒/张），优化关键帧快抽与并发、扩展雪碧图分块 LRU 缓存，保证 10 cols 布局与 `maxPayload` 安全余量。
     - 彻底移除电脑端 Agent 运行时、`/v1/agents/*` 路由、`cmd/pane-agent-probe` 及桌面端智能体中心面板；将纯 Sunshine 状态检测抽离为独立轻量包 `daemon/internal/remotedesktop` 并暴露 `GET /v1/remote-desktop`，保留既有 `internal/events` 与 v1 协议向量测试 100% 通过。

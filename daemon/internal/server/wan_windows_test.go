@@ -98,9 +98,26 @@ func TestWANOverlayDiagnostics(t *testing.T) {
 	}
 }
 
+type wildcardAddrListener struct {
+	net.Listener
+}
+
+func (l wildcardAddrListener) Addr() net.Addr {
+	a := l.Listener.Addr().(*net.TCPAddr)
+	return &net.TCPAddr{IP: net.IPv4zero, Port: a.Port}
+}
+
 func TestWANPairingAndWildcardLoopbackDenied(t *testing.T) {
 	dir := t.TempDir()
-	s, err := Start(Config{DataDir: dir, PairAddr: "0.0.0.0:0", MTLSAddr: "0.0.0.0:0", DisableMDNS: true})
+	// Bind loopback so tests never trigger Windows Defender Firewall prompts,
+	// while reporting a wildcard listener address to exercise wildcard loopback denial.
+	s, err := Start(Config{
+		DataDir:      dir,
+		PairAddr:     "127.0.0.1:0",
+		MTLSAddr:     "127.0.0.1:0",
+		DisableMDNS:  true,
+		wrapListener: func(ln net.Listener) net.Listener { return wildcardAddrListener{ln} },
+	})
 	must(t, err)
 	defer s.Close()
 	a, err := admin.Dial(dir)

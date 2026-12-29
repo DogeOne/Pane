@@ -30,16 +30,18 @@ func (l link) group() *net.UDPAddr {
 	return &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
 }
 
+func reuseAddrControl(_, _ string, raw syscall.RawConn) error {
+	var optErr error
+	if err := raw.Control(func(fd uintptr) {
+		optErr = windows.SetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_REUSEADDR, 1)
+	}); err != nil {
+		return err
+	}
+	return optErr
+}
+
 func listenMulticast(l link) (Transport, error) {
-	cfg := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
-		var optErr error
-		if err := raw.Control(func(fd uintptr) {
-			optErr = windows.SetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_REUSEADDR, 1)
-		}); err != nil {
-			return err
-		}
-		return optErr
-	}}
+	cfg := net.ListenConfig{Control: reuseAddrControl}
 	addr := "0.0.0.0:5353"
 	if l.network == "udp6" {
 		addr = "[::]:5353"
