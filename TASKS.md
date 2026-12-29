@@ -375,16 +375,17 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- [ ] **T32｜P6.5 电脑端与自托管轻量信令服务 `pane-signal` + A1 动态寻址 & Pion WebRTC P2P 打洞桥接**
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+- [x] **T32｜P6.5 电脑端与自托管轻量信令服务 `pane-signal` + A1 动态寻址 & Pion WebRTC P2P 打洞桥接**（已在 `1b46715` 合并 `d9798c9` 并完成 Neon 交叉独立复审 PASS）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (high)`
   - **目标与交付物**：
-    - 新增零依赖单二进制自托管信令服务 `daemon/cmd/pane-signal`（零数据库、严格包大小/速率限制、TTL 过期、盲转 A1 轮换频道签名载荷）与自托管部署文档。
-    - 电脑端 `paned` / `pane-desktop.exe` 接入信令 URL 配置、STUN 公网地址/NAT 类型探测、A1 轮换频道签名动态地址发布（零 DDNS 自动同步最新 IPv6/STUN IPv4），以及基于已有 `pion/webrtc/v4` + `internal/signaling` + `internal/scheduler` 的零 TURN 纯 P2P DataChannel 业务桥接（严格 `netguard.Guard` 拒绝 `relay`）。
+    - 新增零依赖单二进制自托管信令服务 `daemon/cmd/pane-signal`（零数据库、严格包大小/速率限制、TTL 过期、盲转 A1 轮换频道签名载荷）与自托管部署文档 `docs/p6/SIGNALING-SELF-HOST.md`。
+    - 电脑端 `paned` / `pane-desktop.exe` 接入信令 URL 配置、RFC 5389 STUN 公网地址/NAT 类型探测、AES-256-GCM + Ed25519 签名 A1 轮换频道动态地址发布（零 DDNS 自动同步最新 IPv6/STUN IPv4），以及基于已有 `pion/webrtc/v4` + `internal/signaling` + `internal/scheduler` 的零 TURN 纯 P2P DataChannel 业务桥接（严格 `netguard.Guard` 拒绝 `relay`）。
 
-- [ ] **T33｜P6.5 手机端接入 `pane-signal` A1 动态寻址与 P2P 兜底连接**
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+- [ ] **T33｜P6.5 手机端接入 `pane-signal` A1 动态寻址、STUN/NAT 诊断与手机开 VPN 时物理网卡直连外网修复**
+  - **Worker 配置**：Dev `antigravity / gemini-4-neon (high)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
-    - 同步保存电脑下发或手动配置的 `pane-signal` 地址；外网直连失败时自动通过 A1 轮换频道拉取并验签电脑最新公网地址或协商 P2P 连接（严格零 TURN、防重放与清晰 NAT 诊断提示）。
+    - 修复手机同时开着代理/VPN 时外网直连被本地 `collectRemote()` 误判为「无法验证直连」的问题：非组网外网模式自动从 `allNetworks` 选择底层物理 5G/Wi-Fi 网卡并通过 `bindSocket` 直连绕过代理（与局域网模式保持一致的代理/VPN 共存体验），并在被拦截时给出清晰的中文/英文诊断提示。
+    - 同步保存电脑 `/v1/diagnostics` 下发或手动配置的 `pane-signal` URL 与 STUN 服务器列表；外网直连失败时自动通过 A1 轮换频道（`epochSeconds = 300`）拉取并解密验签电脑最新 `endpoint_announce`（AES-256-GCM `Box` + Ed25519 签名 + 防重放，逐字节匹配 `TestBoxVector`），动态刷新 IPv6/IPv4 并静默重试连接，展示 NAT 类型与信令状态。零新增外部依赖、零 Room 架构改动。
 
 - [ ] **T34｜v1.0 Release 正式打包体系（Android R8 压缩签名 Release APK + Windows 便携发布包与统一版本号）**
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
