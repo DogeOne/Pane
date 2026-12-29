@@ -12,7 +12,7 @@ func TestGenerateCLI(t *testing.T) {
 	dir := t.TempDir()
 	ico, obj := filepath.Join(dir, "pane.ico"), filepath.Join(dir, "generated.syso")
 	cmd := exec.Command("go", "run", "-mod=readonly", ".", "-generate-icon", "-ico", ico, "-out", obj,
-		"-version", "1.2.0", "-desc", "Pane Setup", "-internal", "pane-setup", "-original", "Pane-Setup.exe")
+		"-version", "1.2.1", "-desc", "Pane Setup", "-internal", "pane-setup", "-original", "Pane-Setup.exe")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
