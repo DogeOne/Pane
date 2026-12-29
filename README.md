@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <img alt="Pane v1.0.0" src="https://img.shields.io/badge/Pane-v1.0.0-006b59?style=flat-square&color=006b59&labelColor=172d29">
+  <img alt="Pane v1.1.0" src="https://img.shields.io/badge/Pane-v1.1.0-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Windows Go 1.27" src="https://img.shields.io/badge/Windows-Go%201.27-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Android API 28+" src="https://img.shields.io/badge/Android-API%2028%2B-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Player Media3" src="https://img.shields.io/badge/Player-Media3-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
 </p>
 
-**Pane v1.0.0** lets you browse Windows shares, open documents and stream media from an Android phone. Pair once on your LAN. Files stay on the PC until you choose to transfer them.
+**Pane v1.1.0** lets you browse Windows shares, open documents, stream media and optionally control your Windows desktop from an Android phone. Pair once on your LAN. Files stay on the PC until you choose to transfer them.
 
 - **Explorer on Android.** Browse in Windows natural order, search, pin favorites and rename or move folders atomically. Multi-color file icons distinguish formats, including app icons extracted from compiled APKs. Long-press a breadcrumb to see the full path. Soft trash hides items until you restore them or confirm recycling on the PC.
 - **Open without a separate download.** Read TXT and Markdown (including GBK), PDF, DOCX and XLSX. Stream APKs into Android’s package installer, listen to original audio or queue background transfers with selective retries.
@@ -25,7 +25,8 @@
 - **Stay connected.** Windows shares mDNS port 5353 with other responders and refreshes advertisements after DHCP changes. Android automatically recovers stale IPs via mDNS, lets you edit LAN settings on each computer card and reconnects when you return from the background. Windows tray autostart (`--minimized`) is off by default.
 - **Away from home.** Opt in to direct WAN over public IPv6, public IPv4 with DDNS, or a Tailscale/WireGuard overlay. LAN and direct WAN can coexist with proxies and VPNs when a physical route is available. Pairing stays LAN-only and both paths use pinned TLS 1.3 mutual authentication.
 - **Changing addresses.** The optional [P6.5 self-hosted `pane-signal` mailbox](docs/p6/SIGNALING-SELF-HOST.md) enables A1 encrypted dynamic rendezvous. This zero-knowledge relay holds short-lived ciphertext and can see connection metadata. Files and media travel directly between paired devices.
-- **Optional controls.** A standalone remote desktop shortcut opens Moonlight for a Sunshine host. App Lock and Screenshot protection are separate Android settings, both off by default.
+- **Native remote desktop (opt-in).** Enable remote control on the PC (strictly off by default, with separate input/clipboard toggles and one-click emergency stop in the desktop app, tray and `panectl remote-control`). Windows captures physical monitors via DXGI `ddagrab` (automatic `gdigrab` fallback) and streams low-latency H.264 (`h264_nvenc` / `libx264`) over pinned TLS 1.3 mTLS; Android decodes with hardware `MediaCodec` behind strong biometric confirmation, with Touch and Trackpad modes, pinch-to-zoom, sticky hotkeys, monitor/quality switching and two-way clipboard sync. The Moonlight shortcut for Sunshine hosts stays available right alongside it.
+- **Optional controls.** App Lock and Screenshot protection are separate Android settings, both off by default.
 
 ## Quick start
 
@@ -37,7 +38,7 @@ Run Windows PowerShell 5.1 from the repository root. The reference setup uses Go
 # Development verification and debug builds
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 
-# Offline v1.0.0 release with a reusable local signing key
+# Offline v1.1.0 release with a reusable local signing key
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
@@ -45,14 +46,14 @@ The development script writes the Windows tools and `pane-debug.apk` to `build/`
 
 | Release file | Use |
 | --- | --- |
-| `pane-windows-amd64-v1.0.0.zip` | Extract to a permanent folder. Run the desktop app there, or use the CLI. |
-| `pane-v1.0.0-release.apk` | Install on Android. Updates require the same signing key. |
-| `pane-signal-linux-amd64-v1.0.0` | Optional Linux relay. Follow the [self-hosting guide](docs/p6/SIGNALING-SELF-HOST.md). |
+| `pane-windows-amd64-v1.1.0.zip` | Extract to a permanent folder. Run the desktop app there, or use the CLI. |
+| `pane-v1.1.0-release.apk` | Install on Android. Updates require the same signing key. |
+| `pane-signal-linux-amd64-v1.1.0` | Optional Linux relay. Follow the [self-hosting guide](docs/p6/SIGNALING-SELF-HOST.md). |
 | `SHA256SUMS.txt` | Check each file with `Get-FileHash`. The manifest includes sizes, tool versions and the Git commit. |
 
 **Signing.** The release builder prefers the complete set of `PANE_KEYSTORE_PATH`, `PANE_KEYSTORE_PASSWORD`, `PANE_KEY_ALIAS` and `PANE_KEY_PASSWORD`. Alternatively, set `storeFile`, `storePassword`, `keyAlias` and `keyPassword` in the ignored `android/keystore.properties`. Relative paths start at `android/`. Incomplete credentials fail the build.
 
-Without either source, `-GenerateLocalKeystore` creates or reuses a PKCS12 key and plaintext password file in `build/release-signing/`. Back up both privately before cleaning `build/`. Never distribute them. Omitting the flag with no credentials yields `pane-v1.0.0-release-unsigned.apk`, which requires signing before installation.
+Without either source, `-GenerateLocalKeystore` creates or reuses a PKCS12 key and plaintext password file in `build/release-signing/`. Back up both privately before cleaning `build/`. Never distribute them. Omitting the flag with no credentials yields `pane-v1.1.0-release-unsigned.apk`, which requires signing before installation.
 
 The release builder accepts `PANE_GO_BIN`, `PANE_FFMPEG_BIN`, `JAVA_HOME` and `ANDROID_HOME` or `ANDROID_SDK_ROOT`. It also searches `PATH` and the reference tool locations. Use `-SkipTests` only after verification. The examples below use the development output paths. For a release, substitute your extracted Windows folder.
 
@@ -135,7 +136,7 @@ Use `.\build\` for the packaged programs. Run the last command from `daemon/` wi
 | --- | --- |
 | `pane-desktop` | Lightweight Windows tray + Edge WebView2 desktop console with native folder picker (coexists with `panectl`). |
 | `paned` | Run the headless daemon in the signed-in Windows session. Stop with Ctrl+C. |
-| `panectl` | Use `status`, `share list`, `pair`, `devices` and `revoke DEVICE_ID` locally. |
+| `panectl` | Use `status`, `share list`, `pair`, `devices`, `revoke DEVICE_ID`, `wan` and `remote-control` locally. |
 | `scripts/verify-all.ps1` | Audit, test, build, verify the APK and write `build/SHA256SUMS.txt`. |
 | `scripts/build-android.ps1` | Run Android unit tests and assemble debug by default. Accepts Gradle task names. |
 | `scripts/check-env.ps1 -Json` | Inspect tool versions and availability without changing system settings. |

@@ -395,7 +395,7 @@
 
 ### v1.1 原生低延迟远程桌面控制（免装 Sunshine/Moonlight）
 
-- [ ] **T35｜v1.1 电脑端原生低延迟远程桌面引擎（DXGI/GDI 采集 + NVENC/x264 推流 + Win32 键鼠与双向剪贴板回控）**
+- [x] **T35｜v1.1 电脑端原生低延迟远程桌面引擎（DXGI/GDI 采集 + NVENC/x264 推流 + Win32 键鼠与双向剪贴板回控）**（已在 `5b5916c` 合并 `7468116` 并完成 Neon 交叉独立复审 PASS）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (high)`
   - **目标与交付物**：
     - 在 `daemon/internal/store` 与桌面端设置、`panectl remote-control` 中新增**默认关闭**的「允许远程控制本机桌面」显式开关（含输入/剪贴板细粒度权限与一键急停当前会话）。
@@ -404,7 +404,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/remotedesktop/... ./internal/store/... ./internal/server/... ./internal/desktop/... ./cmd/panectl/..."`
 
-- [ ] **T36｜v1.1 手机端原生 MediaCodec 硬解远程控制与 CrossDesk 风格触控交互**
+- [x] **T36｜v1.1 手机端原生 MediaCodec 硬解远程控制与 CrossDesk 风格触控交互**（已在 `2075911` 合并 `40710f5` 并完成 Neon 交叉独立复审 PASS）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (high)`
   - **目标与交付物**：
     - 零新增 Gradle 依赖、零 Room 架构改动：实现帧封装 Annex-B H.264 流解析器与 Android 原生 `MediaCodec`（`video/avc` 低延迟硬件解码）+ `SurfaceView` 全屏远程桌面播放器，支持旋转/后台安全暂停与重连。

@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$')]
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.1.0',
     [string]$OutputDir = '',
     [switch]$GenerateLocalKeystore,
     [switch]$SkipTests
@@ -132,9 +132,14 @@ function Initialize-Signing {
 }
 
 function Test-ReleaseApk([string]$Apk, [bool]$Signed) {
+    $gradleText = Get-Content -LiteralPath "$root\android\app\build.gradle.kts" -Raw
+    if ($gradleText -notmatch '(?m)^\s*versionCode\s*=\s*(\d+)\b') {
+        throw 'Missing versionCode in android/app/build.gradle.kts'
+    }
+    $expectedVersionCode = $Matches[1]
     $badging = Invoke-Checked "$tools\aapt2.exe" @('dump','badging',$Apk)
     foreach ($pattern in @(
-        "^package: name='dev\.pane\.app' versionCode='10000' versionName='$([regex]::Escape($Version))'"
+        "^package: name='dev\.pane\.app' versionCode='$expectedVersionCode' versionName='$([regex]::Escape($Version))'"
         "^targetSdkVersion:'37'"
         "^uses-permission: name='android\.permission\.ACCESS_LOCAL_NETWORK'"
         "^uses-permission: name='android\.permission\.FOREGROUND_SERVICE_MEDIA_PLAYBACK'"

@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <img alt="Pane v1.0.0" src="https://img.shields.io/badge/Pane-v1.0.0-006b59?style=flat-square&color=006b59&labelColor=172d29">
+  <img alt="Pane v1.1.0" src="https://img.shields.io/badge/Pane-v1.1.0-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Windows Go 1.27" src="https://img.shields.io/badge/Windows-Go%201.27-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Android API 28+" src="https://img.shields.io/badge/Android-API%2028%2B-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Player Media3" src="https://img.shields.io/badge/Player-Media3-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
 </p>
 
-**Pane v1.0.0** 让你在安卓手机上浏览 Windows 共享目录、阅读文档、播放影音。在局域网内配对一次，即可直接访问电脑上的文件，无需先把整份文件传到手机。
+**Pane v1.1.0** 让你在安卓手机上浏览 Windows 共享目录、阅读文档、播放影音，并可按需低延迟远程控制本机桌面。在局域网内配对一次，即可直接访问电脑上的文件，无需先把整份文件传到手机。
 
 - **手机上的资源管理器。** 按 Windows 自然顺序浏览，支持搜索、收藏、文件夹原子重命名与移动。多色图标区分文件类型，还能从已编译的 APK 中提取应用图标。长按面包屑弹出完整路径。移入软回收站后可恢复，只有在电脑上确认才会移入系统回收站。
 - **零下载直开。** 支持 TXT、Markdown（MD，含 GBK 编码）、PDF、DOCX 和 XLSX。可将 APK 流式送入安卓安装器，在线播放原始音频，也可在后台传输队列中单独重试失败任务。
@@ -25,7 +25,8 @@
 - **自动恢复连接。** Windows 可与其他 mDNS 服务共用 5353 端口，DHCP 地址变化后自动刷新广播。安卓端通过 mDNS 自动修复失效的 IP，可在每张电脑卡片上编辑局域网地址，从后台返回时自动重连。Windows 登录后自动启动至托盘（`--minimized`）默认关闭。
 - **外网直连。** 可按需启用公网 IPv6、公网 IPv4 与 DDNS，或 Tailscale / WireGuard 私有组网。有可用物理直连路径时，局域网和公网直连均可与代理、VPN 共存。配对仅限局域网，两种连接均使用固定公钥的 TLS 1.3 双向认证。
 - **动态地址。** 可选的 [P6.5 自托管 `pane-signal` 零知识信令服务](docs/p6/SIGNALING-SELF-HOST.md)通过 A1 加密动态会合，让已配对设备在公网地址变化后重新找到对方。服务端仅短暂保留密文，可见连接元数据。文件与音视频仍由两端直传。
-- **独立选项。** 远程桌面快捷入口可唤起 Moonlight 连接 Sunshine 主机。安卓端的应用锁（App Lock）和截屏保护可分别开启，默认均关闭。
+- **原生低延迟远程桌面（默认关闭）。** 在电脑端手动开启后（含独立的键鼠/剪贴板细粒度开关，以及桌面端、托盘和 `panectl remote-control` 一键急停），Windows 通过 DXGI `ddagrab`（自动回退 `gdigrab`）与 `h264_nvenc` / `libx264` 经双向 TLS 1.3 直推低延迟 H.264 画面；安卓端经强生物识别验证后以 `MediaCodec` 硬件解码，支持直点 / 触控板双模式、双指缩放平移、粘滞快捷键条、多显示器与画质切换及双向剪贴板同步，同时保留 Moonlight / Sunshine 快捷入口。
+- **独立安全选项。** 安卓端的应用锁（App Lock）和截屏保护可分别开启，默认均关闭。
 
 ## 快速开始
 
@@ -37,7 +38,7 @@
 # 开发验证与调试包
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 
-# 离线打包 v1.0.0，生成或复用本地签名密钥
+# 离线打包 v1.1.0，生成或复用本地签名密钥
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
@@ -45,14 +46,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -G
 
 | 发布文件 | 使用方式 |
 | --- | --- |
-| `pane-windows-amd64-v1.0.0.zip` | 解压到固定目录，运行桌面端或命令行工具。 |
-| `pane-v1.0.0-release.apk` | 安装到安卓手机。后续覆盖升级需使用同一签名密钥。 |
-| `pane-signal-linux-amd64-v1.0.0` | 可选的 Linux 信令服务，详见[自托管指南](docs/p6/SIGNALING-SELF-HOST.md)。 |
+| `pane-windows-amd64-v1.1.0.zip` | 解压到固定目录，运行桌面端或命令行工具。 |
+| `pane-v1.1.0-release.apk` | 安装到安卓手机。后续覆盖升级需使用同一签名密钥。 |
+| `pane-signal-linux-amd64-v1.1.0` | 可选的 Linux 信令服务，详见[自托管指南](docs/p6/SIGNALING-SELF-HOST.md)。 |
 | `SHA256SUMS.txt` | 用 `Get-FileHash` 逐项核对。清单还记录文件大小、工具版本和 Git 提交。 |
 
 **发布签名。** 优先使用整组环境变量 `PANE_KEYSTORE_PATH`、`PANE_KEYSTORE_PASSWORD`、`PANE_KEY_ALIAS` 和 `PANE_KEY_PASSWORD`。也可在 Git 忽略的 `android/keystore.properties` 中设置 `storeFile`、`storePassword`、`keyAlias` 和 `keyPassword`。相对路径以 `android/` 为起点，配置不完整时构建会报错。
 
-两种配置都没有时，`-GenerateLocalKeystore` 会在 `build/release-signing/` 生成或复用 PKCS12 密钥及明文密码文件。清理 `build/` 前请妥善备份两者，切勿随发布包分发。无签名配置且省略此参数时生成 `pane-v1.0.0-release-unsigned.apk`，需要签名后才能安装。
+两种配置都没有时，`-GenerateLocalKeystore` 会在 `build/release-signing/` 生成或复用 PKCS12 密钥及明文密码文件。清理 `build/` 前请妥善备份两者，切勿随发布包分发。无签名配置且省略此参数时生成 `pane-v1.1.0-release-unsigned.apk`，需要签名后才能安装。
 
 发布脚本支持 `PANE_GO_BIN`、`PANE_FFMPEG_BIN`、`JAVA_HOME` 和 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`，也会查找 `PATH` 和参考环境的工具目录。仅在完成验证后使用 `-SkipTests`。下文示例采用开发构建路径，使用发布包时请换成解压目录。
 
@@ -135,7 +136,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -G
 | --- | --- |
 | `pane-desktop` | 轻量 Windows 桌面端（系统托盘 + Edge WebView2 图形控制台 + 原生文件夹选择器），零黑框，支持与 `panectl` 共存。 |
 | `paned` | 纯命令行服务端，在当前登录用户的会话中启动服务，按 Ctrl+C 停止。 |
-| `panectl` | 本机管理。用 `status` 看状态、`share list` 看共享、`pair` 配对、`devices` 查设备、`revoke DEVICE_ID` 撤权。 |
+| `panectl` | 本机管理。用 `status` 看状态、`share list` 看共享、`pair` 配对、`devices` 查设备、`revoke DEVICE_ID` 撤权、`wan` 配外网、`remote-control` 管远程桌面。 |
 | `scripts/verify-all.ps1` | 检查环境与协议，测试并打包两端，核验 APK，生成 `build/SHA256SUMS.txt`。 |
 | `scripts/build-android.ps1` | 默认跑单元测试并构建调试包，可追加 Gradle 任务名。 |
 | `scripts/check-env.ps1 -Json` | 输出脱敏的工具版本与可用性，不修改系统配置。 |
