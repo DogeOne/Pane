@@ -331,4 +331,17 @@
     <string name="path_unavailable">No usable path. Check Wi-Fi, LAN permission or the remote address.</string>
     <string name="pairing_rejected">The PC rejected this pairing. Check access on the PC and pair again if revoked.</string>
     <string name="route_refused">The PC refused this connection. Check remote access or overlay settings on the PC and retry.</string>
+    <string name="signal_url_label">Signaling server URL (optional)</string>
+    <string name="signal_url_hint">e.g. https://signal.example.com (fetches updated IPv6/IPv4 automatically)</string>
+    <string name="signal_url_invalid">Enter an https:// origin URL (e.g. https://signal.example.com) with no path or query.</string>
+    <string name="signaling_fetching">Fetching updated address via signaling…</string>
+    <string name="nat_ipv6_direct">IPv6 direct</string>
+    <string name="nat_cone">Cone NAT</string>
+    <string name="nat_symmetric">Symmetric NAT</string>
+    <string name="nat_unknown">Unknown</string>
+    <string name="signal_connected">Signal connected</string>
+    <string name="signal_configured">Signal configured</string>
+    <string name="signal_not_configured">Not configured</string>
+    <string name="nat_signal_status">NAT: %1$s · Signaling: %2$s</string>
+    <string name="symmetric_nat_hint">Symmetric NAT or carrier inbound block detected; Tailscale/WireGuard overlay is recommended.</string>
 </resources>

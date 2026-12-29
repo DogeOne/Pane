@@ -37,6 +37,7 @@ import dev.pane.app.R
 import dev.pane.app.data.RemoteAddresses
 import dev.pane.app.data.target
 import dev.pane.app.lan.*
+import dev.pane.app.transport.isValidSignalUrl
 
 private val cardShape = RoundedCornerShape(18.dp)
 private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
@@ -276,11 +277,17 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                 }.distinct()
                 Text(stringResource(R.string.paths_attempted, paths.joinToString(" → ")), style = MaterialTheme.typography.bodySmall)
             }
+            if (state.symmetricNatHint || (pc != null && vm.remoteAddresses(pc.id).natType == "symmetric" &&
+                    state.tried.any { it != TransportPathMode.LAN })) {
+                Text(stringResource(R.string.symmetric_nat_hint), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (pc != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!state.handoffRemoteOnly) {
                     Button({ retry(pc) }, enabled = !state.busy) { Text(stringResource(R.string.retry)) }
                 }
-                if (vm.remoteAddresses(pc.id).candidates.isNotEmpty()) {
+                if (vm.remoteAddresses(pc.id).candidates.isNotEmpty() ||
+                    vm.remoteAddresses(pc.id).effectiveSignalUrl.isNotEmpty()) {
                     OutlinedButton({
                         if (state.handoffHost != null) vm.switchToRemote() else vm.connect(pc, "", remoteOnly = true)
                     }, enabled = !state.busy) { Text(stringResource(R.string.remote_switch)) }
@@ -407,9 +414,23 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
     val addresses = vm.remoteAddresses(pc.id)
     var value by remember(pc.id) { mutableStateOf(addresses.manual) }
     var mesh by remember(pc.id) { mutableStateOf(addresses.manualTarget?.mode == TransportPathMode.OVERLAY) }
+    var signalUrl by remember(pc.id) { mutableStateOf(addresses.effectiveSignalUrl) }
     val parsed = remember(value) { runCatching { RemoteTarget.parse(value) }.getOrNull() }
     val privateAddress = parsed?.mode == TransportPathMode.LAN && parsed.address?.isLinkLocalAddress == false
     val valid = value.isEmpty() || (parsed != null && (parsed.mode != TransportPathMode.LAN || (mesh && privateAddress)))
+    val trimmedSignal = signalUrl.trim()
+    val signalValid = remember(trimmedSignal) { isValidSignalUrl(trimmedSignal) }
+    val natRes = when (addresses.natType) {
+        "ipv6_direct" -> R.string.nat_ipv6_direct
+        "cone" -> R.string.nat_cone
+        "symmetric" -> R.string.nat_symmetric
+        else -> R.string.nat_unknown
+    }
+    val signalStatusRes = when {
+        addresses.signalConnected -> R.string.signal_connected
+        addresses.effectiveSignalUrl.isNotEmpty() -> R.string.signal_configured
+        else -> R.string.signal_not_configured
+    }
     AlertDialog(onDismissRequest = dismiss,
         title = { Text(stringResource(R.string.remote_address)) },
         text = {
@@ -430,7 +451,19 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                 if (value.isNotEmpty()) TextButton({ value = ""; mesh = false }) {
                     Text(stringResource(R.string.remote_clear))
                 }
+                OutlinedTextField(signalUrl, { signalUrl = it }, singleLine = true,
+                    label = { Text(stringResource(R.string.signal_url_label)) },
+                    isError = !signalValid,
+                    supportingText = {
+                        Text(stringResource(if (signalValid) R.string.signal_url_hint else R.string.signal_url_invalid))
+                    },
+                    modifier = Modifier.fillMaxWidth())
                 HorizontalDivider()
+                Text(
+                    stringResource(R.string.nat_signal_status, stringResource(natRes), stringResource(signalStatusRes)),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Text(stringResource(R.string.remote_synced), style = MaterialTheme.typography.titleSmall)
                 if (addresses.synced.isEmpty()) Text(stringResource(R.string.remote_sync_hint))
                 addresses.synced.forEach { item ->
@@ -443,7 +476,13 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
             }
         },
         confirmButton = {
-            TextButton({ vm.saveRemote(pc.id, value, mesh && privateAddress); dismiss() }, enabled = valid) {
+            TextButton({
+                vm.saveRemote(pc.id, value, mesh && privateAddress)
+                if (trimmedSignal != addresses.effectiveSignalUrl || addresses.manualSignalUrl.isNotEmpty()) {
+                    vm.saveSignalUrl(pc.id, if (trimmedSignal == addresses.syncedSignalUrl) "" else trimmedSignal)
+                }
+                dismiss()
+            }, enabled = valid && signalValid) {
                 Text(stringResource(R.string.remote_save))
             }
         },

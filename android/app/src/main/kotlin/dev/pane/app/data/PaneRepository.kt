@@ -122,6 +122,15 @@ class PaneRepository internal constructor(
     @Synchronized internal fun isPaired(host: String) =
         host !in blocked && dao.host(host)?.status == HostStatus.PAIRED
 
+    /** Returns a copy of the 32-byte per-device pairing key for an active host, or null if revoked/unpaired. Caller must zeroize. */
+    @Synchronized fun pairingKey(host: String): ByteArray? {
+        if (!isPaired(host)) return null
+        return runCatching { active(host) { _, key -> key.copyOf() } }.getOrNull()
+    }
+
+    @Synchronized internal fun hostPin(host: String): String? =
+        dao.host(host)?.takeIf { host !in blocked && it.status == HostStatus.PAIRED }?.hostSpkiSha256
+
     @Synchronized fun channels(host: String, epochSeconds: Long = 60) = active(host) { _, key ->
         Channels.window(key, host, identity.id, now(), epochSeconds)
     }

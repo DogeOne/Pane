@@ -24,7 +24,12 @@ import dev.pane.app.netguard.MonitoredPath
 import dev.pane.app.netguard.NetworkAvailability
 import dev.pane.app.netguard.awaitNetwork
 import dev.pane.app.netguard.networkAvailability
+import dev.pane.app.netguard.selectPhysicalWanNetwork
 import dev.pane.app.player.*
+import dev.pane.app.protocol.Channels
+import dev.pane.app.protocol.RENDEZVOUS_EPOCH_SECONDS
+import dev.pane.app.protocol.Rendezvous
+import dev.pane.app.protocol.RendezvousMessage
 import dev.pane.app.protocol.hex
 import dev.pane.app.protocol.sha256
 import dev.pane.app.transport.*
@@ -56,11 +61,29 @@ internal class LanViewModel @JvmOverloads constructor(
         { peer, report -> AndroidPathMonitor(app, peer, permission, report) }
 ) : AndroidViewModel(app), ServiceConnection {
     internal var clockMs: () -> Long = SystemClock::elapsedRealtime
+    internal var signalClientFactory: (String) -> SignalMailboxClient = { origin -> defaultSignalClient(app, origin) }
+    internal var epochClock: () -> Instant = Instant::now
     // An injected LAN-only monitor supplies its own hardware network.
     constructor(app: Application, openRepository: () -> PaneRepository,
                 observePath: (Endpoint, (DirectPathState) -> Unit) -> MonitoredPath) :
         this(app, androidPermission(app), openRepository, { NetworkAvailability(true, false, false, null) },
             observePath = observePath)
+
+    companion object {
+        private fun defaultSignalClient(app: Application, origin: String): SignalMailboxClient {
+            if (isLoopbackSignalUrl(origin)) return SignalMailboxClient(origin)
+            val phys = runCatching { selectPhysicalWanNetwork(app) }.getOrNull()
+            return if (phys != null) {
+                SignalMailboxClient(
+                    origin = origin,
+                    bindNetwork = { socket -> phys.bindSocket(socket) },
+                    resolve = { name -> phys.getAllByName(name).toList() }
+                )
+            } else {
+                SignalMailboxClient(origin)
+            }
+        }
+    }
 
     var state by mutableStateOf(LanState())
         private set
@@ -98,6 +121,11 @@ internal class LanViewModel @JvmOverloads constructor(
     fun saveRemote(id: String, address: String, overlay: Boolean = false) {
         if (state.computers.none { it.id == id && !it.revoked }) return
         remoteStore.setManual(id, address, overlay)
+        addresses = addresses + (id to remoteStore.read(id))
+    }
+    fun saveSignalUrl(id: String, url: String) {
+        if (state.computers.none { it.id == id && !it.revoked }) return
+        remoteStore.setManualSignalUrl(id, url)
         addresses = addresses + (id to remoteStore.read(id))
     }
     private fun verifiedEndpointKey(id: String) = "verified_endpoint_$id"
@@ -402,8 +430,11 @@ internal class LanViewModel @JvmOverloads constructor(
         scheduleHandoff(target)
     }
 
-    private fun canUseRemote(id: String, network: NetworkAvailability) = remoteAddresses(id).candidates.any {
-        if (it.mode == TransportPathMode.OVERLAY) network.overlay else network.wan
+    private fun canUseRemote(id: String, network: NetworkAvailability): Boolean {
+        val remote = remoteAddresses(id)
+        return remote.candidates.any {
+            if (it.mode == TransportPathMode.OVERLAY) network.overlay else network.wan
+        } || (remote.effectiveSignalUrl.isNotEmpty() && (network.wan || network.overlay))
     }
 
     private fun scheduleHandoff(pc: Computer) {
@@ -574,6 +605,134 @@ internal class LanViewModel @JvmOverloads constructor(
         connectInternal(pc, "", useSaved = true, remoteOnly = remoteOnly, inPlace = target)
     }
 
+    private data class RendezvousDiscoveryResult(val targets: List<RemoteTarget>, val natType: String)
+
+    private inline fun <T> runSignalCall(block: () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    private suspend fun discoverViaSignal(
+        repository: PaneRepository,
+        hostId: String,
+        remoteInfo: RemoteAddresses,
+        network: NetworkAvailability,
+        alreadyTried: Set<String>
+    ): RendezvousDiscoveryResult? {
+        val signalUrl = remoteInfo.effectiveSignalUrl
+        if (signalUrl.isEmpty() || (!network.wan && !network.overlay)) return null
+        val keyAndPin = withContext(Dispatchers.IO) {
+            val key = repository.pairingKey(hostId) ?: return@withContext null
+            val pin = repository.hostPin(hostId)
+            if (pin == null) {
+                key.fill(0)
+                return@withContext null
+            }
+            key to pin
+        } ?: return null
+        val (key, pin) = keyAndPin
+        note(UiMessage(R.string.signaling_fetching))
+        try {
+            val phone = repository.identity
+            val found = withTimeoutOrNull(5_500L) {
+                val now = epochClock()
+                val bucket = Math.floorDiv(now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
+                val offsetInBucket = Math.floorMod(now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
+                val window = Channels.window(key, hostId, phone.id, now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
+                val currentChannel = window.first { it.bucket == bucket }.channelId
+                val prevChannel = if (offsetInBucket < 30L && bucket > 0L) {
+                    window.firstOrNull { it.bucket == bucket - 1L }?.channelId
+                } else null
+
+                fun parseLatestAnnounce(plaintexts: List<ByteArray>): RendezvousMessage? {
+                    var best: RendezvousMessage? = null
+                    for (plain in plaintexts) {
+                        val msg = runCatching {
+                            Rendezvous.verifyAnnounce(
+                                wire = plain,
+                                expectedHostId = hostId,
+                                expectedHostPin = pin,
+                                phoneId = phone.id,
+                                replayCache = remoteStore.replayCache,
+                                now = epochClock()
+                            )
+                        }.getOrNull()
+                        if (msg != null) best = msg
+                    }
+                    return best
+                }
+
+                fun hasFreshCandidate(msg: RendezvousMessage?): Boolean {
+                    if (msg == null) return false
+                    val allowOv = remoteInfo.allowOverlay || network.overlay
+                    return msg.endpoints.orEmpty().any { ep ->
+                        val mode = TransportPathMode.fromWire(ep.mode) ?: return@any false
+                        val target = runCatching { RemoteTarget.parse(ep.address, mode) }.getOrNull() ?: return@any false
+                        val usable = if (target.mode == TransportPathMode.OVERLAY) allowOv && network.overlay else network.wan
+                        usable && target.authority() !in alreadyTried
+                    }
+                }
+
+                val client = signalClientFactory(signalUrl)
+                try {
+                    val firstPoll = runSignalCall {
+                        withCall { client.poll(currentChannel, key, after = 0L, waitSeconds = 0, call = it) }
+                    }
+                    var cursor = firstPoll?.nextAfter ?: 0L
+                    var announce = firstPoll?.let { parseLatestAnnounce(it.plaintexts) }
+
+                    if (announce == null && prevChannel != null) {
+                        val prevPoll = runSignalCall {
+                            withCall { client.poll(prevChannel, key, after = 0L, waitSeconds = 0, call = it) }
+                        }
+                        announce = prevPoll?.let { parseLatestAnnounce(it.plaintexts) }
+                    }
+
+                    if (!hasFreshCandidate(announce)) {
+                        val queryJson = Rendezvous.signQuery(phone, hostId, epochClock())
+                        val posted = runSignalCall {
+                            withCall { client.post(currentChannel, key, queryJson, call = it) }
+                        }
+                        if (posted != null && posted.seq > cursor + 1L) {
+                            val catchUp = runSignalCall {
+                                withCall { client.poll(currentChannel, key, after = cursor, waitSeconds = 0, call = it) }
+                            }
+                            catchUp?.let { parseLatestAnnounce(it.plaintexts) }?.let { announce = it }
+                        }
+                        if (posted != null && posted.seq > cursor) cursor = posted.seq
+                        if (!hasFreshCandidate(announce)) {
+                            val waitPoll = runSignalCall {
+                                withCall { client.poll(currentChannel, key, after = cursor, waitSeconds = 4, call = it) }
+                            }
+                            waitPoll?.let { parseLatestAnnounce(it.plaintexts) }?.let { announce = it }
+                        }
+                    }
+                    announce
+                } finally {
+                    client.close()
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            if (found == null) return null
+            val allowOverlay = remoteInfo.allowOverlay || network.overlay
+            val persisted = remoteStore.applyRendezvous(hostId, found.natType, found.endpoints.orEmpty(), allowOverlay)
+            addresses = addresses + (hostId to remoteStore.read(hostId))
+            val freshTargets = persisted.filter { target ->
+                val usable = if (target.mode == TransportPathMode.OVERLAY) network.overlay else network.wan
+                usable && target.authority() !in alreadyTried
+            }
+            return RendezvousDiscoveryResult(freshTargets, found.natType)
+        } finally {
+            key.fill(0)
+            if (currentCoroutineContext().isActive && state.message?.id == R.string.signaling_fetching) {
+                note(null)
+            }
+        }
+    }
+
     private fun connectInternal(
         computer: Computer, manual: String, useSaved: Boolean, remoteOnly: Boolean, inPlace: ResumeLocation?
     ) {
@@ -585,8 +744,12 @@ internal class LanViewModel @JvmOverloads constructor(
         run { repository ->
             var attempted = manual.trim()
             val tried = mutableListOf<TransportPathMode>()
+            val attemptedAuthorities = mutableSetOf<String>()
+            var rendezvousTried = false
+            var symmetricNatDetected = false
             try {
-                val tryLan = !remoteOnly && networks().lan
+                val netSnapshot = networks()
+                val tryLan = !remoteOnly && netSnapshot.lan
                 val remembered = saved[computer.id]?.endpoint
                 val lan = when {
                     !tryLan -> null
@@ -595,16 +758,29 @@ internal class LanViewModel @JvmOverloads constructor(
                     else -> selected?.takeIf { it.matches(computer.id) }?.business
                         ?: discovered.lastOrNull { it.matches(computer.id) }?.business ?: remembered
                 }
-                val plan = ArrayDeque(buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan,
-                    remoteStore.read(computer.id)))
+                val initialRemote = remoteStore.read(computer.id)
+                val plan = ArrayDeque(buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan, initialRemote))
+                if (plan.isEmpty() && initialRemote.effectiveSignalUrl.isNotEmpty() && (netSnapshot.wan || netSnapshot.overlay)) {
+                    rendezvousTried = true
+                    discoverViaSignal(repository, computer.id, initialRemote, netSnapshot, attemptedAuthorities)?.let { res ->
+                        if (res.natType == "symmetric") symmetricNatDetected = true
+                        plan.addAll(res.targets)
+                    }
+                    if (!pairingStillActive(repository, computer.id)) return@run
+                }
                 if (plan.isEmpty()) {
                     disconnect(Connection.OFFLINE, UiMessage(R.string.path_unavailable), preserveResume = inPlace)
-                    state = state.copy(screen = if (inPlace == null) Screen.COMPUTERS else Screen.SHARES, failedHost = computer.id)
+                    state = state.copy(
+                        screen = if (inPlace == null) Screen.COMPUTERS else Screen.SHARES,
+                        failedHost = computer.id,
+                        symmetricNatHint = symmetricNatDetected
+                    )
                     return@run
                 }
                 while (plan.isNotEmpty()) {
                     val target = plan.removeFirst()
                     attempted = target.authority()
+                    attemptedAuthorities.add(attempted)
                     tried += target.mode
                     try {
                         connectTarget(repository, computer.id, target)
@@ -629,6 +805,18 @@ internal class LanViewModel @JvmOverloads constructor(
                             rediscover(computer.id, target.endpoint())?.let { plan.addFirst(RemoteTarget.lan(it)) }
                             if (!pairingStillActive(repository, computer.id)) return@run
                         }
+                        if (plan.isEmpty() && !rendezvousTried) {
+                            rendezvousTried = true
+                            val currentNet = networks()
+                            val remoteInfo = remoteStore.read(computer.id)
+                            if (remoteInfo.effectiveSignalUrl.isNotEmpty() && (currentNet.wan || currentNet.overlay)) {
+                                discoverViaSignal(repository, computer.id, remoteInfo, currentNet, attemptedAuthorities)?.let { res ->
+                                    if (res.natType == "symmetric") symmetricNatDetected = true
+                                    plan.addAll(res.targets)
+                                }
+                                if (!pairingStillActive(repository, computer.id)) return@run
+                            }
+                        }
                         if (plan.isEmpty()) throw e
                     }
                 }
@@ -648,6 +836,7 @@ internal class LanViewModel @JvmOverloads constructor(
                     screen = destination,
                     failedEndpoint = attempted.takeIf { it.isNotBlank() },
                     failedHost = computer.id,
+                    symmetricNatHint = !terminal && symmetricNatDetected,
                     tried = tried,
                     handoffHost = if (keepResume?.remoteOnly == true) keepResume.hostId else state.handoffHost,
                     handoffRemoteOnly = if (keepResume?.remoteOnly == true) true else state.handoffRemoteOnly

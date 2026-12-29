@@ -121,7 +121,9 @@ class WanPathTest {
                 var cancellations = 0
                 guard.onPause { cancellations++ }
                 denied.revoked()
-                val callback = cm.networkCallbacks.single()
+                val callbacks = cm.networkCallbacks.toList()
+                assertEquals(if (vpn) 1 else 2, callbacks.size)
+                val callback = callbacks.first()
                 repeat(5) {
                     NetworkCapabilities::class.java.getMethod("setSignalStrength", Int::class.javaPrimitiveType)
                         .invoke(caps, -74 - it)

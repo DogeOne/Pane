@@ -11,6 +11,8 @@ import dev.pane.app.transport.BusinessClient
 import dev.pane.app.transport.InvalidResponse
 import dev.pane.app.transport.MediaCall
 import dev.pane.app.transport.Reply
+import dev.pane.app.transport.isValidSignalUrl
+import dev.pane.app.transport.normalizeSignalUrl
 import dev.pane.app.transport.withCall
 import kotlinx.coroutines.*
 import java.io.Closeable
@@ -117,8 +119,26 @@ private fun JsonObject.remoteAccessInfo(): RemoteAccessInfo {
             }
         } catch (_: RuntimeException) { null }
     }.orEmpty()
-    return RemoteAccessInfo(has("enabled") && flag("enabled"), has("allowOverlay") && flag("allowOverlay"),
-        if (has("customEndpoint")) string("customEndpoint") else "", port, endpoints)
+    val signalUrl = get("signalUrl")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+        ?.asString?.trim()?.takeIf { isValidSignalUrl(it) }?.let(::normalizeSignalUrl).orEmpty()
+    val stunServers = get("stunServers")?.takeIf { it.isJsonArray }?.asJsonArray?.mapNotNull { el ->
+        el.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString?.trim()?.takeIf { it.isNotEmpty() }
+    }.orEmpty()
+    val natType = get("natType")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+        ?.asString?.takeIf { Rendezvous.isValidNatType(it) } ?: "unknown"
+    val signalConnected = get("signalConnected")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }
+        ?.asBoolean == true
+    return RemoteAccessInfo(
+        enabled = has("enabled") && flag("enabled"),
+        allowOverlay = has("allowOverlay") && flag("allowOverlay"),
+        customEndpoint = if (has("customEndpoint")) string("customEndpoint") else "",
+        port = port,
+        endpoints = endpoints,
+        signalUrl = signalUrl,
+        stunServers = stunServers,
+        natType = natType,
+        signalConnected = signalConnected
+    )
 }
 
 /** Blocking v1 operations. Only call on an IO dispatcher or a Media3 loader thread. */

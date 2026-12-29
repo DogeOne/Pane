@@ -1,0 +1,537 @@
+package dev.pane.app
+
+import android.net.ConnectivityManager
+import android.net.LinkAddress
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities.*
+import android.net.NetworkInfo
+import android.os.Looper
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.room.Room
+import dev.pane.app.api.AdvertisedRemoteEndpoint
+import dev.pane.app.api.RemoteAccessInfo
+import dev.pane.app.data.PaneDatabase
+import dev.pane.app.data.PaneRepository
+import dev.pane.app.data.RemoteAddresses
+import dev.pane.app.data.RemoteEndpointStore
+import dev.pane.app.lan.LocalNetworkPermissionController
+import dev.pane.app.lan.RemoteTarget
+import dev.pane.app.lan.TransportPathMode
+import dev.pane.app.netguard.*
+import dev.pane.app.netguard.DirectPathState.*
+import dev.pane.app.protocol.*
+import dev.pane.app.security.DeviceIdentity
+import dev.pane.app.transport.SignalMailboxClient
+import dev.pane.app.ui.Computer
+import dev.pane.app.ui.LanViewModel
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
+import okhttp3.TlsVersion
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.shadows.ShadowNetworkCapabilities
+import org.robolectric.shadows.ShadowNetworkInfo
+import java.io.Closeable
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.time.Duration
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], shadows = [ServerSocketShadow::class])
+@ConscryptMode(ConscryptMode.Mode.OFF)
+class T33SignalAndVpnTest {
+    private val app = RuntimeEnvironment.getApplication()
+    private val main get() = shadowOf(Looper.getMainLooper())
+    private val denied = LocalNetworkPermissionController(37) { false }.apply { refresh() }
+
+    private fun linkAddress(ip: String, prefixLen: Int): LinkAddress {
+        val ctor = LinkAddress::class.java.getDeclaredConstructor(InetAddress::class.java, Int::class.javaPrimitiveType)
+        ctor.isAccessible = true
+        return ctor.newInstance(InetAddress.getByName(ip), prefixLen)
+    }
+
+    @Test fun phoneVpnCoexistsWithPhysicalCellularDirectWanAndStillRejectsCaptivePortal() {
+        val cm = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
+        val shadowCm = shadowOf(cm)
+        shadowCm.clearAllNetworks()
+
+        @Suppress("DEPRECATION")
+        val vpnInfo = ShadowNetworkInfo.newInstance(
+            NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_VPN, 0, true, NetworkInfo.State.CONNECTED
+        )
+        @Suppress("DEPRECATION")
+        shadowCm.setActiveNetworkInfo(vpnInfo)
+        val vpnNet = checkNotNull(cm.activeNetwork)
+        val vpnCaps = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_VPN)
+            shadowOf(it).removeCapability(NET_CAPABILITY_NOT_VPN)
+            shadowOf(it).addCapability(NET_CAPABILITY_INTERNET)
+        }
+        val cellNet = ShadowNetwork.newInstance(202)
+        val cellCaps = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_CELLULAR)
+            shadowOf(it).addCapability(NET_CAPABILITY_INTERNET)
+            shadowOf(it).addCapability(NET_CAPABILITY_NOT_VPN)
+            shadowOf(it).addCapability(NET_CAPABILITY_VALIDATED)
+        }
+        val cellLinks = LinkProperties().apply {
+            interfaceName = "rmnet0"
+            setLinkAddresses(listOf(linkAddress("2408:8207:1234::5", 64)))
+        }
+        @Suppress("DEPRECATION")
+        val cellInfo = ShadowNetworkInfo.newInstance(
+            NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_MOBILE, 0, true, NetworkInfo.State.CONNECTED
+        )
+        shadowCm.addNetwork(vpnNet, vpnInfo)
+        shadowCm.setNetworkCapabilities(vpnNet, vpnCaps)
+        shadowCm.addNetwork(cellNet, cellInfo)
+        shadowCm.setNetworkCapabilities(cellNet, cellCaps)
+        shadowCm.setLinkProperties(cellNet, cellLinks)
+        shadowCm.setDefaultNetworkActive(true)
+        assertEquals(vpnNet, cm.activeNetwork)
+
+        val avail = networkAvailability(app)
+        assertTrue("Physical 5G under VPN must report wan=true", avail.wan)
+        assertTrue("Active VPN must report overlay=true", avail.overlay)
+        assertFalse(avail.lan)
+
+        for ((authority, expectedState) in listOf(
+            "[2408:8207::1]:44771" to VERIFIED_WAN_IPV6,
+            "203.0.113.9:44771" to VERIFIED_WAN_IPV4
+        )) {
+            var boundNetwork: Network? = null
+            AndroidPathMonitor(
+                app, RemoteTarget.parse(authority), denied,
+                bindSocket = { net, _ -> boundNetwork = net }
+            ).use { monitor ->
+                assertEquals(expectedState, monitor.guard.state)
+                val path = monitor.guard.requirePath()
+                assertEquals(cellNet.networkHandle, path.networkHandle)
+                Socket().use { checkNotNull(path.bindNetwork).invoke(it) }
+                assertSame("Direct WAN must bind to underlying physical 5G network", cellNet, boundNetwork)
+
+                // Unrelated VPN callback events must NOT pause the bound physical cellular path.
+                val callbacks = shadowCm.networkCallbacks.toList()
+                assertEquals(2, callbacks.size)
+                callbacks.forEach { it.onAvailable(vpnNet); it.onCapabilitiesChanged(vpnNet, vpnCaps) }
+                main.idle()
+                assertSame(path, monitor.guard.requirePath(path))
+
+                // Captive portal on physical cellular STILL fails closed with PAUSED_PROXY_OR_REDIRECT_RISK.
+                shadowOf(cellCaps).addCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+                callbacks.first().onCapabilitiesChanged(cellNet, cellCaps)
+                assertEquals(PAUSED_PROXY_OR_REDIRECT_RISK, monitor.guard.state)
+                assertThrows(IOException::class.java) { monitor.guard.requirePath() }
+                main.idle()
+                assertEquals(PAUSED_PROXY_OR_REDIRECT_RISK, monitor.guard.state)
+
+                shadowOf(cellCaps).removeCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+                callbacks.first().onCapabilitiesChanged(cellNet, cellCaps)
+                main.idle()
+                assertEquals(expectedState, monitor.guard.state)
+            }
+        }
+
+        // Overlay target keeps system/VPN routing (bindNetwork == null).
+        AndroidPathMonitor(app, RemoteTarget.parse("100.64.0.1:44771"), denied).use { monitor ->
+            assertEquals(VERIFIED_OVERLAY, monitor.guard.state)
+            assertNull(monitor.guard.requirePath().bindNetwork)
+        }
+    }
+
+    @Test fun wanIpv6PrefersPhysicalNetworkWithGlobalIpv6OverIpv4OnlyWifi() {
+        val cm = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
+        val shadowCm = shadowOf(cm)
+        shadowCm.clearAllNetworks()
+
+        @Suppress("DEPRECATION")
+        val vpnInfo = ShadowNetworkInfo.newInstance(
+            NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_VPN, 0, true, NetworkInfo.State.CONNECTED
+        )
+        @Suppress("DEPRECATION")
+        shadowCm.setActiveNetworkInfo(vpnInfo)
+        val vpnNet = checkNotNull(cm.activeNetwork)
+        val vpnCaps = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_VPN)
+            shadowOf(it).removeCapability(NET_CAPABILITY_NOT_VPN)
+        }
+        val wifiV4 = ShadowNetwork.newInstance(202)
+        val wifiCaps = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_WIFI)
+            shadowOf(it).addCapability(NET_CAPABILITY_INTERNET)
+            shadowOf(it).addCapability(NET_CAPABILITY_NOT_VPN)
+            shadowOf(it).addCapability(NET_CAPABILITY_VALIDATED)
+        }
+        val wifiLinks = LinkProperties().apply {
+            interfaceName = "wlan0"
+            setLinkAddresses(listOf(linkAddress("192.168.1.50", 24)))
+        }
+        val cellV6 = ShadowNetwork.newInstance(303)
+        val cellCaps = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_CELLULAR)
+            shadowOf(it).addCapability(NET_CAPABILITY_INTERNET)
+            shadowOf(it).addCapability(NET_CAPABILITY_NOT_VPN)
+            shadowOf(it).addCapability(NET_CAPABILITY_VALIDATED)
+        }
+        val cellLinks = LinkProperties().apply {
+            interfaceName = "rmnet0"
+            setLinkAddresses(listOf(linkAddress("2408:8207:abcd::9", 64)))
+        }
+        @Suppress("DEPRECATION")
+        val wifiInfo = ShadowNetworkInfo.newInstance(
+            NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_WIFI, 0, true, NetworkInfo.State.CONNECTED
+        )
+        @Suppress("DEPRECATION")
+        val cellInfo = ShadowNetworkInfo.newInstance(
+            NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_MOBILE, 0, true, NetworkInfo.State.CONNECTED
+        )
+        shadowCm.addNetwork(vpnNet, vpnInfo)
+        shadowCm.setNetworkCapabilities(vpnNet, vpnCaps)
+        shadowCm.addNetwork(wifiV4, wifiInfo)
+        shadowCm.setNetworkCapabilities(wifiV4, wifiCaps)
+        shadowCm.setLinkProperties(wifiV4, wifiLinks)
+        shadowCm.addNetwork(cellV6, cellInfo)
+        shadowCm.setNetworkCapabilities(cellV6, cellCaps)
+        shadowCm.setLinkProperties(cellV6, cellLinks)
+        assertEquals(vpnNet, cm.activeNetwork)
+
+        AndroidPathMonitor(app, RemoteTarget.parse("[2408:8207::1]:44771"), denied).use { monitor ->
+            assertEquals(VERIFIED_WAN_IPV6, monitor.guard.state)
+            assertEquals(cellV6.networkHandle, monitor.guard.requirePath().networkHandle)
+        }
+    }
+
+    @Test fun remoteEndpointStoreSyncsValidatesAndForgetsSignalAndNatState() {
+        val prefs = app.getSharedPreferences("t33_store_test", 0)
+        prefs.edit().clear().commit()
+        val store = RemoteEndpointStore(prefs)
+
+        store.learn("pc", RemoteAccessInfo(
+            enabled = true,
+            allowOverlay = true,
+            port = 44771,
+            endpoints = listOf(AdvertisedRemoteEndpoint("2408::1", "ipv6_direct", 44771, "IPv6")),
+            signalUrl = "https://signal.example.com/",
+            stunServers = listOf("stun.l.google.com:19302"),
+            natType = "ipv6_direct",
+            signalConnected = true
+        ))
+        val synced = store.read("pc")
+        assertEquals("https://signal.example.com", synced.syncedSignalUrl)
+        assertEquals("https://signal.example.com", synced.effectiveSignalUrl)
+        assertEquals(listOf("stun.l.google.com:19302"), synced.stunServers)
+        assertEquals("ipv6_direct", synced.natType)
+        assertTrue(synced.signalConnected)
+
+        // Manual signal URL overrides synced signal URL and survives PC disabling remote access.
+        assertThrows(IllegalArgumentException::class.java) { store.setManualSignalUrl("pc", "http://evil.example.com") }
+        store.setManualSignalUrl("pc", "https://custom-signal.example.com:8443/")
+        assertEquals("https://custom-signal.example.com:8443", store.read("pc").effectiveSignalUrl)
+
+        store.learn("pc", RemoteAccessInfo(enabled = false))
+        val afterDisable = store.read("pc")
+        assertEquals("", afterDisable.syncedSignalUrl)
+        assertEquals("https://custom-signal.example.com:8443", afterDisable.manualSignalUrl)
+        assertEquals("https://custom-signal.example.com:8443", afterDisable.effectiveSignalUrl)
+        assertEquals("unknown", afterDisable.natType)
+        assertFalse(afterDisable.signalConnected)
+
+        // applyRendezvous persists verified endpoints + natType.
+        val targets = store.applyRendezvous(
+            "pc", "cone",
+            listOf(RendezvousEndpoint("[2408::2]:44771", "ipv6_direct"), RendezvousEndpoint("100.64.1.1:44771", "overlay_direct")),
+            allowOverlay = false
+        )
+        assertEquals(listOf("[2408::2]:44771"), targets.map { it.authority() })
+        assertEquals("cone", store.read("pc").natType)
+        assertTrue(store.read("pc").signalConnected)
+
+        // Record a replay nonce, then forget() clears EVERYTHING cleanly.
+        assertTrue(store.replayCache.recordIfFresh("pc", "nonce1", 100L, 500L))
+        assertFalse(store.replayCache.recordIfFresh("pc", "nonce1", 100L, 500L))
+        store.forget("pc")
+        assertEquals(RemoteAddresses(), store.read("pc"))
+        assertTrue(store.replayCache.recordIfFresh("pc", "nonce1", 100L, 500L))
+    }
+
+    private fun await(done: () -> Boolean) {
+        repeat(1200) {
+            main.idleFor(Duration.ofMillis(50))
+            if (done()) return
+            Thread.sleep(8)
+        }
+        fail("Operation did not settle")
+    }
+
+    private inner class SignalFixture : Closeable {
+        val pc = Computer("pc", "Home PC", false)
+        val host = DeviceIdentity.generate()
+        val pairingKey = ByteArray(32) { (it + 11).toByte() }
+        val server = MockWebServer()
+        val relay = MockWebServer()
+        val db = Room.inMemoryDatabaseBuilder(app, PaneDatabase::class.java).allowMainThreadQueries().build()
+        val repo = PaneRepository(db, testProtector())
+        val store = ViewModelStore()
+        val attempts = mutableListOf<String>()
+        val signalRequests = AtomicInteger(0)
+        val staleEndpoint = "old.example.com:44771"
+        val freshEndpoint get() = "fresh.example.com:${server.port}"
+        var fixedNow: Instant = Instant.parse("2027-01-15T08:02:00Z")
+        @Volatile var diagStatus = 200
+        lateinit var vm: LanViewModel
+
+        init {
+            app.getSharedPreferences("browser", 0).edit().clear().commit()
+            repo.paired(pc.id, pc.name, host.pin, "192.168.1.50:44771", pairingKey)
+            server.useHttps(serverTls(host, repo.identity))
+            server.requireClientAuth()
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            server.serveMovie()
+            relay.start(InetAddress.getByName("127.0.0.1"), 0)
+            val normal = server.dispatcher
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target != "/v1/diagnostics") return normal.dispatch(request)
+                    if (diagStatus != 200) return MockResponse.Builder().code(diagStatus).build()
+                    val body = """{
+                        "activeShares":1,
+                        "mdns":true,
+                        "netguard":{"state":"ipv6_direct","rttMs":21},
+                        "remoteAccess":{
+                            "enabled":true,
+                            "allowOverlay":true,
+                            "port":${server.port},
+                            "customEndpoint":"$freshEndpoint",
+                            "signalUrl":"http://127.0.0.1:${relay.port}",
+                            "stunServers":["stun.l.google.com:19302"],
+                            "natType":"ipv6_direct",
+                            "signalConnected":true,
+                            "endpoints":[{"address":"$freshEndpoint","port":${server.port},"mode":"ipv6_direct","label":"IPv6"}]
+                        }
+                    }"""
+                    return MockResponse.Builder().code(200).body(body).build()
+                }
+            }
+        }
+
+        fun launch(network: NetworkAvailability = NetworkAvailability(lan = false, wan = true, overlay = true, handle = 2L)) {
+            store.clear()
+            val factory = viewModelFactory {
+                initializer {
+                    LanViewModel(
+                        app = app,
+                        permission = denied,
+                        openRepository = { repo },
+                        networks = { network },
+                        observeRemote = { target, _ ->
+                            attempts.add(target.authority())
+                            if (target.authority() == staleEndpoint) throw SocketTimeoutException("stale IPv6 timed out")
+                            val guard = DirectPathGuard(target, denied, testLoopback = true)
+                            guard.changed {
+                                Evidence(
+                                    networkHandle = network.handle,
+                                    internet = true,
+                                    cellular = true,
+                                    vpn = false,
+                                    redirect = false,
+                                    bindNetwork = {},
+                                    resolve = { listOf(InetAddress.getByName("127.0.0.1")) }
+                                )
+                            }
+                            object : MonitoredPath {
+                                override val guard = guard
+                                override fun close() = guard.close()
+                            }
+                        },
+                        observePath = { _, _ -> error("LAN should not be called in WAN test") }
+                    ).apply {
+                        signalClientFactory = { origin -> SignalMailboxClient(origin) }
+                        epochClock = { fixedNow }
+                    }
+                }
+            }
+            vm = ViewModelProvider.create(store, factory)[LanViewModel::class]
+            await { vm.state.computers.isNotEmpty() }
+        }
+
+        override fun close() {
+            store.clear()
+            server.close()
+            relay.close()
+            db.close()
+        }
+    }
+
+    @Test fun dynamicAddressChangeRecoversViaEncryptedA1RendezvousAndPersistsFreshEndpoint() = SignalFixture().use { fx ->
+        with(fx) {
+            val expectedChannel = Channels.window(
+                pairingKey, pc.id, repo.identity.id, fixedNow.epochSecond, RENDEZVOUS_EPOCH_SECONDS
+            ).single { it.bucket == Math.floorDiv(fixedNow.epochSecond, RENDEZVOUS_EPOCH_SECONDS) }.channelId
+
+            var sawSignedQuery = false
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    signalRequests.incrementAndGet()
+                    assertEquals("/v1/signal/channels/$expectedChannel/messages", request.target.substringBefore('?'))
+                    return when (request.method) {
+                        "GET" -> {
+                            val after = request.target.substringAfter("after=").substringBefore('&').toLong()
+                            if (after == 0L) {
+                                // Empty initially -> forces phone to POST a signed endpoint_query!
+                                MockResponse.Builder().code(200).body("""{"messages":[]}""").build()
+                            } else {
+                                // PC responds with fresh signed endpoint_announce!
+                                val announce = Rendezvous.signAnnounceForTest(
+                                    host = host,
+                                    hostId = pc.id,
+                                    deviceId = repo.identity.id,
+                                    natType = "ipv6_direct",
+                                    endpoints = listOf(RendezvousEndpoint(freshEndpoint, "ipv6_direct")),
+                                    now = fixedNow
+                                )
+                                val box = SignalBox.seal(pairingKey, expectedChannel, Wire.canonical(announce))
+                                val msg = """{"messages":[{"seq":2,"receivedAtUtc":"2027-01-15T08:02:01Z","expiresAtUtc":"2027-01-15T08:03:01Z","envelope":${Wire.canonical(box.toJson()).decodeToString()}}]}"""
+                                MockResponse.Builder().code(200).body(msg).build()
+                            }
+                        }
+                        "POST" -> {
+                            val boxObj = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                            val plain = SignalBox.open(pairingKey, expectedChannel, SignalBoxEnvelope.parse(boxObj))
+                            val q = Wire.parse(plain).asJsonObject
+                            assertEquals("signed_rendezvous", q.string("kind"))
+                            assertEquals(RENDEZVOUS_KIND_QUERY, q.getAsJsonObject("content").string("kind"))
+                            DeviceIdentity.verify(
+                                repo.identity.spki,
+                                Wire.canonical(q.getAsJsonObject("content")),
+                                q.string("signature").decodeUrl(64)
+                            )
+                            sawSignedQuery = true
+                            MockResponse.Builder().code(201)
+                                .body("""{"seq":1,"expiresAtUtc":"2027-01-15T08:03:00Z"}""").build()
+                        }
+                        else -> MockResponse.Builder().code(405).build()
+                    }
+                }
+            }
+
+            launch()
+            // Seed stale endpoint + signaling URL.
+            vm.saveRemote(pc.id, staleEndpoint)
+            vm.saveSignalUrl(pc.id, "http://127.0.0.1:${relay.port}")
+
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+
+            assertTrue("Phone must post a signed endpoint_query when channel is empty", sawSignedQuery)
+            assertEquals(listOf(staleEndpoint, freshEndpoint), attempts)
+            assertTrue("Should connect via fresh dynamic endpoint", vm.state.available)
+            assertEquals(TransportPathMode.WAN_IPV6, vm.state.pathMode)
+            assertEquals("ipv6_direct", vm.remoteAddresses(pc.id).natType)
+            assertTrue(vm.remoteAddresses(pc.id).signalConnected)
+            assertTrue(vm.remoteAddresses(pc.id).candidates.any { it.authority() == freshEndpoint })
+
+            val handshake = checkNotNull(server.takeRequest(1, TimeUnit.SECONDS)?.handshake)
+            assertEquals(TlsVersion.TLS_1_3, handshake.tlsVersion)
+        }
+    }
+
+    @Test fun symmetricNatSurfacesOverlayHintWhenDynamicEndpointsStillFail() = SignalFixture().use { fx ->
+        with(fx) {
+            val expectedChannel = Channels.window(
+                pairingKey, pc.id, repo.identity.id, fixedNow.epochSecond, RENDEZVOUS_EPOCH_SECONDS
+            ).single { it.bucket == Math.floorDiv(fixedNow.epochSecond, RENDEZVOUS_EPOCH_SECONDS) }.channelId
+
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    signalRequests.incrementAndGet()
+                    if (request.method == "POST") {
+                        return MockResponse.Builder().code(201)
+                            .body("""{"seq":2,"expiresAtUtc":"2027-01-15T08:03:00Z"}""").build()
+                    }
+                    val announce = Rendezvous.signAnnounceForTest(
+                        host = host,
+                        hostId = pc.id,
+                        deviceId = repo.identity.id,
+                        natType = "symmetric",
+                        endpoints = listOf(RendezvousEndpoint(staleEndpoint, "ipv4_direct")),
+                        now = fixedNow
+                    )
+                    val box = SignalBox.seal(pairingKey, expectedChannel, Wire.canonical(announce))
+                    val after = request.target.substringAfter("after=").substringBefore('&').toLong()
+                    val body = if (after == 0L) {
+                        """{"messages":[{"seq":1,"receivedAtUtc":"2027-01-15T08:02:01Z","expiresAtUtc":"2027-01-15T08:03:01Z","envelope":${Wire.canonical(box.toJson()).decodeToString()}}]}"""
+                    } else {
+                        """{"messages":[]}"""
+                    }
+                    return MockResponse.Builder().code(200).body(body).build()
+                }
+            }
+
+            launch()
+            vm.saveRemote(pc.id, staleEndpoint)
+            vm.saveSignalUrl(pc.id, "http://127.0.0.1:${relay.port}")
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+
+            assertFalse(vm.state.available)
+            assertTrue("Symmetric NAT hint must be surfaced on failed connect", vm.state.symmetricNatHint)
+            assertEquals("symmetric", vm.remoteAddresses(pc.id).natType)
+        }
+    }
+
+    @Test fun terminalAuthAndPinErrorsNeverTriggerSignalingLookup() = SignalFixture().use { fx ->
+        with(fx) {
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    signalRequests.incrementAndGet()
+                    return MockResponse.Builder().code(200).body("""{"messages":[]}""").build()
+                }
+            }
+
+            launch()
+            vm.saveRemote(pc.id, freshEndpoint)
+            vm.saveSignalUrl(pc.id, "http://127.0.0.1:${relay.port}")
+
+            // 403 route refusal -> NEVER touch signaling.
+            diagStatus = 403
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertEquals(R.string.route_refused, vm.state.message?.id)
+            assertEquals(0, signalRequests.get())
+
+            // Wrong host pin -> NEVER touch signaling.
+            diagStatus = 200
+            server.useHttps(serverTls(DeviceIdentity.generate(), repo.identity))
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertEquals(R.string.host_key_changed, vm.state.message?.id)
+            assertEquals(0, signalRequests.get())
+
+            // 401 pairing rejected -> NEVER touch signaling.
+            server.useHttps(serverTls(host, repo.identity))
+            diagStatus = 401
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertEquals(R.string.pairing_rejected, vm.state.message?.id)
+            assertEquals(0, signalRequests.get())
+        }
+    }
+}

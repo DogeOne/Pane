@@ -14,7 +14,11 @@ data class RemoteAccessInfo(
     val allowOverlay: Boolean = false,
     val customEndpoint: String = "",
     val port: Int = 44771,
-    val endpoints: List<AdvertisedRemoteEndpoint> = emptyList()
+    val endpoints: List<AdvertisedRemoteEndpoint> = emptyList(),
+    val signalUrl: String = "",
+    val stunServers: List<String> = emptyList(),
+    val natType: String = "unknown",
+    val signalConnected: Boolean = false
 )
 data class Diagnostics(
     val activeShares: Int, val mdns: Boolean, val state: String? = null,

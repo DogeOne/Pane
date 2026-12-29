@@ -78,6 +78,7 @@ internal data class LanState(
     val computers: List<Computer> = emptyList(),
     val failedEndpoint: String? = null,
     val failedHost: String? = null,
+    val symmetricNatHint: Boolean = false,
     val tried: List<TransportPathMode> = emptyList(),
     val handoffHost: String? = null,
     val handoffRemoteOnly: Boolean = false,
