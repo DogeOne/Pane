@@ -340,37 +340,53 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/files/... ./internal/server/..."`
 
-### P7 连接与常驻补强、P6.5 极端外网兜底与 v1.0 Release 正式打包
+### P7 连接与常驻补强、自适应预览与瘦身、P6.5 极端外网兜底与 v1.0 Release 正式打包
 
-- [ ] **T28｜电脑端 Windows mDNS 5353 复用广播修复与设置内可选开机托盘自启（默认关闭）**
+- [x] **T28｜电脑端 Windows mDNS 5353 复用广播修复与设置内可选开机托盘自启（默认关闭）**（已在 `f4a8ac0` 合并 `7ff2273` 并完成独立评审 PASS）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 修复 `daemon/internal/discovery` 在 Windows 上与系统 `dnscache` 争用 UDP `5353` 静默失败的问题（改用 `SO_REUSEADDR` 绑定 + `ipv4`/`ipv6` `JoinGroup` 广播，并监听本机物理网卡 DHCP IP 变化自动刷新广播地址，真实开机可观测到 UDP 5353 监听与响应）。
-    - 在 `pane-desktop.exe` 新增 `--minimized` 启动参数（直接静默驻留系统托盘不弹主窗），并在桌面端设置区增加**「随 Windows 登录静默自启 / Start in tray on sign-in」开关（严格默认关闭，绝不自动写入注册表；用户手动开启后写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，关闭即移除）**。
+    - 在 `pane-desktop.exe` 新增 `--minimized` 启动参数（直接静默驻留系统托盘不弹主窗），并在桌面端设置区增加**「随 Windows 登录静默托盘自启 / Start minimized in tray on Windows sign-in」开关（严格默认关闭，绝不自动写入注册表；用户手动开启后写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，关闭即移除）**。
   - **验证命令**：
-    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/discovery/... ./internal/desktop/... ./internal/server/..."`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/discovery/... ./internal/netguard/... ./internal/desktop/... ./internal/server/... ./cmd/pane-desktop/..."`
 
 - [ ] **T29｜手机端换 DHCP IP 自动 mDNS 无感重连与电脑卡片直接修改局域网地址**
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - Wi-Fi 下连接记住的旧局域网 IP 失败时，自动执行约 2.5 秒后台 mDNS 扫描，按精确 `hostId` + `fingerprintPrefix` 匹配到同一台电脑的新 DHCP IP 后直接静默重连并更新记忆地址（若仍未找到再按既有逻辑回退外网或报错）。
-    - 在首页已配对电脑卡片的 `⋮` 菜单新增**「修改局域网地址 / Edit LAN address」**弹窗（支持直接填写 `IP:端口` 保存并立即连接），同时保留底部「局域网发现与手动地址」卡片。双语全覆盖，零新增外部依赖。
+    - 在首页已配对电脑卡片的 `⋮` 菜单新增**「修改局域网地址 / Edit LAN address」**弹窗（支持直接填写 `IP` 或 `IP:端口` 保存并立即连接），同时保留底部「局域网发现与手动地址」卡片。双语全覆盖，零新增外部依赖。
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- [ ] **T30｜P6.5 电脑端与自托管轻量信令服务 `pane-signal` + A1 动态寻址 & Pion WebRTC P2P 打洞桥接**
+- [ ] **T30｜电脑端自适应两级预览雪碧图（按时长自动调间隔 + 分段窗口加密）与彻底移除 Agent 模块（保留 Sunshine 远程桌面探测）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 升级 `daemon/internal/media` 的 `/v1/media/filmstrip`：支持按视频时长自动选择全局帧数（上限放宽至 `120` 帧，短片 1–2 秒/张、中长片自适应）与可选 `startMs`/`endMs` 分段窗口高密抽帧（5–10 秒/张），优化关键帧快抽与并发、扩展雪碧图分块 LRU 缓存，保证 10 cols 布局与 `maxPayload` 安全余量。
+    - 彻底移除电脑端 Agent 运行时、`/v1/agents/*` 路由、`cmd/pane-agent-probe` 及桌面端智能体中心面板；将纯 Sunshine 状态检测抽离为独立轻量包 `daemon/internal/remotedesktop` 并暴露 `GET /v1/remote-desktop`，保留既有 `internal/events` 与 v1 协议向量测试 100% 通过。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./..."`
+
+- [ ] **T31｜手机端两级自适应居中滚动预览条与彻底移除 Agent 模块（保留 Moonlight 远程桌面快捷入口）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 手机端播放器接入自适应全局雪碧图（省略硬编码帧数由电脑端按时长自动决定，1 帧对齐 1 格消除连续重复），并在长视频居中滚动/拖拽时后台按需拉取当前时间段对应的 `startMs`/`endMs` 高密分块（5–10 秒/张、带有限内存 LRU 缓存、防抖取消与退后台清理），平滑替换可见缩略图与悬浮预览。
+    - 彻底移除手机端 Agent 标签页、工作台界面、模型、SSE/事件轮询与冗余字符串；保留并提升 Moonlight/Sunshine 快捷入口至已连接电脑顶部操作栏弹窗（对接 `GET /v1/remote-desktop`），零新增依赖、零 Room 架构改动、双语全覆盖。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
+
+- [ ] **T32｜P6.5 电脑端与自托管轻量信令服务 `pane-signal` + A1 动态寻址 & Pion WebRTC P2P 打洞桥接**
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 新增零依赖单二进制自托管信令服务 `daemon/cmd/pane-signal`（零数据库、严格包大小/速率限制、TTL 过期、盲转 A1 轮换频道签名载荷）与自托管部署文档。
     - 电脑端 `paned` / `pane-desktop.exe` 接入信令 URL 配置、STUN 公网地址/NAT 类型探测、A1 轮换频道签名动态地址发布（零 DDNS 自动同步最新 IPv6/STUN IPv4），以及基于已有 `pion/webrtc/v4` + `internal/signaling` + `internal/scheduler` 的零 TURN 纯 P2P DataChannel 业务桥接（严格 `netguard.Guard` 拒绝 `relay`）。
 
-- [ ] **T31｜P6.5 手机端接入 `pane-signal` A1 动态寻址与 P2P 兜底连接**
+- [ ] **T33｜P6.5 手机端接入 `pane-signal` A1 动态寻址与 P2P 兜底连接**
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 同步保存电脑下发或手动配置的 `pane-signal` 地址；外网直连失败时自动通过 A1 轮换频道拉取并验签电脑最新公网地址或协商 P2P 连接（严格零 TURN、防重放与清晰 NAT 诊断提示）。
 
-- [ ] **T32｜v1.0 Release 正式打包体系（Android R8 压缩签名 Release APK + Windows 便携发布包与统一版本号）**
+- [ ] **T34｜v1.0 Release 正式打包体系（Android R8 压缩签名 Release APK + Windows 便携发布包与统一版本号）**
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 配置 Android `release` buildType（`isMinifyEnabled = true`、`isShrinkResources = true`、`proguard-rules.pro`、本地 keystore 签名与 ABI 裁剪支持），显著缩小 APK 体积并跑通 Release 验签。
-    - 统一注入 `1.0.0` 版本号元数据，新增 `scripts/build-release.ps1` 一键产出 `build/release/`（Windows 便携包 + Android Release APK + `SHA256SUMS.txt`）。
+    - 统一注入 `1.0.0` 版本号元数据，新增 `scripts/build-release.ps1` 一键产出 `build/release/`（Windows 便携包 + Android Release APK + `SHA256SUMS.txt`），同步更新 `README.md` 与 `README_ZH.md`。
