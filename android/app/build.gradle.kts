@@ -1,7 +1,27 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.app)
     alias(libs.plugins.compose)
     alias(libs.plugins.ksp)
+}
+
+// Select one complete source. Never combine partial CI credentials with a local key.
+val signingKeys = mapOf(
+    "storeFile" to "PANE_KEYSTORE_PATH",
+    "storePassword" to "PANE_KEYSTORE_PASSWORD",
+    "keyAlias" to "PANE_KEY_ALIAS",
+    "keyPassword" to "PANE_KEY_PASSWORD",
+)
+val signingFile = rootProject.file("keystore.properties")
+val credentials = when {
+    signingKeys.values.any { providers.environmentVariable(it).isPresent } ->
+        signingKeys.mapValues { providers.environmentVariable(it.value).orNull }
+    signingFile.exists() -> {
+        val props = Properties().apply { signingFile.inputStream().use { load(it) } }
+        signingKeys.keys.associateWith { props.getProperty(it) }
+    }
+    else -> null
 }
 
 android {
@@ -12,8 +32,27 @@ android {
         applicationId = "dev.pane.app"
         minSdk = 28
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 10000
+        versionName = "1.0.0"
+    }
+    val releaseKey = credentials?.let { values ->
+        fun required(key: String) = values[key]?.takeIf { it.isNotBlank() }
+            ?: throw GradleException("Incomplete release signing: missing $key (${signingKeys[key]}).")
+        signingConfigs.create("release") {
+            storeFile = rootProject.file(required("storeFile"))
+            storePassword = required("storePassword")
+            keyAlias = required("keyAlias")
+            keyPassword = required("keyPassword")
+            if (storeFile?.isFile != true) throw GradleException("Release keystore file does not exist: $storeFile")
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig = releaseKey
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
     }
     buildFeatures { compose = true }
     // The service integration tests use Media3's actual notification provider and resources.
@@ -23,6 +62,13 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     packaging.resources.excludes += setOf("META-INF/versions/**", "META-INF/DEPENDENCIES")
+}
+
+// A packaging override applies only to the release variant.
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    providers.gradleProperty("paneReleaseVersion").orNull?.let { name ->
+        variant.outputs.forEach { it.versionName.set(name) }
+    }
 }
 
 ksp { arg("room.schemaLocation", file("schemas").absolutePath) }

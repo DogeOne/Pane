@@ -10,30 +10,51 @@
 </p>
 
 <p align="center">
-  <img alt="Pane P1 LAN MVP" src="https://img.shields.io/badge/Pane-P1%20LAN%20MVP-006b59?style=flat-square&color=006b59&labelColor=172d29">
+  <img alt="Pane v1.0.0" src="https://img.shields.io/badge/Pane-v1.0.0-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Windows Go 1.27" src="https://img.shields.io/badge/Windows-Go%201.27-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Android API 28+" src="https://img.shields.io/badge/Android-API%2028%2B-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Player Media3" src="https://img.shields.io/badge/Player-Media3-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
 </p>
 
-在 Windows 上共享文件夹与本机智能体，用安卓手机在局域网或外网直连完成 **文件管理、零下载直开、影片/音频播放与远程协作**。支持 Windows 资源管理器自然排序、多格式矢量图标与 APK 真实应用图标提取、长按顶部面包屑完整路径弹窗、零下载阅读 TXT/MD/PDF/DOCX/XLSX 与 APK 流式直装、音频在线流播、后台防中断传输队列、记住上次连通 IP/端口与解锁后自动连接、桌面端原地编辑共享目录权限、标签式软回收站、iOS 相册式胶片帧播放器（多音轨、WebVTT 软字幕与 PGS 烧录）、**外网直连（显式开启的原生公网 IPv6 / 公网 IPv4 & DDNS / 可选 Tailscale·WireGuard 私有组网，在家自动学习 PC 外网地址、出门 5G 自动切换，配对保持严格仅局域网，业务全程双向 TLS 1.3 公钥固定）**、以及本机 Orca 桥接与 Moonlight 远控入口。当前提供 **P1–P6 局域网 + 外网直连全功能调试版**。
+**Pane v1.0.0** 让你在安卓手机上浏览 Windows 共享目录、阅读文档、播放影音。在局域网内配对一次，即可直接访问电脑上的文件，无需先把整份文件传到手机。
+
+- **手机上的资源管理器。** 按 Windows 自然顺序浏览，支持搜索、收藏、文件夹原子重命名与移动。多色图标区分文件类型，还能从已编译的 APK 中提取应用图标。长按面包屑弹出完整路径。移入软回收站后可恢复，只有在电脑上确认才会移入系统回收站。
+- **零下载直开。** 支持 TXT、Markdown（MD，含 GBK 编码）、PDF、DOCX 和 XLSX。可将 APK 流式送入安卓安装器，在线播放原始音频，也可在后台传输队列中单独重试失败任务。
+- **视频播放。** 两级自适应胶片条始终将当前帧居中，长标题以跑马灯滚动显示。支持切换多音轨、WebVTT 软字幕和 PGS 字幕烧录。
+- **自动恢复连接。** Windows 可与其他 mDNS 服务共用 5353 端口，DHCP 地址变化后自动刷新广播。安卓端通过 mDNS 自动修复失效的 IP，可在每张电脑卡片上编辑局域网地址，从后台返回时自动重连。Windows 登录后自动启动至托盘（`--minimized`）默认关闭。
+- **外网直连。** 可按需启用公网 IPv6、公网 IPv4 与 DDNS，或 Tailscale / WireGuard 私有组网。有可用物理直连路径时，局域网和公网直连均可与代理、VPN 共存。配对仅限局域网，两种连接均使用固定公钥的 TLS 1.3 双向认证。
+- **动态地址。** 可选的 [P6.5 自托管 `pane-signal` 零知识信令服务](docs/p6/SIGNALING-SELF-HOST.md)通过 A1 加密动态会合，让已配对设备在公网地址变化后重新找到对方。服务端仅短暂保留密文，可见连接元数据。文件与音视频仍由两端直传。
+- **独立选项。** 远程桌面快捷入口可唤起 Moonlight 连接 Sunshine 主机。安卓端的应用锁（App Lock）和截屏保护可分别开启，默认均关闭。
 
 ## 快速开始
 
 **1 · 构建电脑端和手机端**
 
-在仓库根目录打开 Windows PowerShell 5.1。脚本使用 `D:\Agent\Tools\go\bin` 下的 Go 1.27.5、`D:\Agent\Tools\ffmpeg\bin` 下的 FFmpeg 与 FFprobe 9.1、`D:\Program Files\Java\jdk-17.0.4` 和 `D:\Android\Sdk`（API 37、Build Tools 36.0.0）。首次构建需要联网下载依赖。
+在仓库根目录打开 Windows PowerShell 5.1。参考环境为 Go 1.27.5、FFmpeg 与 FFprobe 9.1、JDK 17 和 Android SDK 37（Build Tools 36.0.0）。首次构建请联网运行开发验证，缓存依赖。
 
 ```powershell
+# 开发验证与调试包
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
+
+# 离线打包 v1.0.0，生成或复用本地签名密钥
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
-六项检查都通过后，在手机上安装 `build/pane-debug.apk`（跟随手机系统语言自动显示简体中文或英文）。同一目录下包含轻量桌面端 `build/pane-desktop.exe`、命令行服务 `paned.exe` / `panectl.exe` 以及 SHA-256 校验清单。只需重建 Android 时，运行下面的命令，安装 `android/app/build/outputs/apk/debug/app-debug.apk`。
+开发验证会在 `build/` 下生成 Windows 程序和 `pane-debug.apk`。发布脚本先执行 Go vet、Go 测试、Android 单元测试和 lint，再打包四个带版本信息的 Windows 程序、Linux amd64 信令服务和经 R8 精简的 APK。产物默认位于 `build/release/`，可用 `-OutputDir` 指定其他目录。
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug
-```
+| 发布文件 | 使用方式 |
+| --- | --- |
+| `pane-windows-amd64-v1.0.0.zip` | 解压到固定目录，运行桌面端或命令行工具。 |
+| `pane-v1.0.0-release.apk` | 安装到安卓手机。后续覆盖升级需使用同一签名密钥。 |
+| `pane-signal-linux-amd64-v1.0.0` | 可选的 Linux 信令服务，详见[自托管指南](docs/p6/SIGNALING-SELF-HOST.md)。 |
+| `SHA256SUMS.txt` | 用 `Get-FileHash` 逐项核对。清单还记录文件大小、工具版本和 Git 提交。 |
+
+**发布签名。** 优先使用整组环境变量 `PANE_KEYSTORE_PATH`、`PANE_KEYSTORE_PASSWORD`、`PANE_KEY_ALIAS` 和 `PANE_KEY_PASSWORD`。也可在 Git 忽略的 `android/keystore.properties` 中设置 `storeFile`、`storePassword`、`keyAlias` 和 `keyPassword`。相对路径以 `android/` 为起点，配置不完整时构建会报错。
+
+两种配置都没有时，`-GenerateLocalKeystore` 会在 `build/release-signing/` 生成或复用 PKCS12 密钥及明文密码文件。清理 `build/` 前请妥善备份两者，切勿随发布包分发。无签名配置且省略此参数时生成 `pane-v1.0.0-release-unsigned.apk`，需要签名后才能安装。
+
+发布脚本支持 `PANE_GO_BIN`、`PANE_FFMPEG_BIN`、`JAVA_HOME` 和 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`，也会查找 `PATH` 和参考环境的工具目录。仅在完成验证后使用 `-SkipTests`。下文示例采用开发构建路径，使用发布包时请换成解压目录。
 
 **2 · 方式 A：直接双击启动 Windows 桌面端（推荐）**
 
@@ -41,7 +62,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 
 1. 双击 `.\build\pane-desktop.exe`（若系统 `PATH` 未包含 FFmpeg，也可在终端执行 `.\build\pane-desktop.exe --ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'`，或将 `ffmpeg.exe` / `ffprobe.exe` 放在同目录或 `build\ffmpeg\bin\` 下）。
 2. 在桌面窗口（自带中/英文切换）点击**「添加共享」**，用原生文件夹选择器选定视频目录并勾选权限（仅看片建议只勾浏览、信息、预览）。
-3. 点击**「生成配对二维码」**（自动排除虚拟/VPN 网卡并填入本机物理局域网 IP），手机打开 Pane（自动简体中文）→ 解锁 → **配对电脑** → **扫描二维码** → **验证邀请**。
+3. 点击**「生成配对二维码」**（自动排除虚拟/VPN 网卡并填入本机物理局域网 IP），手机打开 Pane（自动简体中文）→ **配对电脑** → **扫描二维码** → **验证邀请**。
 4. 逐位核对两端显示的 **6 位核对码**，完全一致后在电脑桌面弹窗点击**「确认配对」**。关闭主窗会最小化到系统托盘不断播，右键托盘可随时打开面板或彻底退出。
 
 **3 · 方式 B：命令行启动与管理（可选）**
@@ -61,7 +82,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 
 > [!IMPORTANT]
 > **安全边界与代理共存**<br>
-> 电脑端可正常保持 Clash（系统代理或开启局域网直连的 TUN）运行，手机端也可保持日常代理与系统默认「私人 DNS」开启：手机端将局域网 Socket 直接绑定到物理 Wi-Fi/以太网网卡，电脑端继续核验物理硬件网卡、同网段直连路由、内核 Winsock 四元组以及双向 TLS 1.3 公钥指纹。若流量落入虚拟/VPN 网卡、跨网段或强制门户，仍会自动暂停保护。<br>
+> 电脑端可正常保持 Clash（系统代理或开启局域网直连的 TUN）运行，手机端也可保持日常代理与系统默认「私人 DNS」开启：手机端将局域网 Socket 直接绑定到物理 Wi-Fi/以太网网卡，电脑端继续核验物理硬件网卡、同网段直连路由、内核 Winsock 四元组以及双向 TLS 1.3 公钥指纹。局域网模式下若流量落入虚拟/VPN 网卡、跨网段或强制门户，仍会自动暂停保护。<br>
 > 局域网内默认不信任发现广播，请妥善保管配对邀请；可随时在桌面端或 `panectl revoke DEVICE_ID` 立即撤权。Android 17（API 37）上常规发现和手动 IP 需要 `ACCESS_LOCAL_NETWORK`，系统选择器只授权所选服务。
 
 > [!WARNING]
@@ -108,7 +129,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 
 ## 常用入口
 
-打包后的程序从 `.\build\` 运行。最后两条命令在 `daemon/` 下执行，需将 Go 加入当前终端的 PATH，并设置 `CGO_ENABLED=0`。
+打包后的程序从 `.\build\` 运行。最后一条命令在 `daemon/` 下执行，需将 Go 加入当前终端的 PATH，并设置 `CGO_ENABLED=0`。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -118,7 +139,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 | `scripts/verify-all.ps1` | 检查环境与协议，测试并打包两端，核验 APK，生成 `build/SHA256SUMS.txt`。 |
 | `scripts/build-android.ps1` | 默认跑单元测试并构建调试包，可追加 Gradle 任务名。 |
 | `scripts/check-env.ps1 -Json` | 输出脱敏的工具版本与可用性，不修改系统配置。 |
-| `go run ./cmd/pane-agent-probe` | 只读探测 Codex 和 Antigravity 命令行能力，不写入会话。 |
+| `pane-signal` | 可选加密信令服务。四个程序均支持 `--version` 和 `--help`。 |
 | `go run ./cmd/pane-bench -duration 5s` | 用本机回环模拟并发流量，对比 HTTP/2 与 Pion DataChannel。 |
 
 ## 文档导航
@@ -130,10 +151,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 te
 | 协议 | [传输规则与六份 Schema](shared/protocol/README.md) · [Go ↔ Kotlin 共用向量](shared/vectors/v1-interop.json) |
 | 环境与信任 | [01 构建依赖](docs/p0/01-build-and-deps.md) · [02 配对与撤权](docs/p0/02-pairing-and-revocation.md) · [03 直连与 Clash](docs/p0/03-direct-and-clash.md) |
 | 媒体与文件 | [04 播放与并发](docs/p0/04-playback-and-concurrency.md) · [05 转码与跳转](docs/p0/05-transcode-and-seek.md) · [06 文件边界](docs/p0/06-file-boundary-and-recycle.md) |
-| 桌面与恢复 | [07 桌面助手](docs/p0/07-agent-adapters.md) · [08 幂等与恢复](docs/p0/08-idempotency-and-recovery.md) · [09 通知](docs/p0/09-notifications.md) · [10 合盖与登录](docs/p0/10-lid-and-login.md) |
+| 桌面与恢复 | [08 幂等与恢复](docs/p0/08-idempotency-and-recovery.md) · [09 通知](docs/p0/09-notifications.md) · [10 合盖与登录](docs/p0/10-lid-and-login.md) |
 
-## 当前版本状态与实测边界
+## 真机验证
 
-- **已完成并通过双端自动化验证（P0–P4）。** 包含 Windows 轻量桌面端 `pane-desktop.exe`、代理/VPN 共存直连、Windows `StrCmpLogicalW` 自然排序、缩略图与胶片预览条、搜索/收藏/断点校验传输/目录整理、标签式软回收站与桌面系统回收站复核、多音轨/WebVTT/PGS 字幕切换、Codex App Server 与 Antigravity ACP 托管会话/审批/直连离线通知补收，以及 Sunshine 探测与官方 Moonlight 唤起。两端共享同一份 v1 测试向量。
-- **待真机现场回归。** 以上配图为功能示意。新合入的 P2 文件操作、P3 复杂字幕与 P4 真实 Codex/Antigravity 模型回合均在离线/脚本化环境下通过回归，真机全流程仍建议按[真机清单](docs/p1/MANUAL-DEVICE-CHECKLIST.md)复核。
-- **留待后续阶段（P5–P6）。** 跨公网 IPv6/IPv4 WebRTC 直连、合盖/锁屏深度远控与正式签名 Release 安装包在后续阶段展开。当前调试包使用本机调试签名。
+以上配图为功能示意。请按[真机清单](docs/p1/MANUAL-DEVICE-CHECKLIST.md)在自己的设备上验证相机扫码配对、网络切换、硬件解码和后台播放。

@@ -1,0 +1,285 @@
+# Windows PowerShell 5.1. Run after populating the Go and Gradle caches.
+[CmdletBinding()]
+param(
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$')]
+    [string]$Version = '1.0.0',
+    [string]$OutputDir = '',
+    [switch]$GenerateLocalKeystore,
+    [switch]$SkipTests
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+
+$root = Split-Path -Parent $PSScriptRoot
+if (!$OutputDir) { $OutputDir = "$root\build\release" }
+$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+$defaultJdk = 'D:\Program Files\Java\jdk-17.0.4'
+$defaultSdk = 'D:\Android\Sdk'
+$signingVars = 'PANE_KEYSTORE_PATH','PANE_KEYSTORE_PASSWORD','PANE_KEY_ALIAS','PANE_KEY_PASSWORD'
+
+function Resolve-ToolDirectory([string[]]$Candidates, [string[]]$Files) {
+    foreach ($dir in $Candidates) {
+        if (!$dir) { continue }
+        # Test-Path accepts dangling WinGet links on Windows PowerShell 5.1.
+        try {
+            $path = (Resolve-Path -LiteralPath $dir -ErrorAction Stop).ProviderPath
+            foreach ($file in $Files) {
+                [IO.File]::OpenRead("$path\$file").Dispose()
+            }
+        } catch { continue }
+        return $path
+    }
+    throw "Could not find toolchain with $Files"
+}
+
+function Get-PathDirectory([string]$Name) {
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($tool in Get-Command $Name -All -CommandType Application -ErrorAction SilentlyContinue) {
+        $dir = Split-Path -Parent $tool.Source
+        if ($seen.Add($dir)) { $dir }
+    }
+}
+
+# In Windows PowerShell even successful commands write diagnostics to stderr.
+# Pipe both streams so we also wait for redirected Windows GUI executables.
+function Invoke-Checked([string]$Program, [string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    # A failed launch can leave the previous command's exit code intact.
+    $global:LASTEXITCODE = $null
+    try {
+        $lines = @(& $Program @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord] -and
+                $_.Exception -isnot [System.Management.Automation.RemoteException]) {
+                throw $_
+            }
+            $_.ToString()
+        })
+    } catch {
+        throw "Failed to run $Program ($($_.Exception.Message))"
+    }
+    if ($LASTEXITCODE -isnot [int] -or $LASTEXITCODE -ne 0) {
+        throw ("Failed ($LASTEXITCODE) $Program $Arguments" + [Environment]::NewLine + ($lines -join [Environment]::NewLine))
+    }
+    $lines
+}
+
+function Invoke-Android([string[]]$Tasks) {
+    if ($jdk -eq $defaultJdk -and $sdk -eq $defaultSdk) {
+        Invoke-Checked "$PSHOME\powershell.exe" (@('-NoProfile','-ExecutionPolicy','Bypass','-File',
+            "$PSScriptRoot\build-android.ps1") + $Tasks + '--offline')
+    } else {
+        # build-android.ps1 pins both paths. Keep the same per-project caches
+        # when invoking the Gradle wrapper with a user-selected JDK or SDK.
+        Push-Location "$root\android"
+        try {
+            $env:GRADLE_USER_HOME = "$root\android\.gradle\user-home"
+            $env:ANDROID_USER_HOME = "$root\android\.gradle\android-home"
+            Invoke-Checked '.\gradlew.bat' (@('--no-daemon') + $Tasks + '--offline')
+        } finally { Pop-Location }
+    }
+}
+
+function Initialize-Signing {
+    $configured = $signingVars | Where-Object { Test-Path "Env:$_" }
+    if ($configured) {
+        foreach ($name in $signingVars) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+                throw "Incomplete release signing: missing $name"
+            }
+        }
+        if (![IO.Path]::IsPathRooted($env:PANE_KEYSTORE_PATH)) {
+            $env:PANE_KEYSTORE_PATH = "$root\android\$env:PANE_KEYSTORE_PATH"
+        }
+        if (!(Test-Path -LiteralPath $env:PANE_KEYSTORE_PATH -PathType Leaf)) { throw 'Missing PANE_KEYSTORE_PATH file' }
+        return $true
+    }
+    if (Test-Path -LiteralPath "$root\android\keystore.properties") { return $true }
+    if (!$GenerateLocalKeystore) { return $false }
+
+    $dir = "$root\build\release-signing"
+    $key = "$dir\pane-local-release.p12"
+    $props = "$dir\keystore.properties"
+    $env:PANE_KEYSTORE_PATH = $key
+    $env:PANE_KEY_ALIAS = 'pane-local-release'
+    if ((Test-Path -LiteralPath $props) -or (Test-Path -LiteralPath $key)) {
+        # Reuse the original identity for upgrades. Never replace a missing half.
+        if (!(Test-Path -LiteralPath $props -PathType Leaf) -or !(Test-Path -LiteralPath $key -PathType Leaf)) {
+            throw "Incomplete local signing pair in $dir. Restore it from backup."
+        }
+        $values = ConvertFrom-StringData (Get-Content -LiteralPath $props -Raw -Encoding ASCII)
+        $env:PANE_KEYSTORE_PASSWORD = $values.storePassword
+        $env:PANE_KEY_PASSWORD = $values.keyPassword
+        $env:PANE_KEY_ALIAS = $values.keyAlias
+    } else {
+        [IO.Directory]::CreateDirectory($dir) | Out-Null
+        $bytes = New-Object byte[] 32
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $env:PANE_KEY_PASSWORD = $env:PANE_KEYSTORE_PASSWORD = [Convert]::ToBase64String($bytes)
+        Invoke-Checked "$jdk\bin\keytool.exe" @('-genkeypair','-noprompt','-storetype','PKCS12',
+            '-keystore',$key,'-storepass:env','PANE_KEYSTORE_PASSWORD','-keypass:env','PANE_KEY_PASSWORD',
+            '-alias',$env:PANE_KEY_ALIAS,'-keyalg','RSA','-keysize','3072','-validity','10000',
+            '-dname','CN=Pane Local Release') | Out-Null
+        [IO.File]::WriteAllLines($props, [string[]]@(
+            'storeFile=../build/release-signing/pane-local-release.p12'
+            "storePassword=$env:PANE_KEYSTORE_PASSWORD"
+            "keyAlias=$env:PANE_KEY_ALIAS"
+            "keyPassword=$env:PANE_KEY_PASSWORD"
+        ), [Text.Encoding]::ASCII)
+        Write-Host "Back up the private signing key and password in $dir. Keep both out of releases."
+    }
+    return $true
+}
+
+function Test-ReleaseApk([string]$Apk, [bool]$Signed) {
+    $badging = Invoke-Checked "$tools\aapt2.exe" @('dump','badging',$Apk)
+    foreach ($pattern in @(
+        "^package: name='dev\.pane\.app' versionCode='10000' versionName='$([regex]::Escape($Version))'"
+        "^targetSdkVersion:'37'"
+        "^uses-permission: name='android\.permission\.ACCESS_LOCAL_NETWORK'"
+        "^uses-permission: name='android\.permission\.FOREGROUND_SERVICE_MEDIA_PLAYBACK'"
+    )) {
+        if (!($badging -cmatch $pattern)) { throw "APK missing $pattern" }
+    }
+    $xml = Invoke-Checked "$tools\aapt2.exe" @('dump','xmltree',$Apk,'--file','AndroidManifest.xml')
+    if (($badging + $xml) -match 'BIND_VPN_SERVICE|application-debuggable|android:debuggable.*(true|0xffffffff)') {
+        throw 'Unexpected VPN binding or debuggable release'
+    }
+    if ($Signed) { Invoke-Checked "$tools\apksigner.bat" @('verify','--verbose',$Apk) }
+    Write-Host "PASS release manifest dev.pane.app $Version target 37"
+}
+
+function Build-Binaries {
+    $env:GOOS = 'windows'
+    $env:GOARCH = 'amd64'
+    $flags = "-s -w -X pane/daemon/internal/version.Version=$Version -X pane/daemon/internal/version.Commit=$shortSha"
+    $buildArgs = @('build','-mod=readonly','-trimpath','-buildvcs=false')
+    Push-Location "$root\daemon"
+    try {
+        foreach ($name in 'pane-desktop','paned','panectl','pane-signal') {
+            $exe = "$windows\$name.exe"
+            $ld = $flags
+            if ($name -eq 'pane-desktop') { $ld += ' -H=windowsgui' }
+            Invoke-Checked "$go\go.exe" ($buildArgs + @("-ldflags=$ld",'-o',$exe,"./cmd/$name"))
+            if ($name -eq 'pane-desktop') {
+                $bytes = [IO.File]::ReadAllBytes($exe)
+                $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+                if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) { throw 'Expected Windows GUI subsystem 2' }
+            }
+            $identity = Invoke-Checked $exe @('--version')
+            if ($identity -cne "$name $Version ($shortSha)") { throw "Unexpected version from $name ($identity)" }
+            Invoke-Checked $exe @('--help') | Out-Null
+            Write-Host "PASS $identity --version and --help"
+        }
+        $env:GOOS = 'linux'
+        Invoke-Checked "$go\go.exe" ($buildArgs + @("-ldflags=$flags",'-o',"$stage\$linuxName",'./cmd/pane-signal'))
+    } finally {
+        $env:GOOS = 'windows'
+        Pop-Location
+    }
+}
+
+function Write-Checksums([string[]]$Names) {
+    $gradle = Invoke-Android @('--version') | Where-Object { $_ -cmatch '^Gradle \d' }
+    if (!$gradle) { throw 'Missing Gradle version' }
+    $manifest = @(
+        "# Pane $Version"
+        "# git $commit"
+        "# $(Invoke-Checked "$go\go.exe" @('version')) CGO_ENABLED=0"
+        "# $(Invoke-Checked "$media\ffmpeg.exe" @('-version') | Select-Object -First 1)"
+        "# $(Invoke-Checked "$media\ffprobe.exe" @('-version') | Select-Object -First 1)"
+        "# $(Invoke-Checked "$jdk\bin\javac.exe" @('-version')) / $gradle"
+        "# Android target 37 / Build Tools 36.0.0 / $(Invoke-Checked "$tools\aapt2.exe" @('version')) / apksigner $(Invoke-Checked "$tools\apksigner.bat" @('version'))"
+        foreach ($name in $Names) {
+            $file = Get-Item -LiteralPath "$stage\$name"
+            if (!$file.Length) { throw "Empty artifact $name" }
+            "# $name $($file.Length) bytes"
+            "$((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $name"
+        }
+    )
+    [IO.File]::WriteAllLines("$stage\SHA256SUMS.txt", [string[]]$manifest, [Text.Encoding]::ASCII)
+    $manifest
+}
+
+# Emit one candidate per directory so multiple PATH matches stay in search order.
+$go = Resolve-ToolDirectory @(
+    $env:PANE_GO_BIN
+    Get-PathDirectory 'go.exe'
+    'D:\Agent\Tools\go\bin'
+) @('go.exe')
+$media = Resolve-ToolDirectory @(
+    $env:PANE_FFMPEG_BIN
+    Get-PathDirectory 'ffmpeg.exe'
+    'D:\Agent\Tools\ffmpeg\bin'
+) @('ffmpeg.exe','ffprobe.exe')
+$jdk = Resolve-ToolDirectory @(
+    $env:JAVA_HOME
+    Get-PathDirectory 'javac.exe' | Split-Path -Parent
+    $defaultJdk
+) @('bin\java.exe','bin\javac.exe','bin\keytool.exe')
+$sdk = Resolve-ToolDirectory @(
+    $env:ANDROID_HOME
+    $env:ANDROID_SDK_ROOT
+    Get-PathDirectory 'adb.exe' | Split-Path -Parent
+    $defaultSdk
+) @(
+    'platforms\android-37.0\android.jar','build-tools\36.0.0\aapt2.exe','build-tools\36.0.0\apksigner.bat')
+$tools = "$sdk\build-tools\36.0.0"
+$previous = @{}
+foreach ($name in $signingVars + @('PATH','GOFLAGS','GOOS','GOARCH','CGO_ENABLED','GOTOOLCHAIN','GOPROXY',
+    'JAVA_HOME','ANDROID_HOME','ANDROID_SDK_ROOT','GRADLE_USER_HOME','ANDROID_USER_HOME','FFREPORT')) {
+    $previous[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
+}
+$stage = Join-Path ([IO.Path]::GetTempPath()) ('pane-' + [Guid]::NewGuid().ToString('N'))
+$windows = "$stage\windows"
+$zipName = "pane-windows-amd64-v$Version.zip"
+$linuxName = "pane-signal-linux-amd64-v$Version"
+New-Item -ItemType Directory -Path $stage | Out-Null
+try {
+    $env:PATH = "$go;$media;$jdk\bin;$env:PATH"
+    $env:GOFLAGS = '-mod=readonly'
+    $env:GOOS = 'windows'
+    $env:GOARCH = 'amd64'
+    $env:CGO_ENABLED = '0'
+    $env:GOTOOLCHAIN = 'local'
+    $env:GOPROXY = 'off'
+    $env:FFREPORT = $null
+    $env:JAVA_HOME = $jdk
+    $env:ANDROID_HOME = $env:ANDROID_SDK_ROOT = $sdk
+    $commit = Invoke-Checked 'git.exe' @('-C',$root,'rev-parse','--verify','HEAD')
+    $shortSha = Invoke-Checked 'git.exe' @('-C',$root,'rev-parse','--short','HEAD')
+    $signed = Initialize-Signing
+
+    if (!$SkipTests) {
+        Push-Location "$root\daemon"
+        try {
+            Invoke-Checked "$go\go.exe" @('vet','./...')
+            Invoke-Checked "$go\go.exe" @('test','-count=1','./...')
+        } finally { Pop-Location }
+        Invoke-Android @('testDebugUnitTest','lintDebug')
+    }
+    [IO.Directory]::CreateDirectory($windows) | Out-Null
+    Build-Binaries
+    Copy-Item -LiteralPath "$root\README.md","$root\README_ZH.md","$root\docs\p6\SIGNALING-SELF-HOST.md" -Destination $windows
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($windows, "$stage\$zipName")
+
+    Invoke-Android @('assembleRelease',"-PpaneReleaseVersion=$Version")
+    $suffix = if ($signed) { '' } else { '-unsigned' }
+    $apkName = "pane-v$Version-release$suffix.apk"
+    Copy-Item -LiteralPath "$root\android\app\build\outputs\apk\release\app-release$suffix.apk" -Destination "$stage\$apkName"
+    Test-ReleaseApk "$stage\$apkName" $signed
+    $artifacts = @($zipName,$linuxName,$apkName)
+    Write-Checksums $artifacts
+
+    [IO.Directory]::CreateDirectory($OutputDir) | Out-Null
+    foreach ($name in $artifacts + 'SHA256SUMS.txt') {
+        Copy-Item -LiteralPath "$stage\$name" -Destination "$OutputDir\$name" -Force
+    }
+    Write-Host "Release written to $OutputDir"
+} finally {
+    foreach ($name in $previous.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+    }
+    [IO.Directory]::Delete($stage, $true)
+}
