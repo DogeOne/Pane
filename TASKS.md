@@ -393,8 +393,22 @@
     - 配置 Android `release` buildType（`isMinifyEnabled = true`、`isShrinkResources = true`、`proguard-rules.pro`、本地 keystore 签名与 ABI 裁剪支持），显著缩小 APK 体积并跑通 Release 验签。
     - 统一注入 `1.0.0` 版本号元数据（含 Windows PE 文件版本与产品信息以降低安全软件误报），新增 `scripts/build-release.ps1` 一键产出 `build/release/`（Windows 便携包 + Android Release APK + `SHA256SUMS.txt`），同步更新 `README.md` 与 `README_ZH.md`。
 
-### v1.1 规划（在 v1.0 正式版发布后专项推进）
+### v1.1 原生低延迟远程桌面控制（免装 Sunshine/Moonlight）
 
-- [ ] **v1.1｜Pane 原生低延迟远程桌面控制（免装 Sunshine/Moonlight）**
-  - 电脑端：基于纯 Go + FFmpeg `ddagrab`（DXGI 抓屏）+ `h264_nvenc` / `libx264 zerolatency` 复用既有 TLS 1.3 + HTTP/2 通道推流，Win32 `SendInput` 键鼠与双向剪贴板回控。
-  - 手机端：零新增依赖 Android 原生 `MediaCodec` 硬解 + `SurfaceView`，借鉴 CrossDesk 移动端交互设计（直点/触控板切换、双指缩放平移、悬浮功能键栏、清晰度与帧率调节）。
+- [ ] **T35｜v1.1 电脑端原生低延迟远程桌面引擎（DXGI/GDI 采集 + NVENC/x264 推流 + Win32 键鼠与双向剪贴板回控）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (high)`
+  - **目标与交付物**：
+    - 在 `daemon/internal/store` 与桌面端设置、`panectl remote-control` 中新增**默认关闭**的「允许远程控制本机桌面」显式开关（含输入/剪贴板细粒度权限与一键急停当前会话）。
+    - 扩展 `daemon/internal/remotedesktop`：Win32 多显示器物理分辨率枚举、FFmpeg `ddagrab`（DXGI）→ `gdigrab` 自动回退采集与 `h264_nvenc`（`-tune ull -zerolatency 1`）→ `libx264` 低延迟 Annex-B H.264 推流（Job Object 托管、退出/撤权/禁用毫秒级终止）、Win32 `SendInput` 绝对/相对鼠标、滚轮、组合键与 Unicode 文本输入（退出自动释放全部按住的修饰键防止卡键）、以及 `CF_UNICODETEXT` 双向剪贴板同步。
+    - 在配对 mTLS 业务服务暴露 `POST /v1/remote-desktop/session`、`GET /v1/remote-desktop/stream`（帧头封装低延迟 H.264 二进制流）、`POST /v1/remote-desktop/input`、`GET/POST /v1/remote-desktop/clipboard`、`POST /v1/remote-desktop/stop`，并向后兼容扩展 `GET /v1/remote-desktop` 返回本机能力与显示器列表。零新增 Go 依赖，默认单测严格 `127.0.0.1` 回环零防火墙弹窗。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/remotedesktop/... ./internal/store/... ./internal/server/... ./internal/desktop/... ./cmd/panectl/..."`
+
+- [ ] **T36｜v1.1 手机端原生 MediaCodec 硬解远程控制与 CrossDesk 风格触控交互**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (high)`
+  - **目标与交付物**：
+    - 零新增 Gradle 依赖、零 Room 架构改动：实现帧封装 Annex-B H.264 流解析器与 Android 原生 `MediaCodec`（`video/avc` 低延迟硬件解码）+ `SurfaceView` 全屏远程桌面播放器，支持旋转/后台安全暂停与重连。
+    - 借鉴 CrossDesk 移动端交互：提供**直点模式 / 触控板模式**一键切换、双指缩放（`1x–3x`）与平移、长按右键、双指滚轮、悬浮控制栏（清晰度 `720p/1080p` 与 `30/60fps` 切换、多显示器切换、一键拉取/推送剪贴板、软键盘中英文输入）以及底部快捷键条（`Esc`/`Tab`/粘滞 `Ctrl`/`Alt`/`Shift`/`Win`/`Ctrl+C`/`Ctrl+V`/`Ctrl+Z`/`Alt+Tab`/`Del`/方向键）。
+    - 在现有顶部栏 `RemoteDesktopSheet` 保留 Moonlight/Sunshine 入口的同时置顶 Pane 原生远程桌面入口（强生物识别鉴权），三套语言资源零缺漏。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
