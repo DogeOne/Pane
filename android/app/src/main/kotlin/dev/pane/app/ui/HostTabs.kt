@@ -9,23 +9,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pane.app.R
 import dev.pane.app.api.Share
-import kotlinx.coroutines.delay
 import java.text.DateFormat
-import java.time.Duration
-import java.time.Instant
 import java.util.Date
 
 @Composable internal fun permissionSummary(share: Share): String = listOfNotNull(
@@ -49,30 +42,8 @@ import java.util.Date
         minTabWidth = 68.dp, containerColor = MaterialTheme.colorScheme.background) {
         HostTab.entries.forEach { tab ->
             Tab(selected = vm.state.tab == tab, onClick = { vm.selectTab(tab) }, enabled = !vm.state.busy,
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(tab.label), maxLines = 1)
-                        if (tab == HostTab.AGENTS && vm.state.tab != tab) UnreadBadge(vm.state.alerts)
-                    }
-                })
+                text = { Text(stringResource(tab.label), maxLines = 1) })
         }
-    }
-}
-
-@Composable private fun UnreadBadge(feed: AgentFeed) {
-    val count by produceState(feed.unreadCount(Instant.now()), feed) {
-        while (true) {
-            val now = Instant.now()
-            value = feed.unreadCount(now)
-            if (value == 0) break
-            val expiry = feed.recent.mapNotNull { it.expiresAt }.filter { it > now }.minOrNull() ?: break
-            delay(Duration.between(now, expiry).toMillis().coerceAtLeast(1))
-        }
-    }
-    if (count > 0) {
-        val label = stringResource(R.string.agent_unread_count, count)
-        Spacer(Modifier.width(5.dp))
-        Badge(Modifier.semantics { contentDescription = label }) { Text(count.toString()) }
     }
 }
 

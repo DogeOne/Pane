@@ -1,0 +1,508 @@
+package dev.pane.app
+
+import android.content.ComponentName
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Looper
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.room.Room
+import dev.pane.app.api.*
+import dev.pane.app.auth.AuthGate
+import dev.pane.app.auth.OperationType
+import dev.pane.app.auth.Policy
+import dev.pane.app.auth.Prompt
+import dev.pane.app.auth.Target
+import dev.pane.app.data.PaneDatabase
+import dev.pane.app.data.PaneRepository
+import dev.pane.app.lan.Endpoint
+import dev.pane.app.lan.LocalNetworkPermissionController
+import dev.pane.app.netguard.DirectPathState
+import dev.pane.app.netguard.MonitoredPath
+import dev.pane.app.netguard.NetworkAvailability
+import dev.pane.app.player.PanePlaybackService
+import dev.pane.app.protocol.*
+import dev.pane.app.security.DeviceIdentity
+import dev.pane.app.ui.*
+import kotlinx.coroutines.launch
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ServerSocketFactory
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], shadows = [ServerSocketShadow::class])
+@ConscryptMode(ConscryptMode.Mode.OFF)
+class T31ResilienceAndRemoteDesktopTest {
+    private val main get() = shadowOf(Looper.getMainLooper())
+
+    private fun await(advance: Boolean = false, condition: () -> Boolean) {
+        repeat(1000) {
+            if (advance) main.idleFor(Duration.ofMillis(50)) else main.idle()
+            if (condition()) return
+            Thread.sleep(10)
+        }
+        fail("Timed out waiting for condition")
+    }
+
+    private inner class Fixture : Closeable {
+        val app = RuntimeEnvironment.getApplication()
+        val host = DeviceIdentity.generate()
+        private val db = Room.inMemoryDatabaseBuilder(app, PaneDatabase::class.java).allowMainThreadQueries().build()
+        val repo = PaneRepository(db, testProtector())
+        val saved = Computer("saved", "Desktop", false)
+        val server = MockWebServer()
+        val acceptedSockets = CopyOnWriteArrayList<Socket>()
+        private val store = ViewModelStore()
+        var now = 1_000L
+        var connectCalls = 0
+        lateinit var vm: LanViewModel
+
+        init {
+            repo.paired(saved.id, saved.name, host.pin, "192.168.1.2:44771", ByteArray(32) { 7 })
+            server.serverSocketFactory = object : ServerSocketFactory() {
+                override fun createServerSocket() = object : ServerSocket() {
+                    override fun accept(): Socket = super.accept().also { acceptedSockets.add(it) }
+                }
+                override fun createServerSocket(port: Int) = ServerSocket(port)
+                override fun createServerSocket(port: Int, backlog: Int) = ServerSocket(port, backlog)
+                override fun createServerSocket(port: Int, backlog: Int, address: InetAddress) =
+                    ServerSocket(port, backlog, address)
+            }
+            server.useHttps(serverTls(host, repo.identity))
+            server.requireClientAuth()
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            server.serveMovie()
+        }
+
+        fun launch() {
+            store.clear()
+            val factory = viewModelFactory {
+                initializer {
+                    LanViewModel(
+                        app = app,
+                        permission = LocalNetworkPermissionController(36) { false },
+                        openRepository = { repo },
+                        networks = { NetworkAvailability(true, false, false, null) },
+                        observePath = { _, _ ->
+                            connectCalls++
+                            object : MonitoredPath {
+                                override val guard = loopbackGuard(server.port)
+                                override fun close() = guard.close()
+                            }
+                        }
+                    ).apply { clockMs = { now } }
+                }
+            }
+            vm = ViewModelProvider.create(store, factory)[LanViewModel::class]
+            await { vm.state.computers.isNotEmpty() }
+        }
+
+        fun connectHost() {
+            launch()
+            vm.connect(saved, "")
+            await(advance = true) { !vm.state.busy && vm.state.available }
+            assertEquals(Screen.SHARES, vm.state.screen)
+        }
+
+        override fun close() {
+            store.clear()
+            server.close()
+            db.close()
+        }
+    }
+
+    @Test fun backgroundDisconnectPreservesFolderAndForegroundAutoReconnectsInPlace() = Fixture().use { f ->
+        with(f) {
+            val normal = server.dispatcher
+            val failBrowse = java.util.concurrent.atomic.AtomicBoolean(false)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (failBrowse.get() && request.target == "/v1/files/browse") {
+                        return MockResponse.Builder().code(200).body("{}").build()
+                    }
+                    return normal.dispatch(request)
+                }
+            }
+            connectHost()
+            val share = vm.state.shares.single()
+            vm.open(share, "movies/2026")
+            await { !vm.state.busy }
+            assertEquals(Screen.FOLDER, vm.state.screen)
+            assertEquals("movies/2026", vm.state.path)
+
+            // Simulate a backgrounded socket IO failure while browsing this folder.
+            vm.background()
+            val oldServer = server
+            // Drop all live sockets + close an active request by triggering an IO error on browse.
+            val deadPort = oldServer.port
+            val replacement = MockWebServer()
+            replacement.useHttps(serverTls(host, repo.identity))
+            replacement.requireClientAuth()
+            replacement.serveMovie()
+            try {
+                // Close server socket briefly during refresh to trigger Connection.OFFLINE disconnect.
+                acceptedSockets.forEach { runCatching { it.close() } }
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.target == "/v1/files/browse") {
+                            acceptedSockets.forEach { runCatching { it.close() } }
+                        }
+                        return normal.dispatch(request)
+                    }
+                }
+                vm.refresh()
+                await { !vm.state.busy && !vm.state.available }
+                assertEquals(Connection.OFFLINE, vm.state.connection)
+                assertEquals(Screen.SHARES, vm.state.screen)
+                assertTrue(vm.canReconnectInPlace)
+
+                // Restore normal responses and return to foreground -> auto-reconnects right into movies/2026!
+                server.dispatcher = normal
+                val beforeReconnects = connectCalls
+                vm.foreground()
+                await(advance = true) { !vm.state.busy && vm.state.available }
+                assertTrue(connectCalls > beforeReconnects)
+                assertEquals(Screen.FOLDER, vm.state.screen)
+                assertEquals("videos", vm.state.share?.id)
+                assertEquals("movies/2026", vm.state.path)
+            } finally {
+                replacement.close()
+            }
+        }
+    }
+
+    @Test fun backgroundPlaybackConnectionLostAutoReconnectsAndRestoresFolderOnForeground() {
+        val service = Robolectric.buildService(PanePlaybackService::class.java).create()
+        try {
+            Fixture().use { f ->
+                with(f) {
+                    shadowOf(app).setComponentNameAndServiceForBindService(
+                        ComponentName(app, PanePlaybackService::class.java),
+                        service.get().onBind(Intent(PanePlaybackService.LOCAL))
+                    )
+                    connectHost()
+                    vm.open(vm.state.shares.single(), "series")
+                    await { !vm.state.busy }
+                    vm.choose(vm.state.entries.single())
+                    await { vm.state.screen == Screen.PLAYER }
+
+                    // Background while playing, then simulate OS killing playback sockets -> CONNECTION_LOST.
+                    vm.background()
+                    val before = connectCalls
+                    vm.playback?.finish(dev.pane.app.player.PlaybackCloseReason.CONNECTION_LOST)
+                    main.idle()
+                    assertEquals(Connection.OFFLINE, vm.state.connection)
+                    assertEquals(Screen.SHARES, vm.state.screen)
+                    assertTrue(vm.canReconnectInPlace)
+
+                    // Returning to foreground auto-reconnects in place and restores the folder without COMPUTERS!
+                    vm.foreground()
+                    await(advance = true) { !vm.state.busy && vm.state.available }
+                    assertEquals(before + 1, connectCalls)
+                    assertEquals(Screen.FOLDER, vm.state.screen)
+                    assertEquals("videos", vm.state.share?.id)
+                    assertEquals("series", vm.state.path)
+                }
+            }
+        } finally {
+            service.destroy()
+        }
+    }
+
+    @Test fun terminalDisconnectsAndExplicitBackNeverAutoReconnectOnForeground() = Fixture().use { f ->
+        with(f) {
+            val normal = server.dispatcher
+
+            // 1. Explicit Back to COMPUTERS clears resume state.
+            connectHost()
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            vm.back()
+            vm.back()
+            assertEquals(Screen.COMPUTERS, vm.state.screen)
+            val afterBack = connectCalls
+            vm.background()
+            vm.foreground()
+            main.idleFor(Duration.ofMillis(400))
+            assertEquals(afterBack, connectCalls)
+
+            // 2. 401 REVOKED never auto-reconnects.
+            vm.connect(saved, "")
+            await(advance = true) { !vm.state.busy && vm.state.available }
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse.Builder().code(401).build()
+            }
+            vm.refresh()
+            await { !vm.state.busy && !vm.state.available }
+            assertEquals(Connection.REVOKED, vm.state.connection)
+            assertFalse(vm.canReconnectInPlace)
+            val afterRevoke = connectCalls
+            vm.background()
+            vm.foreground()
+            main.idleFor(Duration.ofMillis(400))
+            assertEquals(afterRevoke, connectCalls)
+
+            // 3. 403 route_refused never auto-reconnects.
+            server.dispatcher = normal
+            vm.connect(saved, "")
+            await(advance = true) { !vm.state.busy && vm.state.available }
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse.Builder().code(403).build()
+            }
+            vm.refresh()
+            await { !vm.state.busy && !vm.state.available }
+            assertEquals(Connection.UNVERIFIED, vm.state.connection)
+            assertEquals(R.string.route_refused, vm.state.message?.id)
+            assertFalse(vm.canReconnectInPlace)
+            val afterRefused = connectCalls
+            vm.background()
+            vm.foreground()
+            main.idleFor(Duration.ofMillis(400))
+            assertEquals(afterRefused, connectCalls)
+
+            // 4. HostKeyChangedException never auto-reconnects.
+            server.dispatcher = normal
+            vm.connect(saved, "")
+            await(advance = true) { !vm.state.busy && vm.state.available }
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            server.useHttps(serverTls(DeviceIdentity.generate(), repo.identity))
+            // Force a fresh socket by aging background > 10s so the host key check triggers.
+            vm.background()
+            now += 15_000L
+            vm.foreground()
+            vm.refresh()
+            await { !vm.state.busy && !vm.state.available }
+            assertEquals(R.string.host_key_changed, vm.state.message?.id)
+            assertFalse(vm.canReconnectInPlace)
+            val afterPin = connectCalls
+            vm.background()
+            vm.foreground()
+            main.idleFor(Duration.ofMillis(400))
+            assertEquals(afterPin, connectCalls)
+        }
+    }
+
+    @Test fun foregroundAfterTenSecondsEvictsIdleConnectionsForFreshSocket() = Fixture().use { f ->
+        with(f) {
+            connectHost()
+            val socketsBefore = acceptedSockets.size
+            assertTrue(socketsBefore >= 1)
+
+            // Short background (< 10s) keeps pooled connection intact.
+            vm.background()
+            now += 5_000L
+            vm.foreground()
+            vm.refresh()
+            await { !vm.state.busy }
+            assertEquals(socketsBefore, acceptedSockets.size)
+
+            // Long background (>= 10s) evicts idle connections so next request opens a fresh TLS 1.3 socket.
+            vm.background()
+            now += 12_000L
+            vm.foreground()
+            vm.refresh()
+            await { !vm.state.busy }
+            assertEquals(socketsBefore + 1, acceptedSockets.size)
+            assertTrue(vm.state.available)
+        }
+    }
+
+    @Test fun manualInPlaceReconnectFromOfflineBrowserRestoresLocation() = Fixture().use { f ->
+        with(f) {
+            val normal = server.dispatcher
+            connectHost()
+            vm.open(vm.state.shares.single(), "clips")
+            await { !vm.state.busy }
+            assertEquals("clips", vm.state.path)
+
+            // Trigger recoverable offline disconnect while staying in foreground.
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    acceptedSockets.forEach { runCatching { it.close() } }
+                    return normal.dispatch(request)
+                }
+            }
+            vm.refresh()
+            await { !vm.state.busy && !vm.state.available }
+            assertEquals(Screen.SHARES, vm.state.screen)
+            assertTrue(vm.canReconnectInPlace)
+
+            // Tapping in-place Reconnect button restores clips without visiting COMPUTERS.
+            server.dispatcher = normal
+            vm.reconnectInPlace()
+            await(advance = true) { !vm.state.busy && vm.state.available }
+            assertEquals(Screen.FOLDER, vm.state.screen)
+            assertEquals("videos", vm.state.share?.id)
+            assertEquals("clips", vm.state.path)
+        }
+    }
+
+    @Test fun longVideoLoadsGlobalAndWindowedFilmstripChunksWith422FallbackAndBackgroundEviction() {
+        val service = Robolectric.buildService(PanePlaybackService::class.java).create()
+        try {
+            Fixture().use { f ->
+                with(f) {
+                    shadowOf(app).setComponentNameAndServiceForBindService(
+                        ComponentName(app, PanePlaybackService::class.java),
+                        service.get().onBind(Intent(PanePlaybackService.LOCAL))
+                    )
+                    val durationMs = 45 * 60_000L // 45 min -> 5m windows
+                    val normal = server.dispatcher
+                    val filmstripPayloads = CopyOnWriteArrayList<String>()
+                    val failChunk = java.util.concurrent.atomic.AtomicBoolean(false)
+
+                    val jpegBytes = ByteArrayOutputStream().apply {
+                        assertTrue(Bitmap.createBitmap(240, 136, Bitmap.Config.ARGB_8888)
+                            .compress(Bitmap.CompressFormat.JPEG, 85, this))
+                    }.toByteArray().base64Url()
+
+                    server.dispatcher = object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            if (request.target == "/v1/media/probe") {
+                                return MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", "1")
+                                    .body("""{"durationMs":$durationMs,"bitrate":321,"container":"mov","tracks":[{"index":0,"codec_type":"video","codec_name":"h264"}]}""")
+                                    .build()
+                            }
+                            if (request.target == "/v1/media/filmstrip") {
+                                val reqJson = request.body!!.toByteArray().decodeToString()
+                                filmstripPayloads.add(reqJson)
+                                val parsed = Wire.parse(reqJson.toByteArray()).asJsonObject
+                                if (parsed.has("startMs") && failChunk.get()) {
+                                    return MockResponse.Builder().code(422).body("{}").build()
+                                }
+                                val start = if (parsed.has("startMs")) parsed["startMs"].asLong else 0L
+                                val end = if (parsed.has("endMs")) parsed["endMs"].asLong else durationMs
+                                val stamps = (0..3).map { start + (end - start) * it / 4 }.joinToString(",")
+                                val body = """{"fileId":"grant","fileVersion":${fileVersion().canonical},"durationMs":$durationMs,"contentType":"image/jpeg","frameWidth":120,"frameHeight":68,"cols":2,"rows":2,"timestampsMs":[$stamps],"dataBase64Url":"$jpegBytes"}"""
+                                return MockResponse.Builder().body(body).build()
+                            }
+                            return normal.dispatch(request)
+                        }
+                    }
+
+                    connectHost()
+                    vm.open(vm.state.shares.single())
+                    await { !vm.state.busy }
+                    vm.choose(vm.state.entries.single())
+                    await { vm.state.screen == Screen.PLAYER }
+                    val movie = checkNotNull(vm.playback?.movie)
+                    assertEquals(durationMs, movie.duration)
+
+                    // Level 1: global adaptive filmstrip omits frameCount/startMs/endMs.
+                    val globalJob = vm.viewModelScope.launch { vm.loadFilmstrip(movie) }
+                    await { globalJob.isCompleted }
+                    assertNotNull(vm.sprite)
+                    val globalReq = Wire.parse(filmstripPayloads.first().toByteArray()).asJsonObject
+                    globalReq.exactly("fileId", "fileVersion")
+
+                    // Level 2: request chunk for window 1 (5:00..10:00).
+                    vm.requestFilmstripWindow(movie, 320_000L, debounceMs = 0L)
+                    await { vm.spriteChunks.any { it.index == 1 } }
+                    val chunkReq = Wire.parse(filmstripPayloads.last().toByteArray()).asJsonObject
+                    chunkReq.exactly("fileId", "fileVersion", "frameCount", "frameWidth", "startMs", "endMs")
+                    assertEquals(300_000L, chunkReq["startMs"].asLong)
+                    assertEquals(600_000L, chunkReq["endMs"].asLong)
+                    assertEquals(60, chunkReq["frameCount"].asInt)
+                    assertEquals(120, chunkReq["frameWidth"].asInt)
+
+                    // 422 on another chunk silently falls back to global sprite without disconnecting or stopping playback.
+                    failChunk.set(true)
+                    val countBefore422 = filmstripPayloads.size
+                    vm.requestFilmstripWindow(movie, 920_000L, debounceMs = 0L)
+                    await { filmstripPayloads.size > countBefore422 }
+                    repeat(5) { main.idle(); Thread.sleep(10) }
+                    assertTrue(vm.state.available)
+                    assertEquals(Screen.PLAYER, vm.state.screen)
+                    assertNotNull(vm.sprite)
+                    assertEquals(1, vm.spriteChunks.size)
+
+                    // Load 5 more chunks to verify bounded LRU (max 5 chunks).
+                    failChunk.set(false)
+                    for (idx in 2..6) {
+                        vm.requestFilmstripWindow(movie, idx * 300_000L + 10_000L, debounceMs = 0L)
+                        await { vm.spriteChunks.any { it.index == idx } }
+                    }
+                    assertEquals(5, vm.spriteChunks.size)
+                    assertFalse(vm.spriteChunks.any { it.index == 1 })
+
+                    // background() evicts both global sprite and windowed chunks.
+                    vm.background()
+                    assertNull(vm.sprite)
+                    assertTrue(vm.spriteChunks.isEmpty())
+                }
+            }
+        } finally {
+            service.destroy()
+        }
+    }
+
+    @Test fun remoteDesktopLoadsStatusAndLaunchesMoonlightWithStrongAuthProtection() = Fixture().use { f ->
+        with(f) {
+            assertEquals(listOf(HostTab.SHARES, HostTab.FAVORITES, HostTab.TRASH), HostTab.entries)
+            val normal = server.dispatcher
+            val desktopCalls = AtomicInteger()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target == "/v1/remote-desktop") {
+                        desktopCalls.incrementAndGet()
+                        return MockResponse.Builder()
+                            .body("""{"sunshineInstalled":true,"sunshineRunning":true,"sunshinePort":47984,"hostAddress":"192.168.8.107","moonlightUri":"moonlight://192.168.8.107:47984"}""")
+                            .build()
+                    }
+                    return normal.dispatch(request)
+                }
+            }
+
+            connectHost()
+            vm.loadRemoteDesktop()
+            await { !vm.state.remoteDesktopLoading && vm.state.remoteDesktop != null }
+            assertEquals(1, desktopCalls.get())
+            val desktop = checkNotNull(vm.state.remoteDesktop)
+            assertTrue(desktop.sunshineRunning)
+            assertEquals("192.168.8.107", desktop.hostAddress)
+            assertTrue(desktop.canLaunch)
+
+            val prompted = mutableListOf<Pair<Target?, Policy>>()
+            val gate = AuthGate(Prompt { target, policy, done ->
+                prompted.add(target to policy)
+                done(true)
+            }, { now }, requireUnlock = false)
+
+            var launches = 0
+            vm.openRemote(gate) { launches++ }
+            assertEquals(1, launches)
+            assertEquals(OperationType.REMOTE_CONTROL, prompted.last().first?.operationType)
+            assertEquals(Policy.STRONG, prompted.last().second)
+
+            // Also works from inside a FOLDER screen.
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            assertEquals(Screen.FOLDER, vm.state.screen)
+            vm.openRemote(gate) { launches++ }
+            assertEquals(2, launches)
+        }
+    }
+}

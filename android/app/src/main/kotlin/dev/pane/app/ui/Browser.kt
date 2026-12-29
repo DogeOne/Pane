@@ -50,18 +50,29 @@ private val SortBy.labelRes get() = when (this) {
 @Composable internal fun Browser(vm: LanViewModel, gate: AuthGate, pickDocument: (Boolean) -> Unit) {
     val state = vm.state
     if (!state.available) {
-        Text(stringResource(R.string.browser_paused), Modifier.padding(vertical = 20.dp))
-        Button(vm::back) { Text(stringResource(R.string.your_computers)) }
+        if (state.busy || state.connection == Connection.CHECKING) {
+            Row(Modifier.padding(vertical = 20.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                Text(stringResource(R.string.reconnecting))
+            }
+        } else {
+            Text(stringResource(R.string.browser_paused), Modifier.padding(vertical = 20.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (vm.canReconnectInPlace) {
+                    Button(vm::reconnectInPlace) { Text(stringResource(R.string.reconnect)) }
+                    OutlinedButton(vm::back) { Text(stringResource(R.string.your_computers)) }
+                } else {
+                    Button(vm::back) { Text(stringResource(R.string.your_computers)) }
+                }
+            }
+        }
         return
     }
     val grid = state.viewMode == ViewMode.GRID
     val count = if (state.share == null) state.shares.size else state.entries.size
     if (state.share == null) {
         HostTabs(vm)
-        if (state.tab == HostTab.AGENTS) {
-            AgentCenter(vm, gate)
-            return
-        }
         if (state.tab != HostTab.SHARES) {
             SavedItems(vm)
             return

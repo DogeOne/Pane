@@ -28,8 +28,7 @@ internal enum class Screen(@param:StringRes @get:StringRes val title: Int) {
     COMPUTERS(R.string.app_name), PAIR(R.string.pair_computer), SHARES(R.string.shares),
     FOLDER(R.string.files), PLAYER(R.string.player), IMAGE(R.string.image_viewer),
     TEXT_VIEWER(R.string.text_viewer), PDF_VIEWER(R.string.pdf_viewer), DOC_VIEWER(R.string.doc_viewer),
-    INSTALL(R.string.install_apk),
-    AGENT_SESSION(R.string.agent_session)
+    INSTALL(R.string.install_apk)
 }
 
 internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int) {
@@ -57,7 +56,7 @@ internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int
 internal data class Computer(val id: String, val name: String, val revoked: Boolean)
 
 internal enum class HostTab(@param:StringRes @get:StringRes val label: Int) {
-    SHARES(R.string.shares), FAVORITES(R.string.favorites), TRASH(R.string.trash), AGENTS(R.string.agents)
+    SHARES(R.string.shares), FAVORITES(R.string.favorites), TRASH(R.string.trash)
 }
 
 internal data class Selection(val entry: Entry, val path: SharePath) {
@@ -69,9 +68,6 @@ internal data class Destination(val operation: Organize, val folder: SharePath? 
                                 val children: List<Entry> = emptyList(), val cursor: String? = null)
 internal data class Transfer(val name: String, val upload: Boolean, val done: Long = 0, val size: Long = -1,
                              val index: Int = 1, val count: Int = 1)
-
-internal data class QueuedPrompt(val text: String, val key: String = java.util.UUID.randomUUID().toString(),
-                                 val attempted: Boolean = false, val waitAfter: Instant? = null)
 
 internal data class LanState(
     val screen: Screen = Screen.COMPUTERS,
@@ -89,15 +85,13 @@ internal data class LanState(
     val pathMode: TransportPathMode? = null,
     val lastSyncUtc: Long? = null,
     val diagnostics: Diagnostics? = null,
+    val remoteDesktop: RemoteDesktop? = null,
+    val remoteDesktopLoading: Boolean = false,
+    val remoteDesktopError: UiMessage? = null,
     val shares: List<Share> = emptyList(),
     val tab: HostTab = HostTab.SHARES,
     val favorites: List<FavoriteEntity> = emptyList(),
     val trash: List<TrashItem> = emptyList(),
-    val agents: AgentsOverview? = null,
-    val agentDetail: AgentDetail? = null,
-    val agentLive: Boolean = false,
-    val agentQueues: Map<String, List<QueuedPrompt>> = emptyMap(),
-    val alerts: AgentFeed = AgentFeed(),
     val transfer: Transfer? = null,
     val collapsed: Boolean = false,
     val selection: Selection? = null,
@@ -118,15 +112,6 @@ internal data class LanState(
     val image: Entry? = null
 ) {
     val available get() = connection == Connection.VERIFIED
-    val agentsVisible get() = available && tab == HostTab.AGENTS && screen == Screen.SHARES
-    val queuedPrompts get() = agentQueues[agentDetail?.session?.sessionId].orEmpty()
-    fun withQueue(id: String, queue: List<QueuedPrompt>) =
-        copy(agentQueues = if (queue.isEmpty()) agentQueues - id else agentQueues + (id to queue))
-    val approvals get() = when {
-        agentsVisible -> agents?.pendingApprovals
-        screen == Screen.AGENT_SESSION && available -> agentDetail?.pendingApprovals
-        else -> null
-    }.orEmpty()
     fun canRestore(item: TrashItem) = available && screen == Screen.SHARES && tab == HostTab.TRASH &&
         shares.any { it.id == item.path.shareId && it.recycle }
 

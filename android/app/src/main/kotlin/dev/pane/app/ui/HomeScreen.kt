@@ -278,7 +278,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
             }
             if (pc != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!state.handoffRemoteOnly) {
-                    Button({ retry(pc) }, enabled = !state.busy) { Text(stringResource(R.string.agent_retry)) }
+                    Button({ retry(pc) }, enabled = !state.busy) { Text(stringResource(R.string.retry)) }
                 }
                 if (vm.remoteAddresses(pc.id).candidates.isNotEmpty()) {
                     OutlinedButton({

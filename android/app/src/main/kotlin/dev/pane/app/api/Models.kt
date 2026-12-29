@@ -1,6 +1,7 @@
 package dev.pane.app.api
 
 import com.google.gson.JsonObject
+import dev.pane.app.lan.Endpoint
 import dev.pane.app.protocol.FileVersion
 import dev.pane.app.protocol.deviceIdFormat
 import dev.pane.app.transport.MediaCall
@@ -19,6 +20,16 @@ data class Diagnostics(
     val activeShares: Int, val mdns: Boolean, val state: String? = null,
     val rttMs: Long? = null, val remoteAccess: RemoteAccessInfo? = null
 )
+data class RemoteDesktop(
+    val sunshineInstalled: Boolean, val sunshineRunning: Boolean, val sunshinePort: Int,
+    val hostAddress: String, val moonlightUri: String
+) {
+    // Bind the confirmation to a numeric LAN address. The launcher never uses the host's URI.
+    val canLaunch: Boolean get() {
+        val host = if (':' in hostAddress) "[$hostAddress]" else hostAddress
+        return runCatching { Endpoint.parse("$host:$sunshinePort") }.isSuccess
+    }
+}
 data class Share(val id: String, val browse: Boolean, val stat: Boolean, val preview: Boolean,
                  val search: Boolean = false, val upload: Boolean = false, val download: Boolean = false,
                  val organize: Boolean = false, val recycle: Boolean = false)

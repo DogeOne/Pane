@@ -37,7 +37,83 @@ class FilmstripScrubberTest {
         assertTrue(widths.zipWithNext().all { (a, b) -> a < b })
         assertEquals(160f, centeredTrackWidthDp(0, 240f), 0f)
         assertEquals(600f, centeredTrackWidthDp(1000, 1200f), 0f)
-        assertEquals(24000f, centeredTrackWidthDp(Long.MAX_VALUE, 360f), 0f)
+        assertEquals(MAX_CENTERED_TRACK_WIDTH_DP, centeredTrackWidthDp(Long.MAX_VALUE, 360f), 0f)
+
+        // Adaptive targetTileIntervalMs aligns 1 tile (44dp) per frame and respects 36,000dp cap.
+        assertEquals(44f * 40f, centeredTrackWidthDp(300_000L, 360f, 7_500L), 0.1f)
+        assertEquals(44f * 720f, centeredTrackWidthDp(3_600_000L, 360f, 5_000L), 0.1f)
+        assertEquals(44f * 720f, centeredTrackWidthDp(7_200_000L, 360f, 10_000L), 0.1f)
+        assertEquals(MAX_CENTERED_TRACK_WIDTH_DP, centeredTrackWidthDp(10_800_000L, 360f, 10_000L), 0f)
+    }
+
+    @Test fun chunkPlannerPartitionsLongVideosClampsTailAndSkipsDenseShortVideos() {
+        // Short/medium videos already covered at <=10s/frame skip detail chunking.
+        assertFalse(needsDetailFilmstrip(5 * 60_000L, 30))
+        assertNull(planFilmstripWindow(5 * 60_000L, 60_000L, 30))
+        assertTrue(planFilmstripWindows(20 * 60_000L, 120).isEmpty())
+
+        // <=60m long video with sparse global (>10s/frame) uses 5-minute (300,000ms) windows (~5s/frame).
+        val fortyTwoMin = 42 * 60_000L
+        val mediumWindows = planFilmstripWindows(fortyTwoMin, 120)
+        assertEquals(9, mediumWindows.size)
+        assertEquals(SpriteWindowSpec(0, 0L, 300_000L, 60, 120), mediumWindows.first())
+        assertEquals(SpriteWindowSpec(8, 2_400_000L, fortyTwoMin, 60, 120), mediumWindows.last())
+        assertEquals(mediumWindows[2], planFilmstripWindow(fortyTwoMin, 650_000L, 120))
+        // Exact end-of-video clamps into the last valid window rather than producing a degenerate window.
+        assertEquals(mediumWindows.last(), planFilmstripWindow(fortyTwoMin, fortyTwoMin, 120))
+
+        // >60m video uses 10-minute (600,000ms) windows (~10s/frame) and clamps tail to duration.
+        val twoHoursFive = 125 * 60_000L
+        val longWindows = planFilmstripWindows(twoHoursFive, 120)
+        assertEquals(13, longWindows.size)
+        assertEquals(SpriteWindowSpec(0, 0L, 600_000L, 60, 120), longWindows.first())
+        assertEquals(SpriteWindowSpec(12, 7_200_000L, twoHoursFive, 60, 120), longWindows.last())
+        assertEquals(longWindows[5], planFilmstripWindow(twoHoursFive, 3_300_000L, 120))
+    }
+
+    @Test fun filmstripDeckPrefersLoadedDetailChunkAndFallsBackToGlobalSprite() {
+        val globalBitmap = Bitmap.createBitmap(32, 18, Bitmap.Config.ARGB_8888).asImageBitmap()
+        val chunkBitmap = Bitmap.createBitmap(32, 18, Bitmap.Config.ARGB_8888).asImageBitmap()
+        val global = Sprite(globalBitmap, 16, 9, 2, listOf(0L, 300_000L, 600_000L, 900_000L))
+        val chunkSprite = Sprite(chunkBitmap, 16, 9, 2, listOf(300_000L, 305_000L, 310_000L, 315_000L))
+        val chunk = SpriteWindow(index = 1, startMs = 300_000L, endMs = 600_000L, sprite = chunkSprite)
+        val deck = FilmstripDeck(global, listOf(chunk))
+
+        val inside = checkNotNull(deck.resolve(312_000L, 1_200_000L))
+        assertSame(chunkSprite, inside.first)
+        assertEquals(2, inside.second)
+
+        val before = checkNotNull(deck.resolve(150_000L, 1_200_000L))
+        assertSame(global, before.first)
+        assertEquals(0, before.second)
+
+        val after = checkNotNull(deck.resolve(600_000L, 1_200_000L))
+        assertSame(global, after.first)
+        assertEquals(2, after.second)
+
+        // Chunk covering the very end of the movie also covers exact durationMs.
+        val tailChunk = SpriteWindow(index = 3, startMs = 900_000L, endMs = 1_200_000L, sprite = chunkSprite)
+        val tailDeck = FilmstripDeck(global, listOf(tailChunk))
+        assertSame(chunkSprite, tailDeck.resolve(1_200_000L, 1_200_000L)?.first)
+    }
+
+    @Test fun spriteChunkCacheEnforcesBoundedLruEvictionAndClears() {
+        val bitmap = Bitmap.createBitmap(16, 9, Bitmap.Config.ARGB_8888).asImageBitmap()
+        fun window(i: Int) = SpriteWindow(
+            index = i, startMs = i * 300_000L, endMs = (i + 1) * 300_000L,
+            sprite = Sprite(bitmap, 16, 9, 1, listOf(i * 300_000L))
+        )
+        val cache = SpriteChunkCache(maxChunks = 5)
+        for (i in 0 until 5) cache.put(window(i))
+        // Touch index 0 so index 1 becomes the least recently used entry.
+        assertNotNull(cache[0])
+        cache.put(window(5))
+        assertEquals(5, cache.snapshot().size)
+        assertNotNull(cache[0])
+        assertNull(cache[1])
+        assertNotNull(cache[5])
+        cache.clear()
+        assertTrue(cache.snapshot().isEmpty())
     }
 
     @Test fun dragMovesContentWithFingerAndClampsBothEnds() {

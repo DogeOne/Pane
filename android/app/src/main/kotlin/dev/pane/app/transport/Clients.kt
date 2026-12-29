@@ -88,22 +88,11 @@ class BusinessClient internal constructor(
     fun diagnostics() = client.execute("GET", "/v1/diagnostics", null)
     fun shares() = client.execute("GET", "/v1/shares", null)
     fun listTrash() = client.execute("GET", "/v1/trash/list", null)
-    fun agentsOverview(call: MediaCall? = null) =
-        client.execute("GET", "/v1/agents/overview", null, mediaCall = call)
-
-    fun agentSession(sessionId: String, call: MediaCall? = null): Reply {
-        require(sessionId.matches(deviceIdFormat))
-        return client.execute("GET", "/v1/agents/session", null,
-            query = mapOf("sessionId" to sessionId), mediaCall = call)
-    }
-
-    internal fun streamAgentSession(sessionId: String, call: MediaCall, onData: (String) -> Unit): Int {
-        require(sessionId.matches(deviceIdFormat))
-        return client.streamAgentSession(sessionId, call, onData)
-    }
+    fun remoteDesktop(call: MediaCall? = null) = client.execute("GET", "/v1/remote-desktop", null, mediaCall = call)
 
     val mediaRevision get() = client.mediaRevision
     fun requireActive() = client.requireActive()
+    fun evictIdleConnections() = client.evictIdleConnections()
 
     fun getPlaybackProgress(shareId: String, relativePath: String) =
         client.execute("GET", "/v1/playback/progress", null,
@@ -127,34 +116,13 @@ class BusinessClient internal constructor(
             "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/download/chunk",
             "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
             "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
-            "media/thumbnail", "media/filmstrip", "media/subtitle", "events/catch-up", "trash/tag", "trash/restore",
-            "agents/session/create", "agents/session/send", "agents/session/interrupt", "agents/approval/decide"))
-        if (route == "agents/approval/decide") {
-            // Enforce consent even for callers of the raw route. Send exactly the snapshot we checked.
-            val snapshot = value.deepCopy()
-            snapshot.exactly("approvalId", "decision", "idempotencyKey")
-            val target = approvalTarget(snapshot.string("approvalId"), snapshot.string("decision"))
-            check(gate != null && token != null && gate.consume(token, target))
-            return client.execute("POST", "/v1/$route", snapshot, mediaCall = call)
-        }
+            "media/thumbnail", "media/filmstrip", "media/subtitle", "trash/tag", "trash/restore"))
         if (route == "trash/tag") {
             val snapshot = value.deepCopy()
             check(gate != null && token != null && gate.consume(token, trashTarget(snapshot)))
             return client.execute("POST", "/v1/trash/tag", snapshot, mediaCall = call)
         }
         return client.execute("POST", "/v1/$route", value, query = query, mediaCall = call)
-    }
-
-    internal fun approvalTarget(approvalId: String, decision: String = "approve"): Target {
-        require(decision == "approve" || decision == "reject")
-        require(approvalId.matches(deviceIdFormat))
-        val binding = JsonObject().apply {
-            addProperty("hostId", hostId)
-            addProperty("approvalId", approvalId)
-            addProperty("decision", decision)
-        }
-        val operation = if (decision == "approve") OperationType.AGENT_APPROVAL else OperationType.AGENT_REJECTION
-        return Target(operation, approvalId, Wire.canonical(binding).sha256().hex())
     }
 
     internal fun trashTarget(value: JsonObject): Target {
