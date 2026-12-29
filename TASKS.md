@@ -350,7 +350,7 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/discovery/... ./internal/netguard/... ./internal/desktop/... ./internal/server/... ./cmd/pane-desktop/..."`
 
-- [ ] **T29｜手机端换 DHCP IP 自动 mDNS 无感重连与电脑卡片直接修改局域网地址**
+- [x] **T29｜手机端换 DHCP IP 自动 mDNS 无感重连与电脑卡片直接修改局域网地址**（已在 `03f5d0f` 合并 `df0dbde` 并完成独立复审 PASS）
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - Wi-Fi 下连接记住的旧局域网 IP 失败时，自动执行约 2.5 秒后台 mDNS 扫描，按精确 `hostId` + `fingerprintPrefix` 匹配到同一台电脑的新 DHCP IP 后直接静默重连并更新记忆地址（若仍未找到再按既有逻辑回退外网或报错）。
@@ -366,10 +366,11 @@
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./..."`
 
-- [ ] **T31｜手机端两级自适应居中滚动预览条与彻底移除 Agent 模块（保留 Moonlight 远程桌面快捷入口）**
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+- [ ] **T31｜手机端两级自适应居中滚动预览条、切后台自动无感重连修复与彻底移除 Agent 模块（保留 Moonlight 远程桌面快捷入口）**
+  - **Worker 配置**：Dev `antigravity / gemini-4-neon (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
     - 手机端播放器接入自适应全局雪碧图（省略硬编码帧数由电脑端按时长自动决定，1 帧对齐 1 格消除连续重复），并在长视频居中滚动/拖拽时后台按需拉取当前时间段对应的 `startMs`/`endMs` 高密分块（5–10 秒/张、带有限内存 LRU 缓存、防抖取消与退后台清理），平滑替换可见缩略图与悬浮预览。
+    - 根治切后台频繁断线与退回首页痛点：切回前台自动清理被安卓省电/冻结的空闲僵尸 HTTP/2 连接池（支持幂等只读请求安全原地重连一次），非撤权/非证书变更的后台 `OFFLINE / CONNECTION_LOST` 记住当前电脑与浏览目录并在回前台时自动原地重连恢复，同时在浏览页离线态提供直接「重新连接 / Reconnect」按钮。
     - 彻底移除手机端 Agent 标签页、工作台界面、模型、SSE/事件轮询与冗余字符串；保留并提升 Moonlight/Sunshine 快捷入口至已连接电脑顶部操作栏弹窗（对接 `GET /v1/remote-desktop`），零新增依赖、零 Room 架构改动、双语全覆盖。
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
