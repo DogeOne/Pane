@@ -36,6 +36,7 @@ class AndroidDiscovery(
     private val main = ContextCompat.getMainExecutor(context)
     private var stopRegistration: (() -> Unit)? = null
     private var stopWatch: (() -> Unit)? = null
+    private val ignoredManualHosts = mutableSetOf<String>()
     @Volatile private var generation = 0L
     private val observer = permission.observe {
         if (permission.state != LanPermission.SYSTEM_PICKER_GRANTED &&
@@ -57,7 +58,12 @@ class AndroidDiscovery(
     fun discover() {
         stop()
         if (permission.grant() == null) return failed()
-        startDiscovery(found)
+        startDiscovery(found, matches = { it.id !in ignoredManualHosts })
+    }
+
+    /** An address saved during a manual scan supersedes that scan's pending resolutions for this PC. */
+    internal fun ignoreUntilNextScan(id: String) {
+        if (stopRegistration != null) ignoredManualHosts.add(id)
     }
 
     /** A scoped scan never selects a PC or publishes unverified hints to the manual list. */
@@ -239,6 +245,7 @@ class AndroidDiscovery(
 
     private fun endRegistration(revoke: Boolean = false) {
         generation++
+        ignoredManualHosts.clear()
         val unregister = stopRegistration
         val unwatch = stopWatch
         stopRegistration = null

@@ -82,6 +82,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 prefs.edit { putBoolean(verifiedEndpointKey(id), true) }
             }
             saved = saved + (id to remembered.copy(endpoint = peer))
+            discovery.ignoreUntilNextScan(id)
             discovered = discovered.filterNot { it.id == id }
             if (selected?.id == id) selected = null
             if (connectAfterSave && foreground) connect(pc, peer.authority())
@@ -443,6 +444,13 @@ internal class LanViewModel @JvmOverloads constructor(
         return hint?.business?.takeIf { permission.grant() != null && networks().lan }
     }
 
+    private suspend fun pairingStillActive(repository: PaneRepository, id: String): Boolean {
+        if (withContext(Dispatchers.IO) { repository.isPaired(id) }) return true
+        reload(repository)
+        disconnect(Connection.REVOKED, UiMessage(R.string.pairing_revoked))
+        return false
+    }
+
     private suspend fun connectTarget(repository: PaneRepository, id: String, target: RemoteTarget) {
         host = id
         var opened: PaneLanApi? = null
@@ -499,9 +507,13 @@ internal class LanViewModel @JvmOverloads constructor(
                         // Never replay a refusal, a protocol error or a TLS failure.
                         if (api != null || e is LanFailure || e is InvalidResponse || e is SSLException ||
                             e is java.net.ProtocolException) throw e
+                        // Revocation also interrupts diagnostics with an IOException. Check the live
+                        // pairing before discovery, and again before retrying after a suspended scan.
+                        if (!pairingStillActive(repository, computer.id)) return@run
                         if (tried.size == 1 && target.mode == TransportPathMode.LAN &&
                             manual.isBlank() && target.endpoint() == remembered) {
                             rediscover(computer.id, target.endpoint())?.let { plan.addFirst(RemoteTarget.lan(it)) }
+                            if (!pairingStillActive(repository, computer.id)) return@run
                         }
                         if (plan.isEmpty()) throw e
                     }

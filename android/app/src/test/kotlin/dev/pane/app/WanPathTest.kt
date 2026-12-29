@@ -200,9 +200,9 @@ class WanPathTest {
         assertTrue(order(false).isEmpty())
     }
 
-    private fun await(done: () -> Boolean) {
+    private fun await(advanceTime: Boolean = true, done: () -> Boolean) {
         repeat(1200) {
-            main.idleFor(Duration.ofMillis(50))
+            if (advanceTime) main.idleFor(Duration.ofMillis(50)) else main.idle()
             if (done()) return
             Thread.sleep(8)
         }
@@ -286,6 +286,13 @@ class WanPathTest {
             await { !vm.state.busy }
         }
 
+        fun startRediscovery() {
+            val previous = nsd.starts
+            vm.connect(pc, "")
+            // Allow the live Room check to finish without consuming the discovery timeout.
+            await(advanceTime = false) { nsd.starts > previous }
+        }
+
         fun announce(address: String = fresh, id: String = pc.id, prefix: String = host.pin.take(16),
                      extra: String? = null): NsdServiceInfo {
             val peer = Endpoint.parse(address)
@@ -338,8 +345,7 @@ class WanPathTest {
         with(it) {
             launch(LocalNetworkPermissionController(37) { true })
             timedOut = lan
-            vm.connect(pc, "")
-            await { nsd.listener != null }
+            startRediscovery()
             assertEquals(R.string.locating_computer, vm.state.message?.id)
             announce(lan)
             announce(id = "other")
@@ -348,6 +354,7 @@ class WanPathTest {
             assertTrue(vm.discovered.isEmpty())
             announce()
             // No timer advance between discovery and starting verification of the new address.
+            await(advanceTime = false) { attempts.size == 2 }
             assertEquals(listOf(lan, fresh), attempts)
             assertNull(nsd.listener)
             assertEquals(lan, vm.lanAddress(pc.id))
@@ -372,7 +379,7 @@ class WanPathTest {
             announce(lan)
             assertEquals(lan, vm.discovered.single().business.authority())
             timedOut = lan
-            vm.connect(pc, "")
+            startRediscovery()
             announce(lan, extra = fresh)
             await { !vm.state.busy }
             assertTrue(vm.state.available)
@@ -382,13 +389,40 @@ class WanPathTest {
         }
     }
 
+    @Test fun lateManualResolutionCannotOverrideAnEditButOtherHostsAndNewScansStillWork() = Fixture().use {
+        with(it) {
+            launch()
+            vm.discovery.discover()
+            nsd.delayResolution = true
+            val old = announce(lan)
+            val late = checkNotNull(nsd.pending)
+            vm.saveLanAddress(pc.id, fresh)
+            await { !vm.state.busy }
+            assertEquals(fresh, vm.lanAddress(pc.id))
+            nsd.delayResolution = false
+            late.onServiceResolved(old)
+            main.idle()
+            announce(id = "other")
+            assertEquals("other", vm.discovered.single().id)
+            timedOut = lan
+            connect()
+            assertEquals(listOf(fresh), attempts)
+            assertTrue(vm.state.available)
+            assertEquals(1, nsd.starts)
+            vm.back()
+            vm.discovery.discover()
+            announce(lan)
+            assertEquals(lan, vm.discovered.single { it.id == pc.id }.business.authority())
+        }
+    }
+
     @Test fun evenAMatchingHintMustPassTheFullPinBeforeReplacingTheSavedAddress() = Fixture().use {
         with(it) {
             launch()
             vm.saveRemote(pc.id, ddns)
             timedOut = lan
             server.useHttps(serverTls(DeviceIdentity.generate(), repo.identity))
-            vm.connect(pc, "")
+            startRediscovery()
             announce()
             await { !vm.state.busy }
             assertEquals(listOf(lan, fresh), attempts)
@@ -406,17 +440,18 @@ class WanPathTest {
             connect() // Sync the remote address over mTLS.
             timedOut = lan
             mode = "ipv4_direct"
-            vm.connect(pc, "")
+            startRediscovery()
             main.idleFor(Duration.ofMillis(2499))
             assertNotNull(nsd.listener)
             assertEquals(listOf(lan, lan), attempts)
             main.idleFor(Duration.ofMillis(1))
             assertNull(nsd.listener)
+            await(advanceTime = false) { attempts.size == 3 }
             assertEquals(listOf(lan, lan, ddns), attempts)
             await { !vm.state.busy }
             assertEquals(WAN_IPV4, vm.state.pathMode)
             assertEquals(lan, vm.lanAddress(pc.id))
-            vm.connect(pc, "")
+            startRediscovery()
             timedOut = fresh
             announce()
             await { !vm.state.busy }
@@ -433,7 +468,7 @@ class WanPathTest {
             launch()
             timedOut = lan
             nsd.delayResolution = true
-            vm.connect(pc, "")
+            startRediscovery()
             val info = announce()
             val late = checkNotNull(nsd.pending)
             vm.back()
@@ -441,12 +476,12 @@ class WanPathTest {
             assertNull(nsd.listener)
             assertNull(nsd.pending)
             assertFalse(vm.state.busy)
-            vm.connect(pc, "")
+            startRediscovery()
             late.onServiceResolved(info)
             main.idle()
             assertEquals(listOf(lan, lan), attempts)
             vm.connect(pc, lan) // Even the same address is an explicit override.
-            main.idle()
+            await { !vm.state.busy }
             assertNull(nsd.listener)
             assertEquals(2, nsd.starts)
             assertEquals(pc.id, vm.state.failedHost)
@@ -479,6 +514,63 @@ class WanPathTest {
             assertEquals(R.string.host_key_changed, vm.state.message?.id)
             assertEquals(List(4) { lan }, attempts)
             assertEquals(0, nsd.starts)
+        }
+    }
+
+    private fun assertTerminalDiagnostics(response: MockResponse) = Fixture().use {
+        with(it) {
+            launch()
+            vm.saveRemote(pc.id, ddns)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = response
+            }
+            connect()
+            assertEquals(0, nsd.starts)
+            assertEquals(listOf(lan), attempts)
+            assertEquals(1, server.requestCount)
+            assertEquals(R.string.operation_failed, vm.state.message?.id)
+        }
+    }
+
+    @Test fun malformedEpochDoesNotTriggerDiscoveryOrWan() = assertTerminalDiagnostics(
+        MockResponse.Builder().code(200).addHeader("Pane-Media-Cache-Epoch", "invalid").body("{}").build())
+
+    @Test fun oversizedDiagnosticsDoesNotTriggerDiscoveryOrWan() = assertTerminalDiagnostics(
+        MockResponse.Builder().code(200).body(" ".repeat((2 shl 20) + 1)).build())
+
+    @Test fun revokingDuringDiagnosticsStopsBeforeDiscoveryAndWan() = Fixture().use {
+        with(it) {
+            launch()
+            vm.saveRemote(pc.id, ddns)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) =
+                    MockResponse.Builder().headersDelay(4, TimeUnit.SECONDS).body("{}").build()
+            }
+            vm.connect(pc, "")
+            await { server.requestCount == 1 }
+            repo.revoke(pc.id)
+            await { !vm.state.busy }
+            assertEquals(0, nsd.starts)
+            assertEquals(listOf(lan), attempts)
+            assertEquals(1, server.requestCount)
+            assertEquals(HostStatus.REVOKED, repo.hosts().single().status)
+            assertEquals(Connection.REVOKED, vm.state.connection)
+            assertTrue(vm.state.computers.single().revoked)
+        }
+    }
+
+    @Test fun revokingDuringDiscoveryStopsBeforeWan() = Fixture().use {
+        with(it) {
+            launch()
+            vm.saveRemote(pc.id, ddns)
+            timedOut = lan
+            startRediscovery()
+            repo.revoke(pc.id)
+            await { !vm.state.busy }
+            assertNull(nsd.listener)
+            assertEquals(listOf(lan), attempts)
+            assertEquals(Connection.REVOKED, vm.state.connection)
+            assertTrue(vm.state.computers.single().revoked)
         }
     }
 

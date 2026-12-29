@@ -119,13 +119,17 @@ class PaneRepository internal constructor(
     }
 
     fun hosts() = dao.hosts()
+    // Serialize with revoke(), which closes sockets before it updates Room.
+    @Synchronized internal fun isPaired(host: String) =
+        host !in blocked && dao.host(host)?.status == HostStatus.PAIRED
+
     @Synchronized fun channels(host: String, epochSeconds: Long = 60) = active(host) { _, key ->
         Channels.window(key, host, identity.id, now(), epochSeconds)
     }
 
     /** Always resolve against the live row, even if a caller retained an earlier channel ID. */
     @Synchronized fun acceptsChannel(host: String, id: String, epochSeconds: Long = 60): Boolean {
-        if (host in blocked || dao.host(host)?.status != HostStatus.PAIRED) return false
+        if (!isPaired(host)) return false
         return channels(host, epochSeconds).any { it.channelId == id }
     }
 
