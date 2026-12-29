@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"io"
 	"testing"
 	"time"
 
@@ -11,8 +10,7 @@ import (
 )
 
 func TestCommandShutdown(t *testing.T) {
-	c := server.Config{DataDir: t.TempDir(), MTLSAddr: "127.0.0.1:0", PairAddr: "127.0.0.1:0", DisableMDNS: true,
-		AgentRunner: func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF }}
+	c := server.Config{DataDir: t.TempDir(), MTLSAddr: "127.0.0.1:0", PairAddr: "127.0.0.1:0", DisableMDNS: true}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	done := make(chan error, 1)

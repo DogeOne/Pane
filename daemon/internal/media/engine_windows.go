@@ -63,7 +63,7 @@ func New(r *files.Registry, c Config) *Engine {
 		c.IdleTimeout = 30 * time.Second
 	}
 	return &Engine{registry: r, config: c, pins: make(map[grantKey]*source),
-		thumbnails: newPreviewCache(512, 64<<20), filmstrips: newPreviewCache(16, 32<<20),
+		thumbnails: newPreviewCache(512, 64<<20), filmstrips: newPreviewCache(64, 32<<20),
 		slots: make(chan struct{}, c.MaxConcurrent), probing: make(chan struct{}, 1)}
 }
 

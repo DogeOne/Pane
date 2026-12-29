@@ -6,11 +6,11 @@ import (
 	"net/http"
 
 	"pane/daemon/internal/admin"
-	"pane/daemon/internal/agent"
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/lifecycle"
 	"pane/daemon/internal/netguard"
+	"pane/daemon/internal/remotedesktop"
 	"pane/daemon/internal/store"
 )
 
@@ -37,7 +37,7 @@ func (s *Server) status(path any) (map[string]any, error) {
 }
 
 // Keep the global review count out of the phone diagnostics response.
-func (s *Server) adminStatus() (map[string]any, error) {
+func (s *Server) adminStatus(ctx context.Context) (map[string]any, error) {
 	status, err := s.status(nil)
 	if err != nil {
 		return nil, err
@@ -47,8 +47,7 @@ func (s *Server) adminStatus() (map[string]any, error) {
 		return nil, err
 	}
 	status["trashCount"] = paths.Count()
-	status["activeAgentSessions"], status["pendingApprovals"] = s.agents.Counts()
-	status["sunshineRunning"] = agent.ProbeRemote(context.Background()).SunshineRunning
+	status["sunshineRunning"] = remotedesktop.ProbeRemote(ctx).SunshineRunning
 	return status, nil
 }
 
@@ -77,7 +76,7 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			switch r.URL.Path {
 			case "/status":
-				result, err = s.adminStatus()
+				result, err = s.adminStatus(r.Context())
 			case "/devices":
 				result, err = s.db.Devices()
 			case "/share/list":

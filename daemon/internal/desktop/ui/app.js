@@ -43,15 +43,6 @@
     invalidEndpoint:['请输入域名或 IP 地址和端口，例如 home.example.com:44771 或 [240e::1]:44771。','Enter a host and port, such as home.example.com:44771 or [240e::1]:44771.'],
     firewall:['Windows 防火墙','Windows Firewall'], allowed:['已放行','Allowed'], ruleMissing:['未检测到放行规则','No allow rule detected'],
     firewallHelp:['Pane 仅读取本机规则。如需放行，可复制以下命令并在管理员 PowerShell 中运行。','Pane only reads local rules. To add an allow rule, copy this command and run it in PowerShell as administrator.'],
-    agentCenter:['智能体中心','Agent Center'], agentSessions:['活跃会话','Active sessions'], approvals:['待审批','Pending approvals'],
-    orcaConnected:['已连接本机 Orca','Connected to local Orca'], orcaOffline:['未检测到 Orca','Orca not detected'],
-    sessionList:['会话','Sessions'], noSessions:['暂无会话','No sessions yet'], noMessages:['暂无消息','No messages yet'],
-    approvalClosed:['该请求已处理或已过期。','This request was resolved or expired.'], allowAction:['批准','Approve'],
-    closeTranscript:['关闭','Close'], cliArchive:['本机 CLI · 只读','Local CLI · Read only'], terminal:['终端','Terminal'],
-    user:['你','You'], assistant:['助手','Assistant'], system:['系统','System'], thinking:['思考','Thinking'],
-    tool:['工具','Tool'], diff:['文件变更','File changes'], agentIdle:['空闲','Idle'], agentFailed:['失败','Failed'],
-    running:['运行中','Running'], completed:['已完成','Completed'], stopped:['已停止','Stopped'],
-    interrupting:['正在中断','Interrupting'], interrupted:['已中断','Interrupted'], blocked:['受阻','Blocked'], waiting:['等待中','Waiting'],
     home:['概览','Overview'], pair:['扫码配对','Pair Phone'], shares:['共享目录','Shared Folders'], devices:['已配对设备','Paired Devices'],
     local:['本机管理','Local controls'], tray:['关闭窗口后，Pane 会继续在系统托盘中运行。','Closing this window keeps Pane running in the system tray.'],
     checking:['正在检查','Checking'], online:['服务运行中','Host running'], unavailable:['暂时不可用','Unavailable'],
@@ -172,7 +163,6 @@
     renderWAN();
     renderPair();
     renderLists();
-    renderAgents();
     send('language', {chinese:lang !== 'en'});
   }
   all('.langs button').forEach(b => { b.onclick = () => translate(b.lang); });
@@ -198,8 +188,6 @@
     set('ips', s.lan.join('\n') || t('noLAN'));
     set('ports', s.mtlsPort + ' / ' + s.pairPort);
     set('connections', s.activeConnections);
-    set('activeAgentSessions', s.activeAgentSessions);
-    set('pendingApprovals', s.pendingApprovals);
     set('sunshineRunning', t(s.sunshineRunning ? 'on' : 'off'));
     set('mdns', t(s.mdns ? 'on' : 'off'));
     set('netguard', t(s.direct ? 'direct' : s.netguard === 'loopback' ? 'loopback' : s.netguard === 'offline' ? 'idle' : 'paused'));
@@ -528,99 +516,6 @@
     finally { $('add').disabled = false; }
   };
 
-  let dashboard, selectedSession, lastTranscript, approvalKey;
-  const agentStatus = state => t(({idle:'agentIdle', working:'running', done:'completed',
-    awaiting_approval:'approvals', waiting_approval:'approvals', failed:'agentFailed'})[state] || state);
-  function agentLabel(s) {
-    const source = s.source === 'pane_managed' ? 'Pane Direct' : s.source === 'cli_discovered' ? t('cliArchive') :
-      s.source === 'orca_terminal' ? 'Orca · ' + t('terminal') : 'Orca';
-    return [source, s.provider, s.workspaceName || s.cwd, s.branch].filter(Boolean).join('  ·  ');
-  }
-  function renderAgents() {
-    const d = dashboard;
-    set('orcaBadge', t(!d ? 'checking' : d.orcaAvailable ? 'orcaConnected' : 'orcaOffline'));
-    $('orcaBadge').classList.toggle('off', !d?.orcaAvailable);
-    if (!d) return;
-    set('agentTotal', d.sessions.filter(s => s.source === 'pane_managed' ? s.writable :
-      ['running','working','waiting','blocked','awaiting_approval','waiting_approval'].includes(s.status)).length);
-    set('approvalTotal', d.pendingApprovals.length);
-    const approvals = $('agentApprovals');
-    const nextKey = lang + JSON.stringify(d.pendingApprovals);
-    if (nextKey !== approvalKey) {
-      approvalKey = nextKey;
-      approvals.replaceChildren();
-      for (const a of d.pendingApprovals) {
-        const card = node('article'), buttons = node('div', null, 'row');
-        const session = d.sessions.find(s => s.sessionId === a.sessionId);
-        card.append(node('small', session ? agentLabel(session) : a.provider),
-          node('h2', a.summary), node('pre', a.detail), buttons);
-        for (const choice of ['reject', 'approve']) {
-          const button = node('button', t(choice === 'approve' ? 'allowAction' : 'reject'), choice === 'approve' ? 'primary' : 'danger');
-          action(button, async () => {
-            for (const b of buttons.children) b.disabled = true;
-            try { await call(choice === 'approve' ? 'agents.approve' : 'agents.reject', {target:a.approvalId}); }
-            finally {
-              for (const b of buttons.children) b.disabled = false;
-              refresh();
-            }
-          });
-          buttons.append(button);
-        }
-        approvals.append(card);
-      }
-    }
-    const list = $('agentList');
-    list.replaceChildren();
-    if (!d.sessions.length) list.append(node('p', t('noSessions')));
-    for (const s of d.sessions) {
-      const button = node('button'), content = node('div');
-      content.append(node('small', agentLabel(s)), node('b', s.title));
-      if (s.lastPreview) content.append(node('p', s.lastPreview));
-      button.append(content, node('span', agentStatus(s.status), 'badge' + (s.writable ? '' : ' off')));
-      button.onclick = () => {
-        selectedSession = s.sessionId;
-        set('sessionTitle', s.title);
-        set('sessionMeta', agentLabel(s));
-        set('messageList', t('checking'));
-        $('transcript').showModal();
-        loadTranscript();
-      };
-      list.append(button);
-    }
-  }
-  $('closeTranscript').onclick = () => $('transcript').close();
-  $('transcript').onclose = () => {
-    selectedSession = lastTranscript = null;
-    $('messageList').replaceChildren();
-  };
-  async function loadTranscript() {
-    const target = selectedSession;
-    if (!target) return;
-    const list = $('messageList');
-    try {
-      const detail = await call('agents.session', {target});
-      if (target !== selectedSession) return;
-      const key = JSON.stringify(detail);
-      if (key === lastTranscript) return;
-      const follow = !lastTranscript || list.scrollHeight - list.scrollTop - list.clientHeight < 36;
-      lastTranscript = key;
-      list.replaceChildren();
-      if (!detail.messages.length) list.append(node('p', t('noMessages')));
-      for (const m of detail.messages) {
-        const row = node('div', null, 'message ' + m.kind);
-        const role = m.kind === 'text' ? m.role : m.kind;
-        row.append(node('small', [t(role), m.status && agentStatus(m.status)].filter(Boolean).join(' · ')));
-        if (m.title && m.kind !== 'thinking') row.append(node('b', m.title));
-        if (m.text) row.append(node('pre', m.text));
-        if (m.diff) row.append(node('pre', m.diff, 'patch'));
-        list.append(row);
-      }
-      if (follow) list.scrollTop = list.scrollHeight;
-    } catch {
-      if (target === selectedSession) { lastTranscript = null; set('messageList', t('unavailable')); }
-    }
-  }
-
   async function refresh() {
     if (refreshing) { refreshAgain = true; return; }
     refreshing = true;
@@ -633,13 +528,6 @@
           wan = next;
           renderWAN();
         }
-      } else if (tab === 'agentCenter') {
-        const next = await call('agents.overview');
-        if (JSON.stringify(dashboard) !== JSON.stringify(next)) {
-          dashboard = next;
-          renderAgents();
-        }
-        await loadTranscript();
       } else if (tab === 'trash') {
         const items = await call('trash');
         if (JSON.stringify(trash) !== JSON.stringify(items)) {

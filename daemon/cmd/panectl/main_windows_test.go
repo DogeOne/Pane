@@ -16,8 +16,7 @@ import (
 
 func TestLocalCommands(t *testing.T) {
 	dir := t.TempDir()
-	s, err := server.Start(server.Config{DataDir: dir, PairAddr: "127.0.0.1:0", MTLSAddr: "127.0.0.1:0", DisableMDNS: true,
-		AgentRunner: func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF }})
+	s, err := server.Start(server.Config{DataDir: dir, PairAddr: "127.0.0.1:0", MTLSAddr: "127.0.0.1:0", DisableMDNS: true})
 	if err != nil {
 		t.Fatal(err)
 	}

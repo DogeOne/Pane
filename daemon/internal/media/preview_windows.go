@@ -23,8 +23,27 @@ type ThumbnailRequest struct {
 
 type FilmstripRequest struct {
 	Source
-	FrameCount int `json:"frameCount,omitzero"`
-	FrameWidth int `json:"frameWidth,omitzero"`
+	FrameCount int    `json:"frameCount,omitzero"`
+	FrameWidth int    `json:"frameWidth,omitzero"`
+	StartMs    *int64 `json:"startMs,omitzero"`
+	EndMs      *int64 `json:"endMs,omitzero"`
+}
+
+func (r FilmstripRequest) valid() bool {
+	return (r.FrameCount == 0 || r.FrameCount >= 4 && r.FrameCount <= 120) &&
+		(r.FrameWidth == 0 || r.FrameWidth >= 80 && r.FrameWidth <= 240) &&
+		(r.StartMs == nil && r.EndMs == nil ||
+			r.StartMs != nil && r.EndMs != nil && *r.StartMs >= 0 && *r.EndMs > *r.StartMs)
+}
+
+func (r *FilmstripRequest) UnmarshalJSON(data []byte) error {
+	type wire FilmstripRequest
+	value, err := crypto.DecodeWire[wire](data)
+	if err != nil || !FilmstripRequest(value).valid() {
+		return crypto.ErrWire
+	}
+	*r = FilmstripRequest(value)
+	return nil
 }
 
 type Preview struct {
@@ -50,23 +69,23 @@ func (p *Peer) Thumbnail(ctx context.Context, req ThumbnailRequest) (Preview, er
 	if req.MaxSize < 64 || req.MaxSize > 512 {
 		return Preview{}, crypto.ErrWire
 	}
-	return p.preview(ctx, req.Source, req.MaxSize, 0, p.engine.thumbnails)
+	return p.preview(ctx, req.Source, previewKey{thumbnailSize: req.MaxSize})
 }
 
 func (p *Peer) Filmstrip(ctx context.Context, req FilmstripRequest) (Preview, error) {
-	if req.FrameCount == 0 {
-		req.FrameCount = 24
-	}
-	if req.FrameWidth == 0 {
-		req.FrameWidth = 160
-	}
-	if req.FrameCount < 4 || req.FrameCount > 40 || req.FrameWidth < 80 || req.FrameWidth > 240 {
+	if !req.valid() {
 		return Preview{}, crypto.ErrWire
 	}
-	return p.preview(ctx, req.Source, req.FrameWidth, req.FrameCount, p.engine.filmstrips)
+	// Key by requested options so repeated automatic and clamped ranges
+	// can hit the cache without even probing the file.
+	key := previewKey{width: req.FrameWidth, count: req.FrameCount, hasWindow: req.StartMs != nil}
+	if key.hasWindow {
+		key.startMs, key.endMs = *req.StartMs, *req.EndMs
+	}
+	return p.preview(ctx, req.Source, key)
 }
 
-func (p *Peer) preview(parent context.Context, ref Source, width, count int, cache *previewCache) (Preview, error) {
+func (p *Peer) preview(parent context.Context, ref Source, key previewKey) (Preview, error) {
 	if !crypto.ValidID(ref.FileID) || !crypto.ValidID(ref.Version.FileID) || ref.Version.Size < 0 {
 		return Preview{}, crypto.ErrWire
 	}
@@ -83,11 +102,15 @@ func (p *Peer) preview(parent context.Context, ref Source, width, count int, cac
 	}
 	defer reader.Close()
 
-	key := previewKey{reader.Version(), reader.ChangeTime(), width, count}
+	key.version, key.changeTime = reader.Version(), reader.ChangeTime()
+	cache := p.engine.filmstrips
+	if key.thumbnailSize != 0 {
+		cache = p.engine.thumbnails
+	}
 	result, hit := cache.get(key)
-	if !hit && count == 0 && zipHeader(reader) {
+	if !hit && key.thumbnailSize != 0 && zipHeader(reader) {
 		// Keep archives on the verified pin, including unsupported ZIPs.
-		result, err = apkThumbnail(reader, key.version.Size, width)
+		result, err = apkThumbnail(reader, key.version.Size, key.thumbnailSize)
 	} else if !hit {
 		// Expiry and policy changes also terminate tools blocked in a decoder,
 		// even when it is not currently requesting bytes over HTTP.
@@ -105,12 +128,10 @@ func (p *Peer) preview(parent context.Context, ref Source, width, count int, cac
 			if err != nil {
 				return err
 			}
-			if count == 0 {
-				result, err = p.engine.thumbnail(work, f, meta, width)
-			} else if meta.duration > 0 {
-				result, err = p.engine.filmstrip(work, f, meta, width, count)
+			if key.thumbnailSize != 0 {
+				result, err = p.engine.thumbnail(work, f, meta, key.thumbnailSize)
 			} else {
-				return ErrMedia
+				result, err = p.engine.filmstrip(work, f, meta, key)
 			}
 			return err
 		})

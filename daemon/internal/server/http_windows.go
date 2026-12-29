@@ -54,6 +54,21 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		return
 	}
+	// Reject unknown paths before interpreting a method, query or body.
+	if _, known := kinds[op]; !known {
+		switch op {
+		case "diagnostics", "shares", "remote-desktop":
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+		case "playback/progress", "trash/tag", "trash/list", "trash/restore":
+		case "media/probe", "media/thumbnail", "media/filmstrip", "media/subtitle", "media/stop", "media/hls-playlist":
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+	}
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(15 * time.Second))
 	_ = controller.SetWriteDeadline(time.Now().Add(2 * time.Minute))
@@ -61,10 +76,6 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	// playback nor bulk writes can take a control or cancellation slot.
 	var slots chan struct{}
 	switch {
-	case op == "agents/stream":
-		slots = c.server.agentStreams
-	case strings.HasPrefix(op, "agents/"):
-		slots = c.server.agentSlots
 	case strings.HasPrefix(op, "files/download/") || strings.HasPrefix(op, "files/upload/") || op == "files/organize":
 		slots = c.server.bulk
 	case op == "media/thumbnail" || op == "media/subtitle":
@@ -103,17 +114,16 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(400)
 			return
 		}
-	} else if op != "playback/progress" && op != "agents/session" && op != "agents/stream" && r.URL.RawQuery != "" {
+	} else if op != "playback/progress" && r.URL.RawQuery != "" {
 		w.WriteHeader(400)
 		return
 	}
-	if op == "diagnostics" && r.Method == "GET" {
+	if op == "diagnostics" {
 		status, err := c.server.status(r.Context().Value(pathKey{}))
 		if err != nil {
 			w.WriteHeader(500)
 			return
 		}
-		status["capabilities"] = c.server.matrix
 		status["remoteAccess"] = c.server.remoteAccess()
 		send(w, 200, status)
 		return
@@ -147,14 +157,14 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			<-finished
 		}
 	}()
-	if strings.HasPrefix(op, "agents/") {
+	if op == "remote-desktop" {
 		if epoch.Err() != nil || ctx.Err() != nil {
 			panic(http.ErrAbortHandler)
 		}
-		c.agentRequest(w, r.WithContext(ctx), op, raw)
+		c.remoteDesktop(w, r.WithContext(ctx))
 		return
 	}
-	if op == "shares" && r.Method == "GET" {
+	if op == "shares" {
 		send(w, 200, c.server.registry.Shares())
 		return
 	}
@@ -169,14 +179,6 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		w.WriteHeader(405)
 		return
-	}
-	if _, known := kinds[op]; !known {
-		switch op {
-		case "media/probe", "media/thumbnail", "media/filmstrip", "media/subtitle", "media/stop", "media/hls-playlist":
-		default:
-			w.WriteHeader(404)
-			return
-		}
 	}
 	var m scheduler.Message
 	if kinds[op] != "" {
@@ -401,7 +403,11 @@ func (c *client) catchUp(w http.ResponseWriter, r *http.Request, m scheduler.Mes
 		w.WriteHeader(500)
 		return
 	}
-	b, err := feed.CatchUp(r.Context(), req.SinceSeq, c.server.agents.CheckApproval)
+	// Historical approvals have no live target. Keep the v1 event cursor
+	// and delivery semantics for the rest of the feed.
+	b, err := feed.CatchUp(r.Context(), req.SinceSeq, func(context.Context, string, idempotency.ApprovalTarget) (idempotency.ApprovalTarget, bool, error) {
+		return idempotency.ApprovalTarget{}, false, nil
+	})
 	if err != nil {
 		failure(w, m.RequestID, err)
 		return

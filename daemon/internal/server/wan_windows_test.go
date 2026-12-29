@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json/v2"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +15,7 @@ import (
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/netguard"
+	"pane/daemon/internal/remotedesktop"
 	"pane/daemon/internal/store"
 	"pane/daemon/internal/transport/mtls"
 )
@@ -44,7 +44,7 @@ func TestWANDiagnostics(t *testing.T) {
 		}
 		must(t, json.Unmarshal(b, &diag))
 		r := diag.RemoteAccess
-		if diag.Port != port || diag.Guard != "loopback" || !bytes.Contains(b, []byte(`"capabilities":`)) || r == nil || r.Port != port ||
+		if diag.Port != port || diag.Guard != "loopback" || bytes.Contains(b, []byte(`"capabilities":`)) || r == nil || r.Port != port ||
 			r.Enabled != enabled || r.Endpoints == nil || bytes.Contains(b, []byte("New-NetFirewallRule")) {
 			t.Fatalf("diagnostic shape: %s", b)
 		}
@@ -100,8 +100,7 @@ func TestWANOverlayDiagnostics(t *testing.T) {
 
 func TestWANPairingAndWildcardLoopbackDenied(t *testing.T) {
 	dir := t.TempDir()
-	s, err := Start(Config{DataDir: dir, PairAddr: "0.0.0.0:0", MTLSAddr: "0.0.0.0:0", DisableMDNS: true,
-		AgentRunner: func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF }})
+	s, err := Start(Config{DataDir: dir, PairAddr: "0.0.0.0:0", MTLSAddr: "0.0.0.0:0", DisableMDNS: true})
 	must(t, err)
 	defer s.Close()
 	a, err := admin.Dial(dir)
@@ -122,6 +121,7 @@ func TestWANPairingAndWildcardLoopbackDenied(t *testing.T) {
 				p.do("POST", "/pair/response", nil, h, 403)
 			} else {
 				p.do("GET", "/v1/diagnostics", nil, h, 403)
+				p.do("GET", "/v1/remote-desktop", nil, h, 403)
 			}
 		}
 	}
@@ -157,6 +157,15 @@ func wanPhone(t *testing.T, x *fixture, mode string) (*phoneClient, <-chan conte
 	must(t, err)
 	admitted := make(chan context.Context, 8)
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/remote-desktop" {
+			c := x.s.client(r.Context())
+			if c == nil {
+				panic(http.ErrAbortHandler)
+			}
+			defer c.requests.Done()
+			c.handle(w, r)
+			return
+		}
 		if r.URL.Path == "/stream" {
 			admitted <- r.Context()
 			w.WriteHeader(http.StatusOK)
@@ -199,7 +208,11 @@ func TestWANAdmissionAndRevocation(t *testing.T) {
 	const mesh = "overlay,no-captive-portal"
 	const legacy = "interfaces,routes,no-proxy,no-redirect"
 	headers := func(proof string) http.Header { return http.Header{"Pane-Direct-Evidence": {proof}} }
-	denied := func(p *phoneClient, h http.Header) { t.Helper(); p.do("GET", "/v1/diagnostics", nil, h, 403) }
+	denied := func(p *phoneClient, h http.Header) {
+		t.Helper()
+		p.do("GET", "/v1/diagnostics", nil, h, 403)
+		p.do("GET", "/v1/remote-desktop", nil, h, 403)
+	}
 	accepted := func(p *phoneClient, life <-chan context.Context, mode, proof string) context.Context {
 		t.Helper()
 		b, _ := p.do("GET", "/v1/diagnostics", nil, headers(proof), 200)
@@ -208,6 +221,9 @@ func TestWANAdmissionAndRevocation(t *testing.T) {
 		if c.Kind != "connection" || !c.TransmissionAllowed || c.State != mode || c.LANPermission != "not_required" || c.Evidence == nil || !c.Evidence.RoutesVerified {
 			t.Fatal("missing WAN proof", c)
 		}
+		raw, _ := p.do("GET", "/v1/remote-desktop", nil, headers(proof), 200)
+		_, err := crypto.DecodeWire[remotedesktop.RemoteInfo](raw)
+		must(t, err)
 		return <-life
 	}
 	closed := func(life context.Context) {

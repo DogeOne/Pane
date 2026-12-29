@@ -59,6 +59,11 @@ func TestControllerSharesAndRestart(t *testing.T) {
 	other, err := admin.Dial(dir)
 	check(t, err)
 	defer other.Close()
+	var overview map[string]any
+	check(t, other.Call(t.Context(), "status", nil, &overview))
+	if _, ok := overview["sunshineRunning"].(bool); !ok || overview["activeAgentSessions"] != nil || overview["pendingApprovals"] != nil {
+		t.Fatal("unexpected remote desktop or session fields in admin status")
+	}
 	perms := files.Permissions{Browse: true, Stat: true, Preview: true}
 	for _, invalid := range []string{dir, filepath.Join(root, "missing"), ".", `\\server\share`} {
 		if err = c.AddShare("bad", invalid, perms); !errors.Is(err, errRoot) {

@@ -1,4 +1,5 @@
-package agent
+// Package remotedesktop reports local Sunshine availability for Moonlight clients.
+package remotedesktop
 
 import (
 	"context"

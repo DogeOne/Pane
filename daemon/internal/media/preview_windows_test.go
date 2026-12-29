@@ -70,16 +70,16 @@ func TestVideoPreviewsReverifyCache(t *testing.T) {
 	start := time.Now()
 	strip, err := film(b.src)
 	must(t, err)
-	t.Logf("4s clip, 24 tiles in %s", time.Since(start))
-	if strip.DurationMs != 4000 || strip.FrameWidth != 160 || strip.FrameHeight != 90 || strip.Cols != 6 || strip.Rows != 4 || len(strip.TimestampsMs) != 24 {
+	t.Logf("4s clip, 4 tiles in %s", time.Since(start))
+	if strip.DurationMs != 4000 || strip.FrameWidth != 160 || strip.FrameHeight != 90 || strip.Cols != 4 || strip.Rows != 1 || len(strip.TimestampsMs) != 4 {
 		t.Fatalf("bad filmstrip geometry %d x %d, %d x %d, duration %d", strip.Cols, strip.Rows, strip.FrameWidth, strip.FrameHeight, strip.DurationMs)
 	}
 	for i, ms := range strip.TimestampsMs {
-		if ms != int64(i)*4000/24 {
+		if ms != int64(i)*1000 {
 			t.Fatalf("tile %d at %d", i, ms)
 		}
 	}
-	checkJPEG(t, strip, 960, 360)
+	checkJPEG(t, strip, 640, 90)
 	checkWriter(t, b, true)
 	b.audit.check(t)
 	for _, run := range []func(Source) (Preview, error){thumb, film} {
@@ -141,11 +141,11 @@ func TestPreviewFramePositions(t *testing.T) {
 				}
 			}
 			check(checkJPEG(t, thumb, 160, 90).At(80, 45), 1)
-			strip, err := b.Filmstrip(t.Context(), FilmstripRequest{b.src, 7, 81})
+			strip, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src, FrameCount: 7, FrameWidth: 81})
 			must(t, err)
-			im := checkJPEG(t, strip, 6*81, 2*46)
+			im := checkJPEG(t, strip, 7*81, 46)
 			for i := range 7 {
-				check(im.At((i%6)*81+40, (i/6)*46+23), i)
+				check(im.At(i*81+40, 23), i)
 			}
 		})
 	}
@@ -161,8 +161,8 @@ func TestFilmstripMissingStreamDuration(t *testing.T) {
 	}, Config{})
 	strip, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src})
 	must(t, err)
-	im := checkJPEG(t, strip, 960, 360)
-	if len(strip.TimestampsMs) != 24 || color.GrayModel.Convert(im.At(880, 315)).(color.Gray).Y < 245 {
+	im := checkJPEG(t, strip, 640, 90)
+	if len(strip.TimestampsMs) != 4 || color.GrayModel.Convert(im.At(560, 45)).(color.Gray).Y < 245 {
 		t.Fatal("missing final video frame on audio tail")
 	}
 }
@@ -197,11 +197,11 @@ func TestFilmstripLongRangeSeeks(t *testing.T) {
 	start := time.Now()
 	strip, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src})
 	must(t, err)
-	t.Logf("2h synthetic movie, 24 tiles in %s", time.Since(start))
-	if strip.DurationMs != 7200000 || len(strip.TimestampsMs) != 24 || strip.TimestampsMs[23] != 6900000 {
+	t.Logf("2h synthetic movie, 120 tiles in %s, %d JPEG bytes", time.Since(start), len(decode(t, strip.Data)))
+	if strip.DurationMs != 7200000 || len(strip.TimestampsMs) != 120 || strip.TimestampsMs[119] != 7140000 {
 		t.Fatalf("duration %d timestamps %v", strip.DurationMs, strip.TimestampsMs)
 	}
-	checkJPEG(t, strip, 960, 360)
+	checkJPEG(t, strip, 1200, 816)
 	b.audit.check(t)
 }
 
@@ -217,7 +217,7 @@ func TestFilmstripCancellationReapsWorkers(t *testing.T) {
 			once.Do(cancel)
 		}
 	}
-	_, err := b.Filmstrip(ctx, FilmstripRequest{b.src, 40, 240})
+	_, err := b.Filmstrip(ctx, FilmstripRequest{Source: b.src, FrameCount: 40, FrameWidth: 240})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel returned %v", err)
 	}

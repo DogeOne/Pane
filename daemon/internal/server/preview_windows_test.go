@@ -206,7 +206,8 @@ func TestMediaPreviewHTTP(t *testing.T) {
 			v any
 		}{
 			{"extra", true}, {"maxSize", 0}, {"maxSize", 63}, {"maxSize", 513}, {"maxSize", nil},
-			{"frameCount", 0}, {"frameCount", 3}, {"frameCount", 41}, {"frameWidth", 79}, {"frameWidth", 241}, {"frameWidth", 80.5},
+			{"frameCount", 0}, {"frameCount", 3}, {"frameCount", 121}, {"frameWidth", 79}, {"frameWidth", 241}, {"frameWidth", 80.5},
+			{"startMs", 0}, {"endMs", 30000}, {"startMs", nil}, {"endMs", nil},
 		} {
 			x.p.raw("POST", path, map[string]any{"fileId": video.FileID, "fileVersion": video.Version, tc.k: tc.v}, nil, 400)
 		}
@@ -231,11 +232,11 @@ func TestMediaPreviewHTTP(t *testing.T) {
 				t.Fatal("wrong thumbnail fields")
 			}
 		} else {
-			if preview.Width != 0 || preview.Height != 0 || preview.FrameWidth != 160 || preview.FrameHeight != 90 || preview.Cols*preview.FrameWidth != w || preview.Rows*preview.FrameHeight != h || len(preview.TimestampsMs) != 24 {
+			if preview.Width != 0 || preview.Height != 0 || preview.FrameWidth != 160 || preview.FrameHeight != 90 || preview.Cols*preview.FrameWidth != w || preview.Rows*preview.FrameHeight != h || len(preview.TimestampsMs) != 12 {
 				t.Fatal("wrong sprite fields")
 			}
 			for i, ms := range preview.TimestampsMs {
-				if ms != int64(i)*500 {
+				if ms != int64(i)*1000 {
 					t.Fatalf("wrong timestamp %d at tile %d", ms, i)
 				}
 			}
@@ -246,14 +247,34 @@ func TestMediaPreviewHTTP(t *testing.T) {
 		t.Fatal("photo has a duration")
 	}
 	for range 2 {
-		if check("thumbnail", video, 320, 180).DurationMs != 12000 || check("filmstrip", video, 960, 360).DurationMs != 12000 {
+		if check("thumbnail", video, 320, 180).DurationMs != 12000 || check("filmstrip", video, 1600, 180).DurationMs != 12000 {
 			t.Fatal("wrong video duration")
 		}
 	}
 	var customized media.Preview
 	x.p.raw("POST", "media/filmstrip", map[string]any{"fileId": video.FileID, "fileVersion": video.Version, "frameWidth": 81, "frameCount": 7}, &customized, 200)
-	if customized.FrameWidth != 81 || len(customized.TimestampsMs) != 7 || customized.Rows != 2 {
+	if customized.FrameWidth != 81 || len(customized.TimestampsMs) != 7 || customized.Rows != 1 || customized.Cols != 7 {
 		t.Fatal("ignored filmstrip options")
+	}
+	for _, tc := range []struct {
+		start, end int64
+		status     int
+	}{
+		{-1, 1000, 400}, {1000, 1000, 400}, {1000, 0, 400},
+		{12000, 30000, 422}, {13000, 30000, 422},
+		{0, 8000, 200}, {4000, 30000, 200},
+	} {
+		req := media.FilmstripRequest{Source: video, StartMs: &tc.start, EndMs: &tc.end}
+		if tc.status != 200 {
+			x.p.raw("POST", "media/filmstrip", req, nil, tc.status)
+			continue
+		}
+		var window media.Preview
+		x.p.raw("POST", "media/filmstrip", req, &window, tc.status)
+		if window.DurationMs != 12000 || len(window.TimestampsMs) != 8 ||
+			window.TimestampsMs[0] != tc.start || window.TimestampsMs[7] != tc.start+7000 {
+			t.Fatalf("wrong filmstrip window for %+v: duration %d, times %v", tc, window.DurationMs, window.TimestampsMs)
+		}
 	}
 	requireWritable(t, filepath.Join(x.share.Path, "movie.mp4"))
 	for _, src := range []media.Source{photo, video} {
@@ -314,7 +335,7 @@ func TestFilmstripHTTPVideoTail(t *testing.T) {
 			x.p.raw("POST", "media/filmstrip", media.FilmstripRequest{Source: src, FrameCount: tc.count}, &strip, 200)
 			count := tc.count
 			if count == 0 {
-				count = 24
+				count = 4
 			}
 			if strip.DurationMs != int64(tc.video*1000) || len(strip.TimestampsMs) != count {
 				t.Fatalf("duration %d ms, timestamps %v", strip.DurationMs, strip.TimestampsMs)
@@ -323,7 +344,7 @@ func TestFilmstripHTTPVideoTail(t *testing.T) {
 			must(t, err)
 			sheet, err := jpeg.Decode(bytes.NewReader(raw))
 			must(t, err)
-			if strip.Cols != 6 || strip.Rows != (count+5)/6 || sheet.Bounds() != image.Rect(0, 0, strip.Cols*160, strip.Rows*90) {
+			if strip.Cols != min(count, 10) || strip.Rows != (count+strip.Cols-1)/strip.Cols || sheet.Bounds() != image.Rect(0, 0, strip.Cols*160, strip.Rows*90) {
 				t.Fatalf("unexpected sprite geometry %v", sheet.Bounds())
 			}
 			for i, ms := range strip.TimestampsMs {
