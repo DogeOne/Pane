@@ -184,6 +184,15 @@
     <string name="lock_controls">锁定屏幕</string>
     <string name="unlock_controls">解除锁定</string>
     <string name="mute">静音</string>
+    <string name="remote_unmute">开启声音</string>
+    <string name="continue_watching">继续观看</string>
+    <string name="minutes_left">剩余 %1$d 分钟</string>
+    <string name="previous_track">上一首</string>
+    <string name="next_track">下一首</string>
+    <string name="sleep_timer">定时关闭</string>
+    <string name="sleep_off">关闭</string>
+    <string name="sleep_minutes">%1$d 分钟</string>
+    <string name="end_of_item">播完当前</string>
     <string name="unmute">取消静音</string>
     <string name="speed_boost">2× 快进中</string>
     <string name="quality_choice">画质，%1$s</string>

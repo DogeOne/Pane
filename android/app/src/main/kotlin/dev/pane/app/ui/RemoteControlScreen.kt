@@ -217,6 +217,10 @@ private enum class DesktopMenu { QUALITY, MONITOR, CLIPBOARD }
             GlyphButton(Glyph.Close, R.string.remote_exit, click = vm::back)
             Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically) {
+                if (session.allowAudio) {
+                    GlyphButton(if (vm.remoteMuted) Glyph.Muted else Glyph.Sound,
+                        if (vm.remoteMuted) R.string.remote_unmute else R.string.mute, click = vm::toggleRemoteMute)
+                }
                 if (session.allowInput) {
                     TextButton(toggleMode) {
                         Text(stringResource(if (trackpad) R.string.remote_trackpad else R.string.remote_touch))

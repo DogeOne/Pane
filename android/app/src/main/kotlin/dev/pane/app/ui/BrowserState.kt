@@ -1,6 +1,18 @@
 package dev.pane.app.ui
 
 import dev.pane.app.api.*
+import dev.pane.app.data.PlaybackProgressEntity
+import dev.pane.app.player.Movie
+
+internal fun Share.canResume(item: PlaybackProgressEntity) = id == item.shareId && browse && stat && preview
+
+// Keep the PC's page order, including natural numeric ordering. Search hits may span folders.
+internal fun LanState.audioQueue(host: String): List<Movie> {
+    if (screen != Screen.FOLDER || query != null || share == null) return emptyList()
+    return entries.filter { it.kind == FileKind.AUDIO }.map {
+        Movie(host, share.id, directory.child(it.name).relativePath, it.version, 0, audioOnly = true)
+    }
+}
 
 internal enum class ViewMode { LIST, GRID }
 internal data class ScrollPosition(val firstVisibleItemIndex: Int = 0, val firstVisibleItemScrollOffset: Int = 0)

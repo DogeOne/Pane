@@ -5,6 +5,7 @@ package dev.pane.app
 import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
 import com.google.gson.JsonObject
@@ -15,6 +16,9 @@ import dev.pane.app.security.DeviceIdentity
 import dev.pane.app.transport.BusinessClient
 import dev.pane.app.transport.DirectClient
 import dev.pane.app.ui.trackLabel
+import dev.pane.app.ui.LanState
+import dev.pane.app.ui.Screen
+import dev.pane.app.ui.audioQueue
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -26,10 +30,12 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import java.net.InetAddress
 import java.time.Duration
+import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -106,6 +112,147 @@ class PlaybackControllerTest {
         unblock.countDown()
         controller.release()
         server.close()
+    }
+
+    @Test fun sidecarSwitchesCancelStaleCuesAndOptionalErrorsStayLocal() {
+        play()
+        val normal = server.dispatcher
+        val outcome = AtomicInteger(200)
+        val calls = AtomicInteger()
+        val blocked = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val result = MockResponse.Builder()
+                return when (request.target) {
+                    "/v1/media/sidecars" -> {
+                        val id = "sub-${calls.incrementAndGet()}"
+                        result.body("""{"sidecars":[{"fileId":"$id","fileVersion":${fileVersion(321).canonical},
+                            "name":"Movie.zh.srt","language":"zh","format":"srt"}]}""").build()
+                    }
+                    "/v1/media/sidecar-vtt" -> {
+                        val fields = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                        if (fields.string("fileId") != "sub-${calls.get()}") return result.code(403).build()
+                        val code = outcome.get()
+                        if (code == 0) {
+                            waiting.incrementAndGet()
+                            blocked.await(15, TimeUnit.SECONDS)
+                        } else if (code != 200) return result.code(code).build()
+                        result.addHeader("Content-Type", "text/vtt; charset=utf-8")
+                            .body("WEBVTT\n\n00:50.000 --> 00:55.000\n外部字幕\n").build()
+                    }
+                    "/v1/media/original-range", "/v1/media/tail-read" -> {
+                        unblock.await(15, TimeUnit.SECONDS)
+                        result.code(503).build()
+                    }
+                    else -> normal.dispatch(request)
+                }
+            }
+        }
+        try {
+            main.idleFor(Duration.ofMillis(110))
+            await { controller.subtitleTracks.size == 4 }
+            val track = controller.subtitleTracks.last()
+            assertEquals("sidecar:sub-1", track.id)
+            assertEquals("Movie.zh.srt", trackLabel(track, Locale.US))
+            controller.selectSubtitleTrack("5")
+            await { waiting.get() == 1 }
+            controller.selectSubtitleTrack(track.id)
+            await { controller.activeSubtitleCues.isNotEmpty() }
+            assertEquals("外部字幕", CaptionIndex(controller.activeSubtitleCues).at(54_321).single().text)
+            controller.selectSubtitleTrack("none")
+            assertTrue(controller.activeSubtitleCues.isEmpty())
+            outcome.set(0)
+            controller.selectSubtitleTrack(track.id)
+            await { waiting.get() == 2 }
+            controller.selectSubtitleTrack("3")
+            await { controller.activeSubtitleCues.singleOrNull()?.text == "Hello" }
+            blocked.countDown()
+            for (code in listOf(403, 404, 409)) {
+                outcome.set(code)
+                controller.selectSubtitleTrack(track.id)
+                await { controller.subtitleUnavailable }
+                assertEquals("none", controller.selectedSubtitleTrackId)
+                assertSame(movie, controller.movie)
+                assertTrue(controller.activeSubtitleCues.isEmpty())
+            }
+            assertTrue(starts.isEmpty())
+        } finally {
+            controller.finish()
+            blocked.countDown()
+            unblock.countDown()
+        }
+    }
+
+    private fun playQueue() {
+        fun entry(name: String, dir: Boolean = false) = Entry(name, fileVersion(), name, dir, Instant.MAX)
+        val folder = LanState(screen = Screen.FOLDER, share = Share("songs", true, true, true), path = "Album",
+            entries = listOf(entry("sub.mp3", true), entry("1.flac"), entry("2.mp3"), entry("3.mp4"), entry("10.ogg")))
+        val queue = folder.audioQueue("pc")
+        assertEquals(listOf("Album/1.flac", "Album/2.mp3", "Album/10.ogg"), queue.map { it.path })
+        assertTrue(folder.copy(query = "song").audioQueue("pc").isEmpty())
+        val progress = ResumeProgress(queue[1], { null }, { null }, { fail("Audio checkpoint") }, { _, _ -> })
+        // Commands arrive before the service debounce. No live extractor or media socket is needed.
+        controller.play(PlaybackRequest(queue[1], 0, progress, { error("Unexpected connect") }, audioQueue = queue) {})
+    }
+
+    @Test fun folderQueueHonorsPreviousNextBoundariesAndEndsWithoutWrapping() {
+        playQueue()
+        assertEquals(1, controller.queueIndex)
+        controller.moveAudio(-1)
+        controller.moveAudio(-1)
+        assertEquals(0, controller.queueIndex)
+        assertEquals("Album/1.flac", controller.movie?.path)
+        controller.moveAudio(1)
+        controller.setTimer(SleepTimer.THIRTY)
+        controller.onPlaybackStateChanged(Player.STATE_ENDED)
+        assertEquals(2, controller.queueIndex)
+        assertEquals("Album/10.ogg", controller.movie?.path)
+        assertEquals(SleepTimer.THIRTY, controller.sleepTimer)
+        controller.moveAudio(1)
+        controller.onPlaybackStateChanged(Player.STATE_ENDED)
+        assertEquals(2, controller.queueIndex)
+        controller.player.refresh()
+        assertFalse(controller.player.playWhenReady)
+    }
+
+    @Test fun endOfItemPausesBeforeAutoAdvanceAndClearsTimer() {
+        playQueue()
+        controller.setTimer(SleepTimer.END_OF_ITEM)
+        controller.onPlaybackStateChanged(Player.STATE_ENDED)
+        controller.player.refresh()
+        assertFalse(controller.player.playWhenReady)
+        assertEquals(1, controller.queueIndex)
+        assertEquals(SleepTimer.OFF, controller.sleepTimer)
+    }
+
+    @Test fun elapsedDeadlineWinsWhenEndedArrivesBeforeScheduledTick() {
+        playQueue()
+        controller.setTimer(SleepTimer.FIFTEEN)
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(15))
+        controller.onPlaybackStateChanged(Player.STATE_ENDED)
+        controller.player.refresh()
+        assertFalse(controller.player.playWhenReady)
+        assertEquals(1, controller.queueIndex)
+        assertEquals(SleepTimer.OFF, controller.sleepTimer)
+    }
+
+    @Test fun timerCountsElapsedTimeAndPausesWithoutClosingMovie() {
+        play()
+        controller.setTimer(SleepTimer.SIXTY)
+        assertEquals(3_600_000L, controller.sleepRemainingMs)
+        controller.setTimer(SleepTimer.OFF)
+        assertEquals(0L, controller.sleepRemainingMs)
+        controller.setTimer(SleepTimer.FIFTEEN)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
+        main.idle()
+        assertEquals(899_000L, controller.sleepRemainingMs)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(899))
+        main.idle()
+        controller.player.refresh()
+        assertFalse(controller.player.playWhenReady)
+        assertSame(movie, controller.movie)
+        assertEquals(SleepTimer.OFF, controller.sleepTimer)
+        assertEquals(0L, controller.sleepRemainingMs)
     }
 
     @Test fun timedRenewalKeepsOldGrantUntilStatAndUsesPlayheadAtHandoff() {

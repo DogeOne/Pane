@@ -266,7 +266,14 @@ internal class DirectClient(
                         path.startsWith("/v1/media/") || path == "/v1/files/download/chunk" -> 32L shl 20
                         else -> 2L shl 20
                     }
-                    val value = response.readJson(limit)
+                    val value = if (path == "/v1/media/sidecar-vtt" && response.code == 200) {
+                        val type = response.body.contentType()
+                        val source = response.body.source()
+                        val maxVtt = 8L shl 20
+                        if (type?.type != "text" || type.subtype != "vtt" || source.request(maxVtt + 1))
+                            throw InvalidResponse("Invalid WebVTT response")
+                        JsonPrimitive(source.readByteArray().decodeToString(throwOnInvalidSequence = true))
+                    } else response.readJson(limit)
                     checkPath(exchange.verified)
                     val received = epoch(response.headers)
                     // An HTTP/2 stream may finish after a newer epoch on another stream.
@@ -314,6 +321,7 @@ internal class DirectClient(
             if (request.url.encodedPath.startsWith("/v1/remote-desktop") && bytes.size <= 64) {
                 val code = bytes.decodeToString().trim()
                 if (code in setOf("remote_control_disabled", "remote_input_disabled", "remote_clipboard_disabled",
+                        "remote_audio_disabled", "audio_attached", "audio_unavailable",
                         "desktop_unavailable", "clipboard_no_text", "ffmpeg_unavailable")) return JsonPrimitive(code)
             }
             null
@@ -369,7 +377,7 @@ internal class DirectClient(
         val deadlineMs = when (path) {
             "/v1/diagnostics" -> if (activeEndpoint != null) 4_000L
                 else if (peer.mode == TransportPathMode.LAN) 2_500L else 8_000L
-            "/v1/shares", "/v1/media/probe" -> 8_000L
+            "/v1/shares", "/v1/media/probe", "/v1/media/sidecars" -> 8_000L
             "/pair/ack", "/pair/recover" -> 15_000L
             "/v1/media/position", "/v1/playback/progress", "/v1/remote-desktop/clipboard" -> 3_000L
             "/v1/remote-desktop/input" -> 2_000L

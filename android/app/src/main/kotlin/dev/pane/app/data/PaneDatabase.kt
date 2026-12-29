@@ -1,6 +1,7 @@
 package dev.pane.app.data
 
 import androidx.room.*
+import kotlinx.coroutines.flow.Flow
 
 enum class HostStatus { PAIRED, REVOKED }
 enum class LedgerState { PENDING, SUCCEEDED, FAILED, UNCERTAIN }
@@ -74,6 +75,10 @@ internal interface StateDao {
     @Upsert fun save(value: PlaybackProgressEntity)
     @Query("SELECT * FROM PlaybackProgressEntity WHERE hostId=:host AND shareId=:share AND relativePath=:path")
     fun progress(host: String, share: String, path: String): PlaybackProgressEntity?
+    @Query("SELECT * FROM PlaybackProgressEntity WHERE hostId=:host AND durationMs > 0 " +
+        "AND positionMs >= 10000 AND positionMs < durationMs - 30000 ORDER BY updatedAtUtc DESC LIMIT :limit")
+    fun continueWatching(host: String, limit: Int): Flow<List<PlaybackProgressEntity>>
+    @Delete fun removeProgress(value: PlaybackProgressEntity)
     @Query("DELETE FROM PlaybackProgressEntity WHERE hostId=:host AND (:share IS NULL OR shareId=:share)")
     fun removeProgress(host: String, share: String?)
     @Upsert fun save(value: SyncCursorEntity)

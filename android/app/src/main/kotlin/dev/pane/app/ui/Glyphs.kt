@@ -55,6 +55,7 @@ internal enum class Glyph(path: String, solid: Boolean = false) {
     Next("M9 5 L16 12 L9 19"),
     Play("M6 4 Q6 2 8 3 L21 11 Q22 12 21 13 L8 21 Q6 22 6 20 Z", true),
     Pause("M5 4 H10 V20 H5 Z M14 4 H19 V20 H14 Z", true),
+    Timer("M21 13 A9 9 0 1 1 3 13 A9 9 0 1 1 21 13 M12 8 V13 L15 15 M10 1 H14"),
     Rotate("M4 7 V2 M4 7 H9 M4 7 A9 9 0 0 1 21 11 M20 17 V22 M20 17 H15 M20 17 A9 9 0 0 1 3 13"),
     Pip("M3 4 H21 V20 H3 Z M12 11 H18 V17 H12 Z"),
     Lock("M5 10 H19 V21 H5 Z M8 10 V7 A4 4 0 0 1 16 7 V10 M12 15 V17"),

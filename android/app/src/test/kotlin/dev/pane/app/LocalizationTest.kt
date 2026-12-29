@@ -37,7 +37,7 @@ class LocalizationTest {
             R.string.request_failed -> UiMessage(id, 503).resolve(context)
             R.string.last_sync -> context.getString(id, context.getString(R.string.never_synced))
             R.string.nearby_pc -> context.getString(id, 1, "abcd12")
-            R.string.brightness -> context.getString(id, 75)
+            R.string.brightness, R.string.sleep_minutes, R.string.minutes_left -> context.getString(id, 75)
             R.string.volume -> context.getString(id, 3, 10)
             R.string.trash_details -> context.getString(id, "10 MB", "12/28")
             R.string.hashing, R.string.committing, R.string.verifying -> context.getString(id, "2 MB")

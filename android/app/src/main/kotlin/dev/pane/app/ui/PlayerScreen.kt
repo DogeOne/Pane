@@ -52,9 +52,9 @@ import dev.pane.app.data.PlayerPreferences
 import dev.pane.app.data.ScrubberMode
 import dev.pane.app.player.Movie
 import dev.pane.app.player.PlaybackController
+import dev.pane.app.player.SleepTimer
 import dev.pane.app.player.SubtitleCue
 import dev.pane.app.player.CaptionIndex
-import dev.pane.app.player.UnifiedTimelinePlayer
 import dev.pane.app.data.CaptionSize
 import dev.pane.app.data.Framing
 import android.util.Rational
@@ -66,7 +66,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-private enum class Menu { QUALITY, SPEED, AUDIO, SUBTITLES, FRAMING }
+private enum class Menu { QUALITY, SPEED, AUDIO, SUBTITLES, FRAMING, SLEEP }
 
 internal fun resizeMode(framing: Framing, pip: Boolean) = when (if (pip) Framing.FIT else framing) {
     Framing.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -94,7 +94,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
 ) {
     val player = controller.player
     val movie = controller.movie ?: return
-    if (movie.audioOnly) return AudioPlayer(movie, player, vm::back)
+    if (movie.audioOnly) return key(movie) { AudioPlayer(movie, controller, vm::back) }
     val duration = movie.duration
     val preferences = remember(activity) { PlayerPreferences(activity) }
     var framing by remember(preferences) { mutableStateOf(preferences.framing) }
@@ -334,10 +334,12 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
                     .padding(16.dp, 14.dp, 16.dp, 8.dp)) {
                     val width = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp() / fontScale }
-                    val hasTracks = movie.audioTracks.isNotEmpty() || movie.subtitleTracks.isNotEmpty()
+                    val hasTracks = movie.audioTracks.isNotEmpty() || controller.subtitleTracks.isNotEmpty()
                     val inline = width >= 580.dp
                     val open: (Menu?) -> Unit = { menu = it; show() }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        TimerChoice(controller, duration - position, menu == Menu.SLEEP, open)
                         val modes = listOf(stringResource(R.string.frame_fit), stringResource(R.string.frame_zoom),
                             stringResource(R.string.frame_fill))
                         Choice(modes[framing.ordinal], modes, R.string.frame_choice, menu == Menu.FRAMING,
@@ -388,7 +390,41 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
     }
 }
 
-@Composable private fun AudioPlayer(movie: Movie, player: UnifiedTimelinePlayer, back: () -> Unit) {
+@Composable private fun TimerChoice(controller: PlaybackController, itemRemaining: Long, expanded: Boolean,
+                                    open: (Menu?) -> Unit) {
+    val timer = controller.sleepTimer
+    val title = stringResource(R.string.sleep_timer)
+    Box {
+        Surface({ open(Menu.SLEEP) }, color = Color.White.copy(.19f), shape = CircleShape) {
+            Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Icon(Glyph.Timer.image, title, Modifier.size(18.dp), tint = Color.White)
+                if (timer != SleepTimer.OFF) {
+                    val remaining = if (timer == SleepTimer.END_OF_ITEM) itemRemaining else controller.sleepRemainingMs
+                    val label = if (remaining <= 0) stringResource(R.string.end_of_item)
+                        else stamp(remaining + 999).removePrefix("0:")
+                    Text(label, style = MaterialTheme.typography.labelMedium, color = Color.White, maxLines = 1)
+                }
+            }
+        }
+        DropdownMenu(expanded, { open(null) }) {
+            Text(title, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.titleSmall)
+            SleepTimer.entries.forEach { value ->
+                val label = when (value) {
+                    SleepTimer.OFF -> stringResource(R.string.sleep_off)
+                    SleepTimer.END_OF_ITEM -> stringResource(R.string.end_of_item)
+                    else -> stringResource(R.string.sleep_minutes, value.minutes)
+                }
+                DropdownMenuItem(text = { Text(label) }, trailingIcon = {
+                    if (timer == value) Icon(Glyph.Check.image, null)
+                }, onClick = { open(null); controller.setTimer(value) })
+            }
+        }
+    }
+}
+
+@Composable private fun AudioPlayer(movie: Movie, controller: PlaybackController, back: () -> Unit) {
+    val player = controller.player
     var position by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     var playing by remember { mutableStateOf(false) }
@@ -396,7 +432,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
     var buffering by remember { mutableStateOf(true) }
     var seek by remember { mutableStateOf<Long?>(null) }
     var speed by remember { mutableFloatStateOf(player.playbackParameters.speed) }
-    var menu by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf<Menu?>(null) }
     LaunchedEffect(player) {
         while (true) {
             position = player.currentPosition.coerceAtLeast(0)
@@ -415,15 +451,27 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     GlyphButton(Glyph.Back, R.string.back, click = back)
-                    Text(stringResource(R.string.audio_player), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(R.string.audio_player), Modifier.weight(1f), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                    TimerChoice(controller, duration - position, menu == Menu.SLEEP) { menu = it }
                     MuteButton(player, muted) { muted = it }
-                    Choice(speedLabel(speed), speeds.map(::speedLabel), R.string.speed_choice, menu,
-                        { menu = it }) { player.setPlaybackSpeed(speeds[it]) }
+                    Choice(speedLabel(speed), speeds.map(::speedLabel), R.string.speed_choice, menu == Menu.SPEED,
+                        { menu = if (it) Menu.SPEED else null }) { player.setPlaybackSpeed(speeds[it]) }
                 }
                 FileTypeIcon(FileKind.AUDIO, Modifier.widthIn(max = 280.dp).fillMaxWidth(.75f).aspectRatio(1f))
                 Row(Modifier.fillMaxWidth()) {
                     Text(movie.path.substringAfterLast('/'), Modifier.weight(1f).basicMarquee(), maxLines = 1,
                         textAlign = TextAlign.Center, style = MaterialTheme.typography.headlineSmall)
+                }
+                if (controller.queueIndex >= 0) {
+                    val index = controller.queueIndex
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        GlyphButton(Glyph.Previous, R.string.previous_track, enabled = index > 0) { controller.moveAudio(-1) }
+                        Text("${index + 1} / ${controller.queueSize}", style = MaterialTheme.typography.labelLarge)
+                        GlyphButton(Glyph.Next, R.string.next_track, enabled = index + 1 < controller.queueSize) {
+                            controller.moveAudio(1)
+                        }
+                    }
                 }
                 Column {
                     if (duration > 0) Slider((seek ?: position).toFloat(), { seek = it.toLong() },
@@ -485,6 +533,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
 }
 
 internal fun trackLabel(track: Track, locale: Locale): String {
+    track.sidecar?.let { return it.name }
     val codec = when (track.codec) {
         "hdmv_pgs_subtitle" -> "PGS"
         "dvd_subtitle" -> "DVD"
@@ -536,9 +585,9 @@ internal fun trackLabel(track: Track, locale: Locale): String {
         tracksChoice(Menu.AUDIO, movie.audioTracks, R.string.audio_choice, R.string.audio_default,
             controller.selectedAudioTrackId, controller::selectAudioTrack)
     }
-    if (movie.subtitleTracks.isNotEmpty()) {
+    if (controller.subtitleTracks.isNotEmpty()) {
         if (movie.audioTracks.isNotEmpty()) Spacer(Modifier.width(6.dp))
-        tracksChoice(Menu.SUBTITLES, movie.subtitleTracks, R.string.subtitle_choice, R.string.subtitle_off,
+        tracksChoice(Menu.SUBTITLES, controller.subtitleTracks, R.string.subtitle_choice, R.string.subtitle_off,
             controller.selectedSubtitleTrackId, controller::selectSubtitleTrack)
     }
 }

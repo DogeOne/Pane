@@ -7,6 +7,7 @@ import dev.pane.app.api.RemoteQuality
 import dev.pane.app.auth.AuthGate
 import dev.pane.app.auth.OperationAuthToken
 import dev.pane.app.transport.HostKeyChangedException
+import dev.pane.app.transport.MediaCall
 import dev.pane.app.transport.withCall
 import kotlinx.coroutines.*
 import java.io.Closeable
@@ -44,8 +45,14 @@ private class RemoteDisplay(private val factory: () -> RemoteFrameSink) : Closea
 }
 
 /** One biometric grant, one session. All state and callbacks are confined to the main dispatcher.
- * Child failures cancel the other calls, including a stream blocked in an HTTP/2 read. */
-internal class RemoteController(private val client: PaneLanApi) {
+ * Optional audio may end independently of the display and input streams. */
+internal class RemoteController(
+    private val client: PaneLanApi,
+    private val audioFactory: (() -> Unit) -> RemoteAudioSink
+) {
+    private var audio: RemoteAudioSink? = null
+    private var muted = false
+    @Volatile private var audioCall: MediaCall? = null
     private var input: RemoteInputBatcher? = null
     private lateinit var scope: CoroutineScope
     private lateinit var session: RemoteControlSession
@@ -58,7 +65,7 @@ internal class RemoteController(private val client: PaneLanApi) {
 
     suspend fun run(
         monitor: Int, quality: RemoteQuality, gate: AuthGate, token: OperationAuthToken,
-        displayId: String?, holdLeaseSupported: Boolean,
+        displayId: String?, holdLeaseSupported: Boolean, enableAudio: Boolean,
         onSession: (RemoteControlSession) -> Unit, failed: suspend (Exception) -> Unit
     ) {
         var created: RemoteControlSession? = null
@@ -67,11 +74,12 @@ internal class RemoteController(private val client: PaneLanApi) {
                 scope = this
                 session = withCall { call ->
                     // Keep the ID even when cancellation wins the dispatch back to Main.
-                    client.startRemoteControl(monitor, quality, gate, token, call, displayId, holdLeaseSupported)
+                    client.startRemoteControl(monitor, quality, gate, token, call, displayId, holdLeaseSupported, enableAudio)
                         .also { created = it }
                 }
                 if (session.allowInput) input = RemoteInputBatcher()
                 onSession(session)
+                if (session.allowAudio) launch { receiveAudio(onSession) }
                 try {
                     input?.sendBatches(session.holdLeaseMs) { events ->
                         withCall { call ->
@@ -104,6 +112,42 @@ internal class RemoteController(private val client: PaneLanApi) {
                 }
             }
         }
+    }
+
+    private suspend fun receiveAudio(onSession: (RemoteControlSession) -> Unit) {
+        val id = session.sessionId
+        try {
+            val sink = audioFactory { audioCall?.cancel() }
+            audio = sink
+            if (muted) sink.setMuted(true)
+            withCall { call ->
+                audioCall = call
+                client.streamRemoteAudio(id, call) { frame ->
+                    if (frame.flags != FLAG_AUDIO_HEARTBEAT) sink.submit(frame)
+                }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException || e is HostKeyChangedException || e is LanFailure && e.status == 401) throw e
+            // Audio denials, unsupported hosts, corrupt streams and codec errors are local to audio.
+        } finally {
+            audioCall = null
+            closeAudio()
+        }
+        currentCoroutineContext().ensureActive()
+        session = session.copy(allowAudio = false)
+        onSession(session)
+    }
+
+    fun setMuted(muted: Boolean) {
+        this.muted = muted
+        try { audio?.setMuted(muted) } catch (_: Exception) { audioCall?.cancel() }
+    }
+
+    fun closeAudio() {
+        audioCall?.cancel()
+        val sink = audio ?: return
+        audio = null
+        runCatching { sink.close() }
     }
 
     fun display(factory: () -> RemoteFrameSink): Closeable {
