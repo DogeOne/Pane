@@ -44,10 +44,11 @@ UPDATE operations SET state='uncertain' WHERE state='pending';
 `
 
 type Ledger struct {
-	db        *sql.DB
-	closeDB   func() error
-	now       func() time.Time
-	lifecycle sync.RWMutex
+	db           *sql.DB
+	closeDB      func() error
+	now          func() time.Time
+	lifecycle    sync.RWMutex
+	legacyExpiry bool
 }
 
 func Open(path string) (*Ledger, error) {
@@ -55,12 +56,129 @@ func Open(path string) (*Ledger, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err = db.Exec(schema); err != nil {
+	legacyExpiry, err := migrate(db)
+	if err != nil {
 		closeDB()
 		return nil, err
 	}
-	return &Ledger{db: db, closeDB: sync.OnceValue(closeDB), now: time.Now}, nil
+	return &Ledger{db: db, legacyExpiry: legacyExpiry, closeDB: sync.OnceValue(closeDB), now: time.Now}, nil
 }
+
+var ErrCapacity = errors.New("device ledger capacity reached")
+
+const maxDeviceKeys = 100000
+
+// Round up so compaction cannot erase a live receipt. Milliseconds cover even
+// the largest wire TTL without overflowing int64 or time.Duration.
+func expiryMillis(t time.Time) int64 {
+	ms := t.UnixMilli()
+	if t.Nanosecond()%1_000_000 != 0 {
+		ms++
+	}
+	return ms
+}
+
+func migrate(db *sql.DB) (bool, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(schema); err != nil {
+		return false, err
+	}
+	var indexed, legacy bool
+	if err = tx.QueryRow(`SELECT max(name='expires_at_unix_ms'),max(name='expires_at') FROM pragma_table_info('operations')`).Scan(&indexed, &legacy); err != nil {
+		return false, err
+	}
+	if !indexed {
+		if _, err = tx.Exec("ALTER TABLE operations ADD COLUMN expires_at_unix_ms INTEGER"); err != nil {
+			return false, err
+		}
+		if err = backfillExpiry(tx, legacy); err != nil {
+			return false, err
+		}
+	}
+	_, err = tx.Exec(`
+        CREATE INDEX IF NOT EXISTS operations_expiry ON operations(expires_at_unix_ms)
+          WHERE state IN ('succeeded','failed');
+        CREATE TABLE IF NOT EXISTS device_usage (device_id TEXT PRIMARY KEY, keys_used INTEGER NOT NULL) STRICT;
+        CREATE TRIGGER IF NOT EXISTS compact_receipts AFTER UPDATE OF state ON operations
+        WHEN NEW.state='expired' BEGIN
+          DELETE FROM scoped_results WHERE device_id=NEW.device_id AND idempotency_key=NEW.idempotency_key;
+          DELETE FROM receipt_scopes WHERE device_id=NEW.device_id AND idempotency_key=NEW.idempotency_key;
+          DELETE FROM agent_receipts WHERE device_id=NEW.device_id AND idempotency_key=NEW.idempotency_key;
+        END;
+    `)
+	if err != nil {
+		return false, err
+	}
+	if !indexed {
+		if _, err = tx.Exec(`INSERT INTO device_usage SELECT device_id,count(*) FROM operations GROUP BY device_id;
+            UPDATE operations SET state='expired',binding=x'' WHERE state='expired';`); err != nil {
+			return false, err
+		}
+	}
+	return legacy, tx.Commit()
+}
+
+// Original databases stored issuedAt and ttlSeconds in the canonical binding.
+// Also accept schemas with a separate RFC3339 deadline. Fail closed on damage.
+func backfillExpiry(tx *sql.Tx, legacy bool) error {
+	source := "binding"
+	if legacy {
+		source = "expires_at"
+	}
+	rows, err := tx.Query("SELECT rowid," + source + " FROM operations WHERE state!='expired' ORDER BY rowid")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return err
+		}
+		var deadline time.Time
+		if legacy {
+			deadline, err = time.Parse(time.RFC3339Nano, string(raw))
+			if err != nil {
+				return err
+			}
+		} else {
+			b, err := crypto.DecodeWire[Binding](raw)
+			if err != nil || b.Validate() != nil {
+				return crypto.ErrWire
+			}
+			deadline = b.expiry()
+		}
+		if _, err = tx.Exec("UPDATE operations SET expires_at_unix_ms=? WHERE rowid=?", expiryMillis(deadline), id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// CompactExpired retains the primary key and every approval claim forever.
+// The trigger clears dependent payloads in the same atomic write. Freed SQLite
+// pages are reusable without blocking the daemon on a whole-database VACUUM.
+func (l *Ledger) CompactExpired(now time.Time, batch int) (int, error) {
+	if batch <= 0 {
+		return 0, nil
+	}
+	l.lifecycle.RLock()
+	defer l.lifecycle.RUnlock()
+	result, err := l.db.Exec(`UPDATE operations SET state='expired',binding=x'',expires_at_unix_ms=NULL
+        WHERE rowid IN (SELECT rowid FROM operations WHERE state IN ('succeeded','failed')
+        AND expires_at_unix_ms<=? ORDER BY expires_at_unix_ms LIMIT ?)`, now.UnixMilli(), min(batch, 1024))
+	if err != nil {
+		return 0, err
+	}
+	n, err := result.RowsAffected()
+	return int(n), err
+}
+
 func (l *Ledger) Close() error {
 	l.lifecycle.Lock()
 	defer l.lifecycle.Unlock()
@@ -240,7 +358,7 @@ func (l *Ledger) execute(ctx context.Context, device string, b Binding, body Bod
 // Retire an unsent reservation and release its claim in one transaction.
 // Once effect has been called no code path may release a claim this way.
 func settleUnsent(tx *sql.Tx, q Lookup, state State) error {
-	result, err := tx.Exec("UPDATE operations SET state=? WHERE device_id=? AND idempotency_key=? AND state='pending'", state, q.DeviceID, q.IdempotencyKey)
+	result, err := tx.Exec("UPDATE operations SET state=?, binding=CASE WHEN ?='expired' THEN x'' ELSE binding END WHERE device_id=? AND idempotency_key=? AND state='pending'", state, state, q.DeviceID, q.IdempotencyKey)
 	if err != nil {
 		return err
 	}
@@ -356,7 +474,31 @@ func (l *Ledger) reserve(ctx context.Context, b Binding, scope []byte, authority
 	if b.expired(now) {
 		state = "expired"
 	} // tombstone even on first sight
-	if _, err = tx.ExecContext(ctx, "INSERT INTO operations VALUES(?,?,?,?)", q.DeviceID, q.IdempotencyKey, raw, state); err != nil {
+	// Charge only a new reservation, in the same transaction. Existing keys
+	// remain replayable even when a device reaches the lifetime limit.
+	usage, err := tx.ExecContext(ctx, `INSERT INTO device_usage VALUES(?,1) ON CONFLICT(device_id)
+        DO UPDATE SET keys_used=keys_used+1 WHERE keys_used<?`, q.DeviceID, maxDeviceKeys)
+	if err != nil {
+		return Record{}, false, err
+	}
+	if n, err := usage.RowsAffected(); err != nil || n != 1 {
+		if err != nil {
+			return Record{}, false, err
+		}
+		return Record{}, false, ErrCapacity
+	}
+	if state == "expired" {
+		raw = []byte{}
+	}
+	columns := "device_id,idempotency_key,binding,state,expires_at_unix_ms"
+	values := "?,?,?,?,?"
+	args := []any{q.DeviceID, q.IdempotencyKey, raw, state, expiryMillis(b.expiry())}
+	if l.legacyExpiry {
+		columns += ",expires_at"
+		values += ",?"
+		args = append(args, b.expiry().UTC().Format(time.RFC3339Nano))
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO operations ("+columns+") VALUES("+values+")", args...); err != nil {
 		return Record{}, false, err
 	}
 	if state == "expired" {

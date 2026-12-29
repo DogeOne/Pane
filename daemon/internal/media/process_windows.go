@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -25,10 +26,38 @@ func (e *Engine) FFmpegAvailable() bool {
 }
 
 func (e *Engine) executable(program string) string {
+	e.toolsMu.RLock()
+	defer e.toolsMu.RUnlock()
 	if e.config.FFmpegDir != "" {
 		return filepath.Join(e.config.FFmpegDir, program+".exe")
 	}
 	return program
+}
+
+// ToolIdentity changes when a configured executable is replaced. Keep these
+// local paths out of wire responses and peer-facing errors.
+func (e *Engine) ToolIdentity(program string) (string, error) {
+	path, err := exec.LookPath(e.executable(program))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s:%d:%d", path, info.Size(), info.ModTime().UnixNano()), nil
+}
+
+// ToolVersion uses the same executable and process job as playback.
+func (e *Engine) ToolVersion(ctx context.Context, program string) error {
+	var out []byte
+	if err := e.run(ctx, program, []string{"-version"}, collect(&out, 64<<10)); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(string(out), program+" version ") {
+		return ErrTool
+	}
+	return nil
 }
 
 // RunFFmpeg shares playback's suspended job launch and cancellation handling.

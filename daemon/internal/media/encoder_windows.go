@@ -13,6 +13,22 @@ type Encoder struct {
 
 type Encoders struct{ H264, HEVC Encoder }
 
+// RefreshTools invalidates the playback probe without restarting active jobs.
+// Only the desktop can pass a new automatically discovered directory.
+func (e *Engine) RefreshTools(ctx context.Context, discovered *string) {
+	select {
+	case e.probing <- struct{}{}:
+		if discovered != nil {
+			e.toolsMu.Lock()
+			e.config.FFmpegDir = *discovered
+			e.toolsMu.Unlock()
+		}
+		e.hardware = nil
+		<-e.probing
+	case <-ctx.Done():
+	}
+}
+
 // ProbeEncoders reports a build's declarations separately from actual encoding
 // with the installed GPU and driver. Cache only a completed, uncancelled run.
 func (e *Engine) ProbeEncoders(ctx context.Context) (Encoders, error) {

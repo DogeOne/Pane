@@ -24,7 +24,7 @@ func TestCaptureFallback(t *testing.T) {
 		return consume(bytes.NewReader(bytes.Join([][]byte{nal(7, 1), nal(8, 1), nal(5, 0x80)}, nil)))
 	}
 	var selected string
-	err := captureWith(t.Context(), spec, []string{"h264_nvenc", "libx264"}, run, func(enc string, _ Frame) error { selected = enc; return nil })
+	err := new(WindowsCapture).captureWith(t.Context(), spec, "tool", candidates(spec, []string{"h264_nvenc"}, []string{"ddagrab", "hwdownload"}), time.Now().Add(startupBudget), run, func(enc string, _ Frame) error { selected = enc; return nil })
 	if err != nil || len(commands) != 4 || selected != "libx264" {
 		t.Fatal(commands, err)
 	}
@@ -59,7 +59,7 @@ func TestCaptureWithoutAdapter0Output(t *testing.T) {
 		return consume(bytes.NewReader(bytes.Join([][]byte{nal(7, 1), nal(8, 1), nal(5, 0x80)}, nil)))
 	}
 	var selected string
-	err := captureWith(t.Context(), spec, []string{"h264_nvenc", "libx264"}, run, func(enc string, _ Frame) error { selected = enc; return nil })
+	err := new(WindowsCapture).captureWith(t.Context(), spec, "tool", candidates(spec, []string{"h264_nvenc"}, []string{"ddagrab", "hwdownload"}), time.Now().Add(startupBudget), run, func(enc string, _ Frame) error { selected = enc; return nil })
 	if err != nil || calls != 2 || selected != "libx264" {
 		t.Fatal(calls, selected, err)
 	}
@@ -149,4 +149,157 @@ func TestCancelSyntheticCapture(t *testing.T) {
 		t.Fatalf("synthetic capture shutdown %v, %v", time.Since(stopped), err)
 	}
 	t.Logf("FFmpeg exited %v after cancellation", time.Since(stopped))
+}
+
+func TestRemoteCandidates(t *testing.T) {
+	s := CaptureSpec{Monitor: Monitor{hasDXGI: true, dxgiIdx: 2, Width: 1920, Height: 1080}, Width: 1280, Height: 720, FPS: 30, BitrateKbps: 4000}
+	filters := []string{"scale_d3d11", "ddagrab", "hwdownload"}
+	got := candidates(s, []string{"h264_amf", "h264_qsv", "h264_nvenc"}, filters)
+	var want []candidate
+	for _, enc := range []string{"h264_nvenc", "h264_qsv", "h264_amf", "libx264"} {
+		if enc != "libx264" {
+			want = append(want, candidate{enc, gpuScale})
+		}
+		want = append(want, candidate{enc, readback}, candidate{enc, gdi})
+	}
+	if !slices.Equal(got, want) {
+		t.Fatal(got)
+	}
+	for _, c := range got {
+		cmd := strings.Join(append(c.sourceArgs(s), encoderArgs(s, c.encoder)...), " ")
+		if c.source == gpuScale && (!strings.Contains(cmd, "ddagrab=output_idx=2:framerate=30:draw_mouse=1,scale_d3d11=1280:720:format=nv12") || (strings.Contains(cmd, "hwdownload") != (c.encoder == "h264_qsv"))) {
+			t.Fatal(cmd)
+		}
+		if c.encoder == "h264_qsv" && !strings.Contains(cmd, "-async_depth 1 -pix_fmt nv12") {
+			t.Fatal(cmd)
+		}
+		if c.encoder == "h264_amf" && (!strings.Contains(cmd, "-usage ultralowlatency") || !strings.Contains(cmd, "constrained_baseline")) {
+			t.Fatal(cmd)
+		}
+	}
+	if got := candidates(s, encoderOrder, filters[1:]); len(got) != 8 || got[0].source != readback {
+		t.Fatal(got)
+	}
+	if got := candidates(s, encoderOrder, nil); len(got) != 4 || got[0].source != gdi {
+		t.Fatal(got)
+	}
+	s.Width, s.Height = 1920, 1080
+	first := candidates(s, encoderOrder, filters[1:])[0]
+	if first.source != direct || strings.Contains(strings.Join(first.sourceArgs(s), " "), "hwdownload") {
+		t.Fatal(first)
+	}
+}
+
+func TestCaptureFirstPictureDeadlineAndCancellation(t *testing.T) {
+	spec := CaptureSpec{Width: 1280, Height: 720, FPS: 30, BitrateKbps: 4000}
+	idr := bytes.Join([][]byte{nal(7, 1), nal(8, 1), nal(5, 0x80)}, nil)
+	options := func() []candidate { return candidates(spec, encoderOrder, nil) }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var commands []string
+	run := func(attempt context.Context, args []string, consume func(io.Reader) error) error {
+		enc := args[slices.Index(args, "-c:v")+1]
+		commands = append(commands, enc)
+		switch enc {
+		case "h264_nvenc":
+			<-attempt.Done()
+			return attempt.Err()
+		case "h264_qsv":
+			return consume(bytes.NewReader(nal(5, 0x80))) // missing SPS/PPS
+		case "h264_amf":
+			return consume(bytes.NewReader(nal(1, 0x80))) // non-IDR
+		}
+		return consume(bytes.NewReader(idr))
+	}
+	c := new(WindowsCapture)
+	var sent int
+	emit := func(enc string, f Frame) error {
+		sent++
+		if enc != "libx264" || f.Flags&FlagKeyframe == 0 {
+			t.Fatal(enc, f)
+		}
+		return nil
+	}
+	if err := c.captureWith(ctx, spec, "tool", options(), time.Now().Add(500*time.Millisecond), run, emit); err != nil || sent != 1 || strings.Join(commands, ",") != "h264_nvenc,h264_qsv,h264_amf,libx264" {
+		t.Fatal(err, commands, sent)
+	}
+	commands = nil
+	timer := time.AfterFunc(50*time.Millisecond, cancel)
+	defer timer.Stop()
+	if err := c.captureWith(ctx, spec, "tool", options(), time.Now().Add(startupBudget), run, emit); err != context.Canceled || len(commands) != 1 || sent != 1 {
+		t.Fatal(err, commands, sent)
+	}
+}
+
+func TestVerifiedCaptureCacheAndStreamFailure(t *testing.T) {
+	spec := CaptureSpec{Width: 1280, Height: 720, FPS: 30, BitrateKbps: 4000}
+	c := new(WindowsCapture)
+	var calls []string
+	fail := false
+	run := func(ctx context.Context, args []string, consume func(io.Reader) error) error {
+		enc := args[slices.Index(args, "-c:v")+1]
+		calls = append(calls, enc)
+		if enc == "h264_nvenc" {
+			return media.ErrTool
+		}
+		if err := consume(bytes.NewReader(bytes.Join([][]byte{nal(7, 1), nal(8, 1), nal(5, 0x80)}, nil))); err != nil {
+			return err
+		}
+		if fail {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+	check := func(tool, want string, wantErr error) {
+		t.Helper()
+		calls = nil
+		err := c.captureWith(t.Context(), spec, tool, candidates(spec, encoderOrder, nil), time.Now().Add(startupBudget), run, func(string, Frame) error { return nil })
+		if err != wantErr || strings.Join(calls, ",") != want {
+			t.Fatal(err, calls)
+		}
+	}
+	check("A", "h264_nvenc,h264_qsv", nil)
+	check("A", "h264_qsv", nil)
+	check("B", "h264_nvenc,h264_qsv", nil)
+	check("A", "h264_qsv", nil)
+	spec.Monitor.dxgiIdx++
+	check("B", "h264_nvenc,h264_qsv", nil)
+	spec.Monitor.dxgiIdx--
+	fail = true
+	check("B", "h264_qsv", io.ErrUnexpectedEOF)
+	fail = false
+	check("B", "h264_nvenc,h264_qsv", nil)
+}
+
+func TestCaptureTriesDirectThenReadbackThenGDI(t *testing.T) {
+	spec := CaptureSpec{Monitor: Monitor{hasDXGI: true, Width: 1280, Height: 720}, Width: 1280, Height: 720, FPS: 30, BitrateKbps: 4000}
+	options := candidates(spec, []string{"h264_nvenc"}, []string{"ddagrab", "hwdownload"})
+	var calls int
+	run := func(ctx context.Context, args []string, consume func(io.Reader) error) error {
+		calls++
+		cmd := strings.Join(args, " ")
+		switch calls {
+		case 1:
+			if !strings.Contains(cmd, "ddagrab") || strings.Contains(cmd, "hwdownload") {
+				t.Fatal(cmd)
+			}
+		case 2:
+			if !strings.Contains(cmd, "hwdownload,format=bgra,scale=") {
+				t.Fatal(cmd)
+			}
+		case 3:
+			if !strings.Contains(cmd, "-f gdigrab") {
+				t.Fatal(cmd)
+			}
+			return consume(bytes.NewReader(bytes.Join([][]byte{nal(7, 1), nal(8, 1), nal(5, 0x80)}, nil)))
+		default:
+			t.Fatal(cmd)
+		}
+		return media.ErrTool
+	}
+	var encoder string
+	err := new(WindowsCapture).captureWith(t.Context(), spec, "tool", options, time.Now().Add(startupBudget), run, func(enc string, _ Frame) error { encoder = enc; return nil })
+	if err != nil || calls != 3 || encoder != "h264_nvenc" {
+		t.Fatal(err, calls, encoder)
+	}
 }

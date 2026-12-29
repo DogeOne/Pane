@@ -63,24 +63,33 @@
     <article>
       <h2><svg><use href="#wireless"/></svg><span data-t="network"></span></h2>
       <dl>
+        <dt data-t="serviceAddress"></dt><dd class="mono" id="businessAddress"></dd>
         <dt data-t="lan"></dt><dd id="ips" class="mono"></dd>
         <dt data-t="ports"></dt><dd id="ports"></dd>
         <dt>mDNS</dt><dd id="mdns"></dd>
         <dt>NetGuard</dt><dd id="netguard"></dd>
         <dt data-t="connections"></dt><dd id="connections"></dd>
       </dl>
+      <button id="copyBusiness" class="link" disabled><svg><use href="#copy"/></svg><span data-t="copyBusiness"></span></button>
     </article>
     <article>
       <h2><svg><use href="#monitor"/></svg><span data-t="host"></span></h2>
       <dl>
         <dt data-t="desktop"></dt><dd id="desktop"></dd>
         <dt>PowerGuard</dt><dd id="leases"></dd>
-        <dt>FFmpeg</dt><dd id="ffmpeg"></dd>
-        <dt>NVENC</dt><dd id="nvenc"></dd>
         <dt>Sunshine</dt><dd id="sunshineRunning"></dd>
       </dl>
     </article>
   </div>
+  <article class="media">
+    <div class="row"><h2 data-t="mediaTools"></h2><button id="recheck" data-t="recheck" disabled></button></div>
+    <dl aria-live="polite">
+      <dt>FFmpeg</dt><dd id="ffmpeg"></dd>
+      <dt>FFprobe</dt><dd id="ffprobe"></dd>
+      <dt data-t="encoders"></dt><dd id="encoders"></dd>
+    </dl>
+    <p id="mediaHelp" hidden></p>
+  </article>
   <article class="general">
     <h2 data-t="general"></h2>
     <label class="row setting-toggle"><span data-t="autostart"></span><input type="checkbox" role="switch" id="autostart" aria-describedby="autostartHelp" disabled></label>

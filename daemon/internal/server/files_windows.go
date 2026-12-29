@@ -71,6 +71,40 @@ func browseOrder(raw string) (files.BrowseOrder, error) {
 	return order, nil
 }
 
+// Call with the policy read lock held to keep unpairing serialized.
+func (c *client) pairedDevice(ctx context.Context) bool {
+	peer, ok := mtls.Peer(ctx)
+	if !ok || !peer.MutualVerification || peer.DeviceID != c.device {
+		return false
+	}
+	device, err := c.server.db.Peer(c.device)
+	return err == nil && device.Fingerprint == peer.PeerCertificateKeyFingerprint
+}
+
+func (c *client) resolveSearchHit(ctx context.Context, raw []byte) (transfer.SharePath, error) {
+	q, err := crypto.DecodeWire[files.ResolveRequest](raw)
+	if err != nil {
+		return transfer.SharePath{}, err
+	}
+	s := c.server
+	s.policy.RLock()
+	defer s.policy.RUnlock()
+	if !c.pairedDevice(ctx) {
+		return transfer.SharePath{}, files.AccessDenied
+	}
+	s.trash.RLock()
+	defer s.trash.RUnlock()
+	trash, err := s.db.TrashPaths()
+	if err != nil {
+		return transfer.SharePath{}, err
+	}
+	rel, err := s.registry.ResolveSearchHit(ctx, c.device, q, trash)
+	if err != nil {
+		return transfer.SharePath{}, err
+	}
+	return transfer.SharePath{ShareID: q.ShareID, RelativePath: rel}, nil
+}
+
 func (c *client) uploadStatus(ctx context.Context, raw []byte) (transfer.CommitStatus, error) {
 	q, err := crypto.DecodeWire[transfer.StatusQuery](raw)
 	if err != nil {
@@ -79,12 +113,7 @@ func (c *client) uploadStatus(ctx context.Context, raw []byte) (transfer.CommitS
 	s := c.server
 	s.policy.RLock()
 	defer s.policy.RUnlock()
-	peer, ok := mtls.Peer(ctx)
-	if !ok || !peer.MutualVerification || peer.DeviceID != c.device {
-		return transfer.CommitStatus{}, files.AccessDenied
-	}
-	device, err := s.db.Peer(c.device)
-	if err != nil || device.Fingerprint != peer.PeerCertificateKeyFingerprint {
+	if !c.pairedDevice(ctx) {
 		return transfer.CommitStatus{}, files.AccessDenied
 	}
 	return transfer.UploadStatus(ctx, s.ledger, s.registry, c.device, q)

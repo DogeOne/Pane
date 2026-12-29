@@ -56,11 +56,13 @@ func (b Binding) Validate() error {
 	return nil
 }
 
-func (b Binding) expired(now time.Time) bool {
+func (b Binding) expiry() time.Time {
 	issued, _ := crypto.ParseUTC(b.IssuedAt)
 	// The schema permits TTLs larger than time.Duration.
-	return !now.Before(time.Unix(issued.Unix()+b.TTLSeconds, int64(issued.Nanosecond())))
+	return time.Unix(issued.Unix()+b.TTLSeconds, int64(issued.Nanosecond()))
 }
+
+func (b Binding) expired(now time.Time) bool { return !now.Before(b.expiry()) }
 
 func (a *ApprovalTarget) expired(now time.Time) bool {
 	if a == nil {

@@ -13,20 +13,22 @@ import (
 )
 
 var (
-	ErrDisabled    = errors.New("remote_control_disabled")
-	ErrUnavailable = errors.New("desktop_unavailable")
-	ErrFFmpeg      = errors.New("ffmpeg_unavailable")
-	ErrInput       = errors.New("remote_input_disabled")
-	ErrClipboard   = errors.New("remote_clipboard_disabled")
-	ErrSession     = errors.New("session_not_found")
-	ErrAttached    = errors.New("stream_attached")
+	ErrMonitorChanged = errors.New("monitor_changed")
+	ErrDisabled       = errors.New("remote_control_disabled")
+	ErrUnavailable    = errors.New("desktop_unavailable")
+	ErrFFmpeg         = errors.New("ffmpeg_unavailable")
+	ErrInput          = errors.New("remote_input_disabled")
+	ErrClipboard      = errors.New("remote_clipboard_disabled")
+	ErrSession        = errors.New("session_not_found")
+	ErrAttached       = errors.New("stream_attached")
 )
 
 type Request struct {
-	MonitorIndex int `json:"monitorIndex"`
-	MaxWidth     int `json:"maxWidth"`
-	FPS          int `json:"fps"`
-	BitrateKbps  int `json:"bitrateKbps"`
+	MonitorIndex int    `json:"monitorIndex"`
+	MaxWidth     int    `json:"maxWidth"`
+	FPS          int    `json:"fps"`
+	BitrateKbps  int    `json:"bitrateKbps"`
+	DisplayID    string `json:"displayId,omitempty"`
 }
 
 type SessionInfo struct {
@@ -45,6 +47,11 @@ type SessionInfo struct {
 func (r Request) spec(monitors []Monitor) (CaptureSpec, error) {
 	if r.MonitorIndex >= 0 && slices.Contains([]int{960, 1280, 1600, 1920}, r.MaxWidth) &&
 		slices.Contains([]int{15, 30, 60}, r.FPS) && r.BitrateKbps >= 500 && r.BitrateKbps <= 20000 {
+		if r.DisplayID != "" && !slices.ContainsFunc(monitors, func(m Monitor) bool {
+			return m.Index == r.MonitorIndex && r.DisplayID == m.DisplayID
+		}) {
+			return CaptureSpec{}, ErrMonitorChanged
+		}
 		for _, m := range monitors {
 			if m.Index == r.MonitorIndex && m.Width >= 64 && m.Height >= 64 {
 				maxW, maxH := r.MaxWidth, r.MaxWidth*9/16
@@ -116,10 +123,7 @@ func (m *Manager) Describe(info RemoteInfo) RemoteInfo {
 	info.NativeSupported = m.desktop.Screen.Available()
 	info.DesktopOperable = m.desktop.Operable()
 	info.NativeEnabled, info.AllowInput, info.AllowClipboard, info.ActiveSession = v.Enabled, v.AllowInput, v.AllowClipboard, active
-	info.Monitors = m.desktop.Monitors()
-	if info.Monitors == nil {
-		info.Monitors = []Monitor{}
-	}
+	info.Monitors = displaySnapshot(m.desktop.Monitors())
 	return info
 }
 
@@ -204,7 +208,7 @@ func (m *Manager) begin(link context.Context, device string, r Request) (*sessio
 	if m.closed || link.Err() != nil || !m.desktop.Operable() {
 		return nil, CaptureSpec{}, ErrUnavailable
 	}
-	monitors := m.desktop.Monitors()
+	monitors := displaySnapshot(m.desktop.Monitors())
 	spec, err := r.spec(monitors)
 	if err != nil {
 		return nil, CaptureSpec{}, err
@@ -255,7 +259,7 @@ func (m *Manager) Start(ctx, link context.Context, device string, r Request) (Se
 		_ = m.Stop(device, s.info.SessionID)
 	}()
 	go m.watch(s)
-	timeout := time.NewTimer(20 * time.Second)
+	timeout := time.NewTimer(startupBudget)
 	defer timeout.Stop()
 	select {
 	case encoder := <-ready:
@@ -291,7 +295,7 @@ func (m *Manager) watch(s *session) {
 		case <-ticker.C:
 			// Hot-plugging or rearranging monitors invalidates the virtual
 			// coordinates and may bind a capture index to a different display.
-			monitors := m.desktop.Monitors()
+			monitors := displaySnapshot(m.desktop.Monitors())
 			if !m.desktop.Operable() || !slices.Contains(monitors, s.monitor) || virtualBounds(monitors) != s.bounds {
 				_ = m.Stop(s.device, s.info.SessionID)
 				return

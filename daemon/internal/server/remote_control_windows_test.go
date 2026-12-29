@@ -24,7 +24,8 @@ type testDesktop struct {
 	reading, resume     chan struct{}
 	events              []rd.Input
 	unavailable, locked atomic.Bool
-	running             atomic.Int32
+	running, starts     atomic.Int32
+	swapped             atomic.Bool
 }
 
 func (f *testDesktop) Read() (string, error) {
@@ -64,6 +65,7 @@ func (f *testDesktop) released() bool {
 
 func (f *testDesktop) Available() bool { return !f.unavailable.Load() }
 func (f *testDesktop) Capture(ctx context.Context, _ rd.CaptureSpec, emit func(string, rd.Frame) error) error {
+	f.starts.Add(1)
 	if f.running.Add(1) != 1 {
 		panic("overlapping captures")
 	}
@@ -81,7 +83,11 @@ func remoteHost(t *testing.T) (*Server, *admin.Client, *testDesktop) {
 	f := &testDesktop{}
 	desktop := &rd.Desktop{
 		Monitors: func() []rd.Monitor {
-			return []rd.Monitor{{Name: "Test", Index: 0, Width: 1920, Height: 1080, Primary: true}}
+			name := "Test"
+			if f.swapped.Load() {
+				name = "Other"
+			}
+			return []rd.Monitor{{Name: name, Index: 0, Width: 1920, Height: 1080, Primary: true}}
 		},
 		Operable: func() bool { return !f.locked.Load() }, Screen: f, Input: f, Clipboard: f,
 	}
@@ -323,4 +329,28 @@ func TestBlockedClipboardRevocation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("request still blocked")
 	}
+}
+
+func TestDisplaySnapshotHTTP2(t *testing.T) {
+	s, a, f := remoteHost(t)
+	p := remotePhone(t, s, a, "phone")
+	must(t, a.Call(t.Context(), "remote-control/update", enabled, nil))
+	var info rd.RemoteInfo
+	p.raw("GET", "remote-desktop", nil, &info, 200)
+	req := remoteRequest
+	req.DisplayID = info.Monitors[0].DisplayID
+	if req.DisplayID == "" {
+		t.Fatal("missing display identity")
+	}
+	var session rd.SessionInfo
+	p.raw("POST", "remote-desktop/session", req, &session, 200)
+	f.swapped.Store(true)
+	var problem map[string]string
+	p.raw("POST", "remote-desktop/session", req, &problem, 409)
+	f.swapped.Store(false)
+	if problem["code"] != "monitor_changed" || f.starts.Load() != 1 || f.running.Load() != 1 {
+		t.Fatal(problem, f.starts.Load(), f.running.Load())
+	}
+	remoteStream(t, p, session.SessionID).Body.Close()
+	remoteStart(t, p) // legacy request
 }

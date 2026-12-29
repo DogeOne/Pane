@@ -3,7 +3,9 @@
 package signalrelay
 
 import (
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json/v2"
 	"io"
 	"net"
@@ -16,6 +18,7 @@ import (
 )
 
 const MaxBody = 16384
+const BootHeader = "Pane-Relay-Boot"
 
 var channelPattern = regexp.MustCompile("^[A-Za-z0-9_-]{43}$")
 
@@ -95,6 +98,7 @@ type Relay struct {
 	boxes         map[string]*mailbox
 	ips, channels limits
 	sequence      uint64
+	bootID        string
 }
 
 func New(c Config) *Relay {
@@ -111,7 +115,9 @@ func New(c Config) *Relay {
 	if c.MaxBodyBytes <= 0 || c.MaxBodyBytes > MaxBody {
 		c.MaxBodyBytes = MaxBody
 	}
-	return &Relay{cfg: c, now: time.Now, boxes: make(map[string]*mailbox), ips: limits{}, channels: limits{}}
+	var seed [16]byte
+	rand.Read(seed[:])
+	return &Relay{bootID: hex.EncodeToString(seed[:]), cfg: c, now: time.Now, boxes: make(map[string]*mailbox), ips: limits{}, channels: limits{}}
 }
 
 func (m *mailbox) prune(now time.Time) {
@@ -236,6 +242,9 @@ func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ip = r.RemoteAddr
 	}
 	match := pathPattern.FindStringSubmatch(r.URL.Path)
+	if match != nil {
+		w.Header().Set(BootHeader, s.bootID)
+	}
 	s.mu.Lock()
 	now := s.now()
 	allowed := s.ips.allow(ip, now, 20, 100)
@@ -244,6 +253,7 @@ func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	if !allowed {
+		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(429)
 		return
 	}
@@ -282,6 +292,11 @@ func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(400)
 				return
 			}
+		}
+		// A cursor from a different relay cannot satisfy a long poll. Let the
+		// caller see the new boot ID immediately and retry from zero.
+		if boot := r.Header.Get(BootHeader); boot != "" && boot != s.bootID {
+			wait = 0
 		}
 		batch, changed := s.read(id, after, wait != 0)
 		if wait > 0 && changed != nil {
