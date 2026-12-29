@@ -368,7 +368,7 @@ class PaneRepository internal constructor(
     data class Reservation(val entry: IdempotencyLedgerEntity, val first: Boolean)
 
     internal fun reserveFile(host: String, op: String, target: JsonObject, arguments: JsonObject) =
-        reserve(host, java.util.UUID.randomUUID().toString(), op, target, arguments, now(), 300).also {
+        reserve(host, java.util.UUID.randomUUID().toString(), op, target, arguments, now(), if (op == "upload_commit") 3600 else 300).also {
             check(it.first)
         }.entry
 
@@ -399,6 +399,14 @@ class PaneRepository internal constructor(
                 Reservation(entry, true)
             }
         }
+    }
+
+    @Synchronized internal fun reconcileUpload(entry: IdempotencyLedgerEntity, result: LedgerState) = transaction {
+        require(entry.opType == "upload_commit" && result in setOf(LedgerState.SUCCEEDED, LedgerState.FAILED))
+        val row = dao.ledger(entry.hostId, entry.idempotencyKey) ?: error("Missing commit")
+        check(row == entry.copy(state = row.state))
+        check(row.state == LedgerState.UNCERTAIN || row.state == LedgerState.PENDING || row.state == result)
+        dao.update(row.copy(state = result))
     }
 
     @Synchronized fun settle(entry: IdempotencyLedgerEntity, state: LedgerState) = transaction {

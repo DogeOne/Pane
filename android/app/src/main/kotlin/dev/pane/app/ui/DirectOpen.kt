@@ -14,6 +14,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import dev.pane.app.R
+import dev.pane.app.api.Entry
+import dev.pane.app.api.PaneLanApi
 import kotlinx.coroutines.*
 import java.io.File
 import java.util.UUID
@@ -75,6 +77,41 @@ internal class TemporaryOpens(private val context: Context) {
             } finally {
                 if (!complete) file.delete()
             }
+        }
+    }
+
+    suspend fun stagePhoto(api: PaneLanApi, entry: Entry, renew: suspend () -> Entry): File {
+        require(entry.isImage)
+        return withContext(files) {
+            check(root.isDirectory || root.mkdirs())
+            val file = File.createTempFile("photo-", ".${entry.extension}", root)
+            var complete = false
+            try {
+                api.downloadFile(entry, { java.nio.file.Files.newOutputStream(file.toPath(),
+                    java.nio.file.StandardOpenOption.WRITE) }, file::inputStream, renew)
+                ensureActive()
+                complete = true
+                file
+            } finally {
+                if (!complete) file.delete()
+            }
+        }
+    }
+
+    fun share(activity: Context, file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(context, authority, file)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = photoMimeType(file.extension)
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(send, null))
+            handedOff = true
+        } catch (_: RuntimeException) {
+            cleanup.launch { file.delete() }
+            Toast.makeText(activity, R.string.no_viewer, Toast.LENGTH_LONG).show()
         }
     }
 

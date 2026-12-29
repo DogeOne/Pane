@@ -6,6 +6,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WebVttParserTest {
+    @Test fun boundaryIndexMatchesFilteringInBothDirectionsAndReusesResultsBetweenEvents() {
+        val cues = listOf(SubtitleCue(50, 100, "later"), SubtitleCue(10, 80, "first"),
+            SubtitleCue(10, 50, "early end"), SubtitleCue(50, 80, "simultaneous"))
+        val index = dev.pane.app.player.CaptionIndex(cues)
+        for (at in listOf(0L, 9, 10, 11, 49, 50, 79, 80, 99, 100, 500, 50, 10, 0, 51))
+            assertEquals(WebVttParser.activeAt(cues, at), index.at(at))
+        assertSame(index.at(51), index.at(79))
+    }
+
     @Test fun parsesFfmpegAndLongTimestampsAndCleansMultilineText() {
         val vtt = """
             WEBVTT - movie

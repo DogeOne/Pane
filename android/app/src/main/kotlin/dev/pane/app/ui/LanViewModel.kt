@@ -274,6 +274,8 @@ internal class LanViewModel @JvmOverloads constructor(
         return state.connection != Connection.REVOKED && state.computers.any { it.id == id && !it.revoked }
     }
     private var lockDelayMs = 0L
+    var overviewAttempted by mutableStateOf(false)
+        private set
     var sprite by mutableStateOf<Sprite?>(null)
         private set
     var spriteChunks by mutableStateOf<List<SpriteWindow>>(emptyList())
@@ -1607,13 +1609,13 @@ internal class LanViewModel @JvmOverloads constructor(
         uploadFolder = null
         if (uris.isEmpty() || state.share?.upload != true || state.directory != folder) return
         folders.invalidate(folder)
-        transfer(Transfer("", true, count = uris.size)) { client, index, progress ->
+        transfer(Transfer("", true, count = uris.size)) { client, index, commit, progress ->
             val resolver = app.contentResolver
             val uri = uris[index]
             val name = resolver.documentName(uri)
             val file = Transfer(name, true, index = index + 1, count = uris.size)
             progress(file)
-            client.uploadFile(folder.child(name), { resolver.openInputStream(uri) ?: throw DocumentFailure() }) {
+            client.uploadFile(folder.child(name), { resolver.openInputStream(uri) ?: throw DocumentFailure() }, commit) {
                 done, size -> progress(file.copy(done = done, size = size))
             }
         }
@@ -1621,15 +1623,40 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun download(item: Selection) {
         if (state.selection != item || state.share?.download != true || item.entry.directory || !canTransfer()) return
+        dismissSelection()
+        saveFile(item)
+    }
+
+    fun savePhoto(item: Selection) {
+        if (state.photoSelection(item.entry) != item || state.busy || !canTransfer()) return
+        saveFile(item)
+    }
+
+    private fun saveFile(item: Selection) {
         val initial = Transfer(item.entry.name, false, size = item.entry.version.size)
         val canStat = state.share?.stat == true
-        dismissSelection()
-        transfer(initial) { client, _, progress ->
+        transfer(initial) { client, _, _, progress ->
             // Finish retires the reader's grant. Never give it the browser's grant.
             suspend fun fresh() = client.freshFile(item, canStat)
             client.saveDownload(app, fresh(), ::fresh) { done, size ->
                 progress(initial.copy(done = done, size = size))
             }
+        }
+    }
+
+    fun sharePhoto(activity: Context, item: Selection) {
+        if (!foreground || state.photoSelection(item.entry) != item || state.busy || !canTransfer()) return
+        val ticket = previewGeneration
+        run {
+            val file = withReader(optional = true) { reader ->
+                suspend fun fresh() = reader.freshFile(item, true)
+                temporary.stagePhoto(reader, fresh(), ::fresh)
+            }
+            if (file == null) {
+                if (state.message == null) note(UiMessage(R.string.transfer_failed))
+            } else if (foreground && ticket == previewGeneration && state.photoSelection(item.entry) == item) {
+                temporary.share(activity, file)
+            } else temporary.clear()
         }
     }
 
@@ -1648,7 +1675,7 @@ internal class LanViewModel @JvmOverloads constructor(
         return false
     }
 
-    private fun transfer(initial: Transfer, block: suspend (PaneLanApi, Int, (Transfer) -> Unit) -> Unit) {
+    private fun transfer(initial: Transfer, block: suspend (PaneLanApi, Int, (UploadCommit) -> Unit, (Transfer) -> Unit) -> Unit) {
         if (!state.available || !foreground || !canTransfer()) return
         startBatch(TransferQueue(checkNotNull(host), state.directory, initial, block))
     }
@@ -1656,6 +1683,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private fun startBatch(queue: TransferQueue) {
         val guard = monitor?.guard ?: return
         if (!foreground || state.busy || batch != null || queue.host != host || !state.available) return
+        val generation = hostGeneration ?: return
         val initial = queue.initial
         val token = try {
             PaneTransferService.start(app, initial, ::cancelTransfer)
@@ -1670,7 +1698,7 @@ internal class LanViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             val repository = checkNotNull(local.await())
             if (token != transferToken) return@launch
-            queue.start(viewModelScope, { PaneLanApi(BusinessClient.connect(repository, queue.host, guard) {}) },
+            queue.start(viewModelScope, { PaneLanApi(BusinessClient.connect(repository, queue.host, guard, generation) {}) },
                 progress = { item ->
                     app.mainExecutor.execute {
                         if (token == transferToken) {
@@ -1692,13 +1720,16 @@ internal class LanViewModel @JvmOverloads constructor(
             folders.invalidate(queue.folder)
             if (!foreground && error == null) uploadedWhileAway = queue.folder
         }
-        if (error != null) {
+        if (error == null && queue.uncertain > 0) {
+            retry = queue
+            note(null)
+        } else if (error != null) {
             retry = queue
             when {
                 error is HostKeyChangedException || monitor?.guard?.state?.isVerified != true ||
                     error is LanFailure && (error.status == 401 || error.status == 403 && !error.denied) ->
                     viewModelScope.launch { handleFailure(error) }
-                error is MutationFailure && error.uncertain -> note(UiMessage(R.string.operation_uncertain))
+                queue.uncertain > 0 -> note(null) // The queue shows the review action.
                 else -> note(UiMessage(R.string.transfer_failed))
             }
         } else if (upload && foreground && !state.busy && state.screen == Screen.FOLDER &&
@@ -1719,6 +1750,24 @@ internal class LanViewModel @JvmOverloads constructor(
         if (state.transfer != null) state = state.copy(transfer = null, busy = state.collapsed && state.busy, collapsed = false)
     }
 
+    fun checkUploads() {
+        val queue = retry ?: return
+        if (queue.host != host || !state.available || queue.uncertain == 0) return
+        run { repository ->
+            folders.invalidate(queue.folder)
+            queue.checkResults(checkNotNull(api))
+            when {
+                queue.uncertain > 0 -> note(UiMessage(R.string.upload_still_pending))
+                queue.remaining.isNotEmpty() -> note(UiMessage(R.string.transfer_failed))
+                else -> {
+                    retry = null
+                    if (state.screen == Screen.FOLDER && state.directory == queue.folder) reloadFolder(repository)
+                    note(UiMessage(R.string.uploaded))
+                }
+            }
+        }
+    }
+
     fun retryFailed() {
         val queue = retry ?: return
         val share = state.shares.find { it.id == queue.folder.shareId }
@@ -1735,6 +1784,9 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun cancelTransfer() {
         val current = state.transfer ?: return
+        // The IO writer may still be entering commit. A subsequent run joins it before
+        // deciding which items are retryable.
+        if (current.upload) retry = batch
         stopBatch()
         note(UiMessage(if (current.upload) R.string.upload_cancelled else R.string.transfer_cancelled))
     }
@@ -1750,6 +1802,7 @@ internal class LanViewModel @JvmOverloads constructor(
         loadingChunkIndex = null
         spriteChunkCache.clear()
         if (evictThumbnails) thumbnails.clear()
+        overviewAttempted = false
         sprite = null
         spriteChunks = emptyList()
     }
@@ -1850,68 +1903,59 @@ internal class LanViewModel @JvmOverloads constructor(
         val job = currentCoroutineContext().job
         filmstripLoad = job
         try {
-            val result = withReader(optional = true) { it.sprite(movie.share, movie.path, movie.version) }
-            if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER) sprite = result
+            val spec = overviewSpec(movie.duration)
+            val result = withReader(optional = true) { reader ->
+                retryFilmstrip(onBusy = { withContext(Dispatchers.Main) { filmstripChunkLoad?.join() } }) {
+                    try {
+                        reader.sprite(movie.share, movie.path, movie.version, spec.count, spec.width)
+                    } catch (e: LanFailure) {
+                        if (e.status == 429) withContext(Dispatchers.Main) {
+                            if (filmstripLoad === job) overviewAttempted = true
+                        }
+                        throw e
+                    }
+                }
+            }
+            if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER) {
+                if (result != null) spriteChunks = spriteChunkCache.reserveOverview(result)
+                sprite = result
+                overviewAttempted = true
+            }
         } finally {
             if (filmstripLoad === job) filmstripLoad = null
         }
     }
 
-    fun requestFilmstripWindow(movie: Movie, timestampMs: Long, debounceMs: Long = 0L) {
-        val global = sprite ?: return
+    fun cancelFilmstripWindow() {
+        filmstripChunkLoad?.cancel()
+        filmstripChunkLoad = null
+        loadingChunkIndex = null
+    }
+
+    fun requestFilmstripWindow(movie: Movie, timestampMs: Long, debounceMs: Long = 0) {
+        val spec = planFilmstripWindow(movie.duration, timestampMs, sprite?.times?.size ?: 0)
+            ?: return cancelFilmstripWindow()
         if (movie.audioOnly || playback?.movie !== movie || !foreground || !state.available ||
             state.screen != Screen.PLAYER || state.share?.preview != true || state.share?.stat != true) return
-        val spec = planFilmstripWindow(movie.duration, timestampMs, global.times.size) ?: return
-        if (spriteChunkCache[spec.index] != null) return
         if (loadingChunkIndex == spec.index && filmstripChunkLoad?.isActive == true) return
-        filmstripChunkLoad?.cancel()
+        cancelFilmstripWindow()
+        if (spriteChunkCache[spec.index] != null) return
         loadingChunkIndex = spec.index
         filmstripChunkLoad = viewModelScope.launch {
             val job = coroutineContext.job
-            previewJobs.add(job)
             try {
-                if (debounceMs > 0L) delay(debounceMs)
-                ensureActive()
-                val computer = host ?: return@launch
-                val client = api ?: return@launch
-                val guard = monitor?.guard ?: return@launch
-                if (!foreground || !state.available || playback?.movie !== movie ||
-                    state.screen != Screen.PLAYER || spriteChunkCache[spec.index] != null) return@launch
-                val repository = local.await() ?: return@launch
-                val chunk = try {
-                    withContext(Dispatchers.IO) {
-                        PaneLanApi(BusinessClient.connect(repository, computer, guard) {}).use { reader ->
-                            reader.sprite(
-                                movie.share, movie.path, movie.version,
-                                frameCount = spec.frameCount,
-                                frameWidth = spec.frameWidth,
-                                startMs = spec.startMs,
-                                endMs = spec.endMs
-                            )
-                        }
+                delay(debounceMs)
+                val chunk = withReader(optional = true) { reader ->
+                    retryFilmstrip {
+                        reader.sprite(movie.share, movie.path, movie.version, spec.frameCount, spec.frameWidth,
+                            spec.startMs, spec.endMs)
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    ensureActive()
-                    if (client === api) {
-                        val route = monitor?.guard?.state
-                        when {
-                            e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
-                            e is LanFailure && e.status == 401 -> pairingRejected()
-                            e is LanFailure && e.status == 403 && !e.denied ->
-                                disconnect(Connection.UNVERIFIED, UiMessage(R.string.route_refused))
-                            route != null && !route.isVerified -> pathLost(route)
-                            else -> Unit // Silently fall back to the global sprite on 422 / transient media errors.
-                        }
-                    }
-                    return@launch
-                }
-                if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER && api === client) {
+                } ?: return@launch
+                if (foreground && playback?.movie === movie && state.screen == Screen.PLAYER &&
+                    filmstripChunkLoad === job) {
                     spriteChunks = spriteChunkCache.put(SpriteWindow(spec.index, spec.startMs, spec.endMs, chunk))
                 }
             } finally {
-                previewJobs.remove(job)
                 if (filmstripChunkLoad === job) {
                     filmstripChunkLoad = null
                     loadingChunkIndex = null
@@ -1963,7 +2007,13 @@ internal class LanViewModel @JvmOverloads constructor(
         if (!share.preview || !share.stat) return note(UiMessage(
             if (entry.isVideo || entry.kind == FileKind.AUDIO) R.string.play_permission else R.string.preview_permission))
         val item = Selection(entry, state.directory.child(entry.name))
-        if (entry.isVideo || entry.kind == FileKind.AUDIO) run { play(it, share, item.path.relativePath, entry) }
+        if (entry.isImage && state.cursorStale) run { repo ->
+            reloadFolder(repo)
+            val fresh = state.entries.singleOrNull {
+                it.isImage && state.directory.child(it.name) == item.path && it.version == entry.version
+            } ?: return@run note(UiMessage(R.string.source_changed))
+            openReader(share, Selection(fresh, item.path))
+        } else if (entry.isVideo || entry.kind == FileKind.AUDIO) run { play(it, share, item.path.relativePath, entry) }
         else openReader(share, item)
     }
 
@@ -1978,7 +2028,7 @@ internal class LanViewModel @JvmOverloads constructor(
             else -> Screen.DOC_VIEWER
         }
         val folder = if (origin == null) state else state.copy(share = share, path = item.path.parent.relativePath,
-            entries = listOf(entry), nextCursor = null, query = null)
+            entries = listOf(entry), nextCursor = null, query = null, cursorStale = false)
         state = folder.copy(screen = screen, image = entry.takeIf { it.isImage }, opened = item, message = null)
     }
 
@@ -2000,9 +2050,11 @@ internal class LanViewModel @JvmOverloads constructor(
         val computer = checkNotNull(host)
         val client = checkNotNull(api)
         val guard = checkNotNull(monitor).guard
+        val generation = checkNotNull(hostGeneration)
+        val route = routeGeneration
         val request = withContext(Dispatchers.IO) {
             fun connect(onEpoch: (Long) -> Unit) =
-                PaneLanApi(BusinessClient.connect(repository, computer, guard, onEpoch))
+                PaneLanApi(BusinessClient.connect(repository, computer, guard, generation, invalidateCache = onEpoch))
             // The daemon pins an open reader to the probing connection. Release it
             // before loading progress, even if the service never starts playback.
             val movie = connect {}.use { probe ->
@@ -2014,8 +2066,12 @@ internal class LanViewModel @JvmOverloads constructor(
                     Movie(computer, share.id, path, entry.version, info.durationMs, info.tracks)
                 }
             }
-            val progress = ResumeProgress(movie, repository, client)
-            PlaybackRequest(movie, if (movie.audioOnly) 0 else withCall { progress.load(it) }, progress, ::connect) { reason ->
+            val progress = ResumeProgress(movie, repository, client,
+                app.getSharedPreferences("playback_ack", Context.MODE_PRIVATE), generation)
+            PlaybackRequest(movie, if (movie.audioOnly) 0 else withCall { progress.load(it) }, progress, ::connect, {
+                api === client && routeGeneration == route && monitor?.guard === guard && guard.state.isVerified &&
+                    repository.isGenerationLive(computer, generation)
+            }) { reason ->
                 if (api === client) playbackClosed(reason)
             }
         }
@@ -2043,6 +2099,7 @@ internal class LanViewModel @JvmOverloads constructor(
         filmstripChunkLoad = null
         loadingChunkIndex = null
         spriteChunkCache.clear()
+        overviewAttempted = false
         sprite = null
         spriteChunks = emptyList()
         when (reason) {
@@ -2191,8 +2248,12 @@ internal class LanViewModel @JvmOverloads constructor(
         handoff = null
         handoffActive = false
         if (state.busy && state.connection == Connection.CHECKING) disconnect(Connection.OFFLINE, null, preserveResume = resumeLocation)
+        if (state.screen == Screen.IMAGE && state.transfer == null && state.busy) {
+            action?.cancel()
+            state = state.copy(busy = false)
+        }
         if (temporary.handedOff) {
-            // Bound the ACTION_VIEW grant even with App lock off. Locking can clear it sooner.
+            // Bound the ACTION_VIEW or ACTION_SEND grant even with App lock off. Locking can clear it sooner.
             expireHandoff = viewModelScope.launch {
                 delay(lockDelayMs)
                 temporary.clear()

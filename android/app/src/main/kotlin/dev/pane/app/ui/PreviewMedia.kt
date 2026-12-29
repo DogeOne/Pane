@@ -81,7 +81,24 @@ internal const val FILMSTRIP_WINDOW_10M_MS = 10 * 60_000L
 internal const val FILMSTRIP_CHUNK_FRAME_COUNT = 60
 internal const val FILMSTRIP_CHUNK_FRAME_WIDTH = 120
 internal const val FILMSTRIP_MIN_WINDOW_SPAN_MS = 4L
-internal const val FILMSTRIP_MAX_CHUNKS = 5
+internal const val FILMSTRIP_BYTE_BUDGET = 16 shl 20
+
+internal data class OverviewSpec(val count: Int?, val width: Int?)
+internal fun overviewSpec(durationMs: Long) =
+    if (durationMs > FILMSTRIP_WINDOW_10M_MS) OverviewSpec(24, 96) else OverviewSpec(null, null)
+
+internal suspend fun <T> retryFilmstrip(onBusy: suspend () -> Unit = {}, load: suspend () -> T): T {
+    for (attempt in 0..2) {
+        try {
+            return load()
+        } catch (e: LanFailure) {
+            if (e.status != 429 || attempt == 2) throw e
+            delay(600L shl attempt)
+            onBusy()
+        }
+    }
+    error("Unreachable")
+}
 
 internal data class SpriteWindowSpec(
     val index: Int,
@@ -147,6 +164,7 @@ internal data class FilmstripDeck(
     val global: Sprite? = null,
     val chunks: List<SpriteWindow> = emptyList()
 ) {
+    val covered = chunks.filter { it.sprite.times.isNotEmpty() && it.endMs > it.startMs }.sortedBy { it.startMs }
     val hasAny: Boolean get() = global != null || chunks.any { it.sprite.times.isNotEmpty() }
 
     fun resolve(ms: Long, durationMs: Long): Pair<Sprite, Int>? {
@@ -166,23 +184,39 @@ internal data class FilmstripDeck(
     }
 }
 
-internal class SpriteChunkCache(private val maxChunks: Int = FILMSTRIP_MAX_CHUNKS) {
-    private val entries = LinkedHashMap<Int, SpriteWindow>(maxChunks + 1, 0.75f, true)
+internal class SpriteChunkCache(private val budget: Int = FILMSTRIP_BYTE_BUDGET) {
+    private val entries = LinkedHashMap<Int, SpriteWindow>(8, 0.75f, true)
+    private val Sprite.bytes get() = bitmap.asAndroidBitmap().allocationByteCount.toLong()
+    private var globalBytes = 0L
 
-    @Synchronized operator fun get(index: Int): SpriteWindow? = entries[index]
+    operator fun get(index: Int): SpriteWindow? = entries[index]
 
-    @Synchronized fun put(window: SpriteWindow): List<SpriteWindow> {
-        entries[window.index] = window
-        while (entries.size > maxChunks) {
-            val oldest = entries.entries.iterator().next()
-            entries.remove(oldest.key)
-        }
-        return entries.values.toList()
+    fun reserveOverview(sprite: Sprite): List<SpriteWindow> {
+        globalBytes = sprite.bytes
+        return trim()
     }
 
-    @Synchronized fun snapshot(): List<SpriteWindow> = entries.values.toList()
+    fun put(window: SpriteWindow): List<SpriteWindow> {
+        entries[window.index] = window
+        return trim()
+    }
 
-    @Synchronized fun clear() = entries.clear()
+    private fun trim(): List<SpriteWindow> {
+        var bytes = globalBytes + entries.values.sumOf { it.sprite.bytes }
+        val iterator = entries.values.iterator()
+        while (bytes > budget && iterator.hasNext()) {
+            bytes -= iterator.next().sprite.bytes
+            iterator.remove()
+        }
+        return snapshot()
+    }
+
+    fun snapshot(): List<SpriteWindow> = entries.values.toList()
+
+    fun clear() {
+        globalBytes = 0
+        entries.clear()
+    }
 }
 
 internal suspend fun PaneLanApi.sprite(

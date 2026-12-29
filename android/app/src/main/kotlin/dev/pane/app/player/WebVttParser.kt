@@ -54,3 +54,29 @@ object WebVttParser {
     fun activeAt(cues: List<SubtitleCue>, positionMs: Long): List<SubtitleCue> =
         cues.filter { positionMs >= it.startMs && positionMs < it.endMs }
 }
+
+/** A cursor over sorted transitions. Walk in either direction on seeks, retaining
+ * source order for simultaneous cues and never copying the full active set per boundary. */
+internal class CaptionIndex(private val cues: List<SubtitleCue>) {
+    private data class Boundary(val time: Long, val index: Int, val start: Boolean)
+    private val boundaries = cues.flatMapIndexed { i, cue ->
+        listOf(Boundary(cue.startMs, i, true), Boundary(cue.endMs, i, false))
+    }.sortedBy { it.time }
+    private val active = sortedSetOf<Int>()
+    private var cursor = 0
+    private var current = emptyList<SubtitleCue>()
+
+    fun at(position: Long): List<SubtitleCue> {
+        val before = cursor
+        while (cursor < boundaries.size && boundaries[cursor].time <= position) {
+            val event = boundaries[cursor++]
+            if (event.start) active.add(event.index) else active.remove(event.index)
+        }
+        while (cursor > 0 && boundaries[cursor - 1].time > position) {
+            val event = boundaries[--cursor]
+            if (event.start) active.remove(event.index) else active.add(event.index)
+        }
+        if (before != cursor) current = active.map(cues::get)
+        return current
+    }
+}

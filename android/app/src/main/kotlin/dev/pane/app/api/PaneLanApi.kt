@@ -6,6 +6,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
 import dev.pane.app.auth.AuthGate
 import dev.pane.app.auth.OperationAuthToken
+import dev.pane.app.data.IdempotencyLedgerEntity
 import dev.pane.app.data.LedgerState
 import dev.pane.app.protocol.*
 import dev.pane.app.remote.RemoteFrame
@@ -24,6 +25,10 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
 import java.util.UUID
+
+data class UploadCommit(val destination: SharePath, val entry: IdempotencyLedgerEntity) {
+    val ttlSeconds get() = entry.expiresAtUtc - entry.issuedAtUtc
+}
 
 internal fun JsonObject.id(field: String) = string(field).also { require(it.matches(deviceIdFormat)) }
 internal fun JsonObject.number(field: String): Long {
@@ -355,7 +360,7 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     // v1 calls the SHA-256 field payloadDigest. The ledger hashes the effective target and arguments,
     // including upload size and collision policy even though they are absent from the commit request.
     private fun mutate(route: String, kind: String, op: String, destination: SharePath, args: JsonObject,
-                       fields: JsonObject, call: MediaCall) {
+                       fields: JsonObject, call: MediaCall, onCommit: ((UploadCommit) -> Unit)? = null) {
         require(destination.relativePath.isNotEmpty())
         val repository = checkNotNull(client.repository)
         val entry = repository.reserveFile(client.hostId, op, destination.json(), args)
@@ -370,6 +375,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         fields.add("binding", binding)
         var outcome = LedgerState.UNCERTAIN
         try {
+            if (call.isCancelled) throw CancellationException()
+            onCommit?.invoke(UploadCommit(destination, entry))
             outcome = decode {
                 with(send(route, kind, fields, call, lane = "control")) {
                     if (string("kind") == "receipt" && !has("binding")) exactly("kind", "state")
@@ -396,6 +403,7 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
 
     /** Reopen the document after hashing. Never cache the full document or trust provider-reported lengths. */
     suspend fun uploadFile(destination: SharePath, open: () -> InputStream,
+                           onCommit: (UploadCommit) -> Unit = {},
                            progress: (Long, Long) -> Unit = { _, _ -> }) = withContext(Dispatchers.IO) {
         require(destination.relativePath.isNotEmpty())
         val (size, sum) = open().use { it.hashFile { count, _ -> progress(count, -1) } }
@@ -437,7 +445,30 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
             add("size", spec["size"])
             add("collision", spec["collision"])
         }
-        withCall { mutate("files/upload/commit", "upload_commit", "upload_commit", destination, args, fields, it) }
+        withCall { mutate("files/upload/commit", "upload_commit", "upload_commit", destination, args, fields, it, onCommit) }
+    }
+
+    internal suspend fun uploadStatus(commit: UploadCommit): LedgerState = withCall { call ->
+        val entry = commit.entry
+        require(entry.hostId == client.hostId && entry.opType == "upload_commit")
+        val reply = client.post("files/upload/status", JsonObject().apply {
+            addProperty("idempotencyKey", entry.idempotencyKey)
+            addProperty("payloadDigest", entry.payloadDigestSha256)
+            addProperty("ttlSeconds", commit.ttlSeconds)
+        }, call)
+        // Neither an unsupported endpoint nor a conflicting binding authorizes a new upload.
+        if (reply.status == 404 || reply.status == 409) return@withCall LedgerState.UNCERTAIN
+        val result = decode {
+            val body = reply.checked()!!.asJsonObject
+            require(body.keySet().all { it in setOf("state", "fileId", "relativePath") })
+            when (body.string("state")) {
+                "succeeded" -> LedgerState.SUCCEEDED
+                "failed" -> LedgerState.FAILED
+                else -> LedgerState.UNCERTAIN
+            }
+        }
+        if (result != LedgerState.UNCERTAIN) checkNotNull(client.repository).reconcileUpload(entry, result)
+        result
     }
 
     /** Both streams refer to the same unpublished staging item. Verify the bytes read back after close. */

@@ -108,6 +108,47 @@ class PlaybackControllerTest {
         server.close()
     }
 
+    @Test fun timedRenewalKeepsOldGrantUntilStatAndUsesPlayheadAtHandoff() {
+        play()
+        val normal = server.dispatcher
+        val stats = AtomicInteger()
+        val fresh = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                when (request.target) {
+                    "/v1/files/stat" -> if (stats.incrementAndGet() == 2) fresh.await(10, TimeUnit.SECONDS)
+                    "/v1/media/original-range", "/v1/media/tail-read" -> {
+                        // Hold the extractor at its first read. No real movie or decoder is needed.
+                        unblock.await(15, TimeUnit.SECONDS)
+                        return MockResponse.Builder().code(503).build()
+                    }
+                }
+                return normal.dispatch(request)
+            }
+        }
+        try {
+            main.idleFor(Duration.ofMillis(110))
+            await { clock.pending == null }
+            main.idleFor(Duration.ofSeconds(95))
+            await { stats.get() == 2 }
+            assertNull(clock.pending)
+            assertEquals(0, closed.get())
+            controller.player.seekTo(30_000)
+            controller.player.skip(true)
+            controller.player.skip(true)
+            assertEquals(50_000, controller.player.currentPosition)
+            fresh.countDown()
+            // No extra virtual time for the 100 ms user-seek debounce.
+            await { closed.get() == 1 && clock.pending == null }
+            assertEquals(50_000, clock.window.position)
+            assertEquals(2, stats.get())
+        } finally {
+            fresh.countDown()
+            controller.finish()
+            unblock.countDown()
+        }
+    }
+
     @Test fun nativeAudioUsesSupportedMedia3GroupAndRestoresItWhenReturningToOriginal() {
         play()
         fun group(language: String, support: Int = C.FORMAT_HANDLED): Tracks.Group {

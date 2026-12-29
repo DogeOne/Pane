@@ -32,7 +32,7 @@ class LocalizationTest {
 
     private fun checkText(context: Context, id: Int, expectChinese: Boolean) {
         val text = when (id) {
-            R.string.quality_choice, R.string.speed_choice, R.string.audio_choice,
+            R.string.frame_choice, R.string.quality_choice, R.string.speed_choice, R.string.audio_choice,
             R.string.subtitle_choice, R.string.subtitle_burn -> context.getString(id, "2×")
             R.string.request_failed -> UiMessage(id, 503).resolve(context)
             R.string.last_sync -> context.getString(id, context.getString(R.string.never_synced))
@@ -46,7 +46,7 @@ class LocalizationTest {
             R.string.transfer_results, R.string.transfer_notification -> context.getString(id, 1, 2, 3)
             R.string.endpoint_failed -> context.getString(id, "192.168.1.4:51113")
             R.string.remote_ready, R.string.paths_attempted -> context.getString(id, "IPv6")
-            R.string.remote_monitor -> context.getString(id, 1)
+            R.string.upload_review, R.string.remote_monitor -> context.getString(id, 1)
             R.string.remote_preset -> context.getString(id, 720, 30)
             R.string.nat_signal_status -> context.getString(id, "IPv6", "OK")
             R.string.update_available, R.string.update_version -> context.getString(id, "v1.2.0")

@@ -31,6 +31,44 @@ import java.time.Duration
 @Config(sdk = [35])
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class FilmstripScrubberTest {
+    @Test fun portraitSheetsUseDecodedByteBudgetAfterReservingOverview() {
+        assertEquals(OverviewSpec(24, 96), overviewSpec(600_001))
+        assertEquals(OverviewSpec(null, null), overviewSpec(600_000))
+        val cache = SpriteChunkCache()
+        fun sprite(w: Int, h: Int) = Sprite(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            .asImageBitmap(), 120, 240, 10, listOf(0L))
+        val global = sprite(576, 768)
+        cache.reserveOverview(global)
+        fun window(i: Int) = SpriteWindow(i, i * 1000L, (i + 1) * 1000L, sprite(1200, 1440))
+        cache.put(window(1))
+        cache.put(window(2))
+        assertNotNull(cache[1])
+        val retained = cache.put(window(3))
+        assertEquals(listOf(1, 3), retained.map { it.index })
+        assertNull(cache[2])
+        assertSame(global, FilmstripDeck(global, retained).resolve(0, 5000)!!.first)
+    }
+
+    @Test fun playerPreferencesPersistAndPipTemporarilyFitsValidVideo() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = PlayerPreferences(app)
+        for (mode in dev.pane.app.data.Framing.entries) {
+            prefs.framing = mode
+            val selected = PlayerPreferences(app).framing
+            assertEquals(mode, selected)
+            assertEquals(resizeMode(dev.pane.app.data.Framing.FIT, false), resizeMode(selected, true))
+            assertEquals(resizeMode(mode, false), resizeMode(prefs.framing, false))
+        }
+        assertEquals(android.util.Rational(16, 9), pipRatio(1920, 1080, 1f))
+        assertNull(pipRatio(0, 0, 1f))
+        assertNull(pipRatio(5000, 100, 1f))
+        assertNull(pipRatio(10, 10, Float.NaN))
+        prefs.captionSize = dev.pane.app.data.CaptionSize.LARGE
+        prefs.captionBackground = false
+        assertEquals(dev.pane.app.data.CaptionSize.LARGE, PlayerPreferences(app).captionSize)
+        assertFalse(PlayerPreferences(app).captionBackground)
+    }
+
     @Test fun durationCurveRespectsBreakpointsViewportAndCap() {
         val widths = listOf(30, 300, 1800, 7200, 10800, 14400).map { centeredTrackWidthDp(it * 1000L, 360f) }
         assertEquals(listOf(180f, 1200f, 4200f, 9600f, 13200f, 15000f), widths)
@@ -154,7 +192,7 @@ class FilmstripScrubberTest {
             index = i, startMs = i * 300_000L, endMs = (i + 1) * 300_000L,
             sprite = Sprite(bitmap, 16, 9, 1, listOf(i * 300_000L))
         )
-        val cache = SpriteChunkCache(maxChunks = 5)
+        val cache = SpriteChunkCache(budget = 5 * 16 * 9 * 4)
         for (i in 0 until 5) cache.put(window(i))
         // Touch index 0 so index 1 becomes the least recently used entry.
         assertNotNull(cache[0])

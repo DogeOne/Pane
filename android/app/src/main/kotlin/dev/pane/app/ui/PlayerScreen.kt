@@ -53,7 +53,11 @@ import dev.pane.app.data.ScrubberMode
 import dev.pane.app.player.Movie
 import dev.pane.app.player.PlaybackController
 import dev.pane.app.player.SubtitleCue
-import dev.pane.app.player.WebVttParser
+import dev.pane.app.player.CaptionIndex
+import dev.pane.app.player.UnifiedTimelinePlayer
+import dev.pane.app.data.CaptionSize
+import dev.pane.app.data.Framing
+import android.util.Rational
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -62,7 +66,26 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-private enum class Menu { QUALITY, SPEED, AUDIO, SUBTITLES }
+private enum class Menu { QUALITY, SPEED, AUDIO, SUBTITLES, FRAMING }
+
+internal fun resizeMode(framing: Framing, pip: Boolean) = when (if (pip) Framing.FIT else framing) {
+    Framing.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+    Framing.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    Framing.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+}
+
+internal fun pipRatio(width: Int, height: Int, pixelRatio: Float): Rational? {
+    if (width <= 0 || height <= 0 || !pixelRatio.isFinite() || pixelRatio <= 0) return null
+    val ratio = width.toDouble() * pixelRatio / height
+    if (ratio !in (1.0 / 2.39)..2.39) return null
+    return if (pixelRatio == 1f) Rational(width, height) else Rational((ratio * 10000).roundToInt(), 10000)
+}
+
+private class CaptionStyle(val prefs: PlayerPreferences) {
+    var size by mutableStateOf(prefs.captionSize)
+    var background by mutableStateOf(prefs.captionBackground)
+}
+
 private val speeds = listOf(.5f, .75f, 1f, 1.25f, 1.5f, 2f, 2.5f, 3f)
 private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×"
 
@@ -74,6 +97,8 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
     if (movie.audioOnly) return AudioPlayer(movie, player, vm::back)
     val duration = movie.duration
     val preferences = remember(activity) { PlayerPreferences(activity) }
+    var framing by remember(preferences) { mutableStateOf(preferences.framing) }
+    val captions = remember(preferences) { CaptionStyle(preferences) }
     var scrubberMode by remember(preferences) { mutableStateOf(preferences.scrubberMode) }
     val window = activity.window
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -117,20 +142,11 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
         }
     }
     if (ready) LaunchedEffect(movie) { vm.loadFilmstrip(movie) }
-    val globalSprite = vm.sprite
-    val playbackWindow = if (scrubberMode == ScrubberMode.CENTERED_SCROLL && globalSprite != null) {
-        planFilmstripWindow(duration, position, globalSprite.times.size)?.index
-    } else null
-    LaunchedEffect(movie, scrubberMode, globalSprite, playbackWindow) {
-        if (scrubberMode == ScrubberMode.CENTERED_SCROLL && globalSprite != null && playbackWindow != null) {
-            vm.requestFilmstripWindow(movie, position, debounceMs = 0L)
-        }
-    }
-    LaunchedEffect(movie, scrubberMode, globalSprite, preview) {
-        val target = preview
-        if (scrubberMode == ScrubberMode.CENTERED_SCROLL && globalSprite != null && target != null) {
-            vm.requestFilmstripWindow(movie, target, debounceMs = 180L)
-        }
+    val windowSpec = if (scrubberMode == ScrubberMode.CENTERED_SCROLL && vm.overviewAttempted && !pip)
+        planFilmstripWindow(duration, preview ?: position, vm.sprite?.times?.size ?: 0) else null
+    LaunchedEffect(movie, windowSpec) {
+        if (windowSpec == null) vm.cancelFilmstripWindow()
+        else vm.requestFilmstripWindow(movie, preview ?: position, if (preview == null) 0L else 180L)
     }
 
     fun show() { visible = true; interaction++ }
@@ -148,7 +164,8 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
         interaction++
     }
     fun jump(direction: Int) {
-        seek(player.currentPosition + direction * 10_000L)
+        player.skip(direction > 0)
+        position = player.currentPosition
         hint(activity.getString(if (direction < 0) R.string.seek_back else R.string.seek_forward), direction)
     }
     fun toggle() {
@@ -176,13 +193,14 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
         AndroidView(factory = { context ->
             PlayerView(context).apply {
                 useController = false
-                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                 this.player = player
             }
-        }, modifier = Modifier.fillMaxSize(), onRelease = { it.player = null })
+        }, modifier = Modifier.fillMaxSize(), onRelease = { it.player = null }, update = {
+            it.resizeMode = resizeMode(framing, pip)
+        })
         if (preview == null && controller.activeSubtitleCues.isNotEmpty()) {
             Captions(player, controller.activeSubtitleCues, if (visible && !locked && !pip) controlsHeight else 0,
-                pip, Modifier.align(Alignment.BottomCenter))
+                pip, captions, Modifier.align(Alignment.BottomCenter))
         }
         if (pip) return@Box
         Box(Modifier.fillMaxSize().pointerInput(player, locked) {
@@ -287,6 +305,8 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                     if (activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
                         GlyphButton(Glyph.Pip, R.string.pip) {
                             val params = PictureInPictureParams.Builder().apply {
+                                val size = player.videoSize
+                                pipRatio(size.width, size.height, size.pixelWidthHeightRatio)?.let { setAspectRatio(it) }
                                 val rect = Rect()
                                 if (window.decorView.getGlobalVisibleRect(rect)) setSourceRectHint(rect)
                                 // Authentication shares this activity. Only an explicit tap on a movie may enter PiP.
@@ -317,10 +337,15 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                     val hasTracks = movie.audioTracks.isNotEmpty() || movie.subtitleTracks.isNotEmpty()
                     val inline = width >= 580.dp
                     val open: (Menu?) -> Unit = { menu = it; show() }
-                    if (hasTracks && !inline) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TrackChoices(movie, controller, menu, open)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
+                        val modes = listOf(stringResource(R.string.frame_fit), stringResource(R.string.frame_zoom),
+                            stringResource(R.string.frame_fill))
+                        Choice(modes[framing.ordinal], modes, R.string.frame_choice, menu == Menu.FRAMING,
+                            { open(if (it) Menu.FRAMING else null) }) {
+                            framing = Framing.entries[it]
+                            preferences.framing = framing
                         }
+                        if (hasTracks && !inline) TrackChoices(movie, controller, menu, open, captions)
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         val separate = width < 360.dp || (hasTracks && inline && width < 740.dp)
@@ -329,7 +354,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                             lineHeight = 16.sp, maxLines = 2)
                         MuteButton(player, muted) { muted = it; show() }
                         if (hasTracks && inline) {
-                            TrackChoices(movie, controller, menu, open)
+                            TrackChoices(movie, controller, menu, open, captions)
                             Spacer(Modifier.width(6.dp))
                         }
                         val labels = Quality.entries.map { stringResource(it.labelRes) }
@@ -363,7 +388,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
     }
 }
 
-@Composable private fun AudioPlayer(movie: Movie, player: Player, back: () -> Unit) {
+@Composable private fun AudioPlayer(movie: Movie, player: UnifiedTimelinePlayer, back: () -> Unit) {
     var position by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     var playing by remember { mutableStateOf(false) }
@@ -413,7 +438,7 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(22.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SkipButton(false) { player.seekTo((position - 10_000).coerceAtLeast(0)) }
+                    SkipButton(false) { player.skip(false) }
                     FilledIconButton({
                         if (playing) player.pause() else {
                             if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
@@ -423,24 +448,24 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
                         Icon((if (playing) Glyph.Pause else Glyph.Play).image,
                             stringResource(if (playing) R.string.pause else R.string.play), Modifier.size(38.dp))
                     }
-                    SkipButton(true) { if (duration > 0) player.seekTo(minOf(duration, position + 10_000)) }
+                    SkipButton(true) { if (duration > 0) player.skip(true) }
                 }
             }
         }
     }
 }
 
-@Composable private fun Captions(player: Player, cues: List<SubtitleCue>, controlsHeight: Int, pip: Boolean, modifier: Modifier) {
+@Composable private fun Captions(player: Player, cues: List<SubtitleCue>, controlsHeight: Int, pip: Boolean,
+                                 style: CaptionStyle, modifier: Modifier) {
     var text by remember(cues) { mutableStateOf("") }
     LaunchedEffect(player, cues) {
-        var previous = -1L
+        val index = withContext(Dispatchers.Default) { CaptionIndex(cues) }
+        var previous = emptyList<SubtitleCue>()
         while (true) {
-            val at = player.currentPosition
-            if (at != previous) {
-                text = withContext(Dispatchers.Default) {
-                    WebVttParser.activeAt(cues, at).joinToString("\n") { it.text }
-                }
-                previous = at
+            val active = index.at(player.currentPosition)
+            if (active !== previous) {
+                text = active.joinToString("\n") { it.text }
+                previous = active
             }
             delay(if (player.isPlaying) 50L else 150L)
         }
@@ -452,10 +477,10 @@ private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×
     }, label = "captions")
     if (text.isNotBlank()) {
         Text(text, modifier.padding(bottom = inset).padding(horizontal = if (pip) 6.dp else 20.dp)
-            .background(Color.Black.copy(.72f), RoundedCornerShape(12.dp))
+            .background(Color.Black.copy(if (style.background) .72f else 0f), RoundedCornerShape(12.dp))
             .padding(horizontal = if (pip) 6.dp else 14.dp, vertical = if (pip) 2.dp else 6.dp),
             color = Color.White, textAlign = TextAlign.Center, fontWeight = FontWeight.Medium,
-            fontSize = if (pip) 12.sp else 19.sp, lineHeight = if (pip) 15.sp else 25.sp)
+            fontSize = if (pip) 12.sp else style.size.sp.sp, lineHeight = if (pip) 15.sp else (style.size.sp + 6).sp)
     }
 }
 
@@ -474,7 +499,7 @@ internal fun trackLabel(track: Track, locale: Locale): String {
     return if (language.isNullOrBlank()) codec else "$language ($codec)"
 }
 
-@Composable private fun RowScope.TrackChoices(movie: Movie, controller: PlaybackController, menu: Menu?, open: (Menu?) -> Unit) {
+@Composable private fun RowScope.TrackChoices(movie: Movie, controller: PlaybackController, menu: Menu?, open: (Menu?) -> Unit, captions: CaptionStyle) {
     val locale = LocalConfiguration.current.locales[0]
     @Composable fun tracksChoice(type: Menu, tracks: List<Track>, title: Int, initial: Int,
                                  selected: String, choose: (String) -> Unit) {
@@ -488,7 +513,22 @@ internal fun trackLabel(track: Track, locale: Locale): String {
         }
         val current = choices[tracks.indexOfFirst { it.id == selected } + 1]
         Choice(current, choices, title, menu == type, { open(if (it) type else null) },
-            Modifier.weight(1f, fill = false), showTitle = true) { index ->
+            Modifier.weight(1f, fill = false), showTitle = true, extra = {
+                if (type == Menu.SUBTITLES && tracks.any { it.subtitleKind == "text" }) {
+                    HorizontalDivider()
+                    val sizes = listOf(R.string.caption_small, R.string.caption_medium, R.string.caption_large)
+                    CaptionSize.entries.forEach { size ->
+                        DropdownMenuItem(text = { Text(stringResource(sizes[size.ordinal])) },
+                            trailingIcon = { if (size == captions.size) Icon(Glyph.Check.image, null) },
+                            onClick = { captions.size = size; captions.prefs.captionSize = size })
+                    }
+                    DropdownMenuItem(text = { Text(stringResource(R.string.caption_background)) },
+                        trailingIcon = { Switch(captions.background, null) }, onClick = {
+                            captions.background = !captions.background
+                            captions.prefs.captionBackground = captions.background
+                        })
+                }
+            }) { index ->
             choose(tracks.getOrNull(index - 1)?.id ?: if (type == Menu.AUDIO) "default" else "none")
         }
     }
@@ -521,7 +561,7 @@ internal fun trackLabel(track: Track, locale: Locale): String {
 
 @Composable private fun Choice(label: String, choices: List<String>, description: Int, expanded: Boolean,
                                expand: (Boolean) -> Unit, modifier: Modifier = Modifier, showTitle: Boolean = false,
-                               select: (Int) -> Unit) {
+                               extra: @Composable () -> Unit = {}, select: (Int) -> Unit) {
     val text = stringResource(description, label)
     Box(modifier) {
         Surface({ expand(true) }, Modifier.semantics { contentDescription = text },
@@ -535,6 +575,7 @@ internal fun trackLabel(track: Track, locale: Locale): String {
                     if (value == label) Icon(Glyph.Check.image, null)
                 }, onClick = { expand(false); select(index) })
             }
+            extra()
         }
     }
 }

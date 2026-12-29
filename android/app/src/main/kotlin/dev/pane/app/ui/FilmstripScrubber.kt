@@ -122,9 +122,7 @@ internal fun layoutCenteredTiles(
         (durationMs * (px.toDouble() / totalPx.toDouble()).coerceIn(0.0, 1.0)).roundToLong()
 
     val tiles = mutableListOf<TrackTile>()
-    val covered = deck.chunks
-        .filter { it.sprite.times.isNotEmpty() && it.endMs > it.startMs }
-        .sortedBy { it.startMs }
+    val covered = deck.covered
 
     fun emitUniformTiles(sprite: Sprite, startPx: Float, endPx: Float, isDetail: Boolean) {
         val clipStart = maxOf(startPx, visStart)

@@ -18,6 +18,10 @@ import org.robolectric.Robolectric
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import java.io.IOException
+import kotlinx.coroutines.*
+import org.robolectric.RuntimeEnvironment
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.time.Instant
 
 @RunWith(RobolectricTestRunner::class)
@@ -175,6 +179,108 @@ class UnifiedTimelineTest {
         listOf("", part.replace("true", "false"), part.replace("1000", "1001"), "$part,$part").forEach {
             assertThrows(IllegalArgumentException::class.java) { parse(it) }
         }
+    }
+
+    @Test fun timedGrantsSkipSeekDelayAndNeverRestartEndedMedia() {
+        val now = Instant.now()
+        val grant = GrantRenewal(0, now.plusSeconds(100))
+        assertFalse(renewalDue(grant, 89_999, now, false, 10, duration))
+        assertTrue(renewalDue(grant, 90_000, now, false, 10, duration))
+        assertTrue(renewalDue(grant, 0, now.plusSeconds(85), false, 10, duration))
+        assertFalse(renewalDue(grant, 90_000, now, true, 10, duration))
+        assertFalse(renewalDue(grant, 90_000, now, false, duration, duration))
+        assertEquals(0L, startDelayMs(true))
+        assertEquals(100L, startDelayMs(false))
+    }
+
+    @Test fun liveAndPendingSkipsAccumulateForVideoAndAudioAndKeepPrivateTitle() {
+        for (time in listOf(clock, PlaybackTimelineCoordinator.streamingAudio().apply { nativeDuration(duration) })) {
+            time.restart(30_000L, Quality.ORIGINAL)
+            val player = UnifiedTimelinePlayer(LocalPlayer(), { time.seek(it) }, {})
+            player.clock = time
+            assertEquals(10_000L, player.seekForwardIncrement)
+            assertEquals(10_000L, player.seekBackIncrement)
+            player.skip(true)
+            player.skip(true)
+            assertEquals(50_000L, time.pending?.target)
+            player.skip(false)
+            assertEquals(40_000L, time.pending?.target)
+            assertEquals("Pane", player.currentMediaItem!!.mediaMetadata.title)
+        }
+    }
+
+    @Test fun slowPutDoesNotBlockRoomAndOnlyNewestSampleWaits() = runBlocking {
+        val movie = Movie("host", "share", "film", fileVersion(), duration)
+        val blocked = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        val saved = CountDownLatch(1)
+        val puts = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val failures = java.util.concurrent.CopyOnWriteArrayList<Exception>()
+        val store = ResumeProgress(movie, { null }, { null }, { if (it.positionMs == 200L) saved.countDown() }, { at, _ ->
+            puts.add(at)
+            started.countDown()
+            blocked.await(5, TimeUnit.SECONDS)
+        })
+        val job = SupervisorJob()
+        val writer = ProgressWriter(CoroutineScope(Dispatchers.IO + job))
+        try {
+            writer.submit(store, 1L) { failures.add(it) }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            for (at in 2L..200L) writer.submit(store, at) { failures.add(it) }
+            assertTrue(saved.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf(1L), puts)
+        } finally {
+            blocked.countDown()
+            job.complete()
+            job.join()
+        }
+        assertTrue(failures.isEmpty())
+        assertEquals(listOf(1L, 200L), puts)
+    }
+
+    @Test fun missingPreviouslyObservedPcProgressResetsOfflineFallback() {
+        val movie = Movie("host", "share", "film", fileVersion(), duration)
+        var local: PlaybackProgressEntity? = null
+        var remote: SavedProgress? = SavedProgress(movie.version, 30_000, duration, Instant.EPOCH)
+        var offline = false
+        val resume = ResumeProgress(movie, { if (offline) throw IOException() else remote }, { local },
+            { local = it }, { _, _ -> throw IOException() })
+        assertEquals(30_000, resume.load())
+        assertThrows(IOException::class.java) { resume.save(90_000) }
+        remote = null
+        assertEquals(0, resume.load())
+        offline = true
+        assertEquals(0, resume.load())
+    }
+
+    @Test fun disconnectedCheckpointSurvivesReopenUntilPcRecordChangesOrCompletes() {
+        val movie = Movie("host", "share", "film", fileVersion(), duration)
+        val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("ack", 0)
+        var local: PlaybackProgressEntity? = null
+        var remote = SavedProgress(movie.version, 10_000, duration, Instant.EPOCH)
+        var fail = true
+        fun open() = ResumeProgress(movie, { remote }, { local }, { local = it },
+            { _, _ -> if (fail) throw IOException() }, prefs)
+        assertEquals(10_000, open().load())
+        assertThrows(IOException::class.java) { open().save(31_000) }
+        assertEquals(31_000, open().load())
+        remote = remote.copy(updatedAt = Instant.EPOCH.plusSeconds(1))
+        assertEquals(10_000, open().load())
+        fail = false
+        open().save(20_000)
+        remote = remote.copy(positionMs = 20_000, updatedAt = Instant.EPOCH.plusSeconds(2))
+        open().confirm(20_000, dev.pane.app.transport.MediaCall())
+        fail = true
+        assertThrows(IOException::class.java) { open().save(42_000) }
+        assertEquals(42_000, open().load())
+        remote = remote.copy(updatedAt = Instant.EPOCH.plusSeconds(3))
+        assertEquals(20_000, open().load())
+        assertThrows(IOException::class.java) { open().save(duration) }
+        assertEquals(0, open().load())
+        remote = remote.copy(positionMs = 0, updatedAt = Instant.EPOCH.plusSeconds(3))
+        assertEquals(0, open().load())
+        remote = remote.copy(version = fileVersion(333), positionMs = 100)
+        assertEquals(0, open().load())
     }
 
     @Test fun resumePrefersPcFallsBackToRoomAndSavesBoth() {

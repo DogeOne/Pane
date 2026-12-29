@@ -471,6 +471,78 @@ class LanMvpFlowTest {
         }
     }
 
+    @Test fun galleryRefreshesShiftedPrefixAndDownloadsSwipedPhotoWithFreshStat() = Fixture().use { fixture ->
+        with(fixture) {
+            val bytes = byteArrayOf(1, 2, 3, 4)
+            val version = fileVersion(bytes.size.toLong()).canonical
+            val hash = bytes.sha256().hex()
+            server.serveMovie()
+            val normal = server.dispatcher
+            val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val identity = repo.identity.id
+            fun photo(name: String, grant: String) =
+                """{"kind":"entry","fileId":"$grant","name":"$name.jpg","isDirectory":false,"fileVersion":$version,"expiresAt":"2030-01-01T00:00:00Z"}"""
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val result = MockResponse.Builder()
+                    if (request.target == "/v1/shares") return result.body(
+                        "[${permissions("videos", stat = true, preview = true, download = true, recycle = true)}]").build()
+                    if (request.target == "/v1/trash/tag") {
+                        seen.add("trash")
+                        return result.body("""{"id":"tag","shareId":"videos","relativePath":"a.jpg","name":"a.jpg","isDirectory":false,"fileVersion":$version,"taggedByDevice":"$identity","taggedAt":"2026-12-28T01:02:03Z"}""").build()
+                    }
+                    if (!request.target.startsWith("/v1/files/")) return normal.dispatch(request)
+                    val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                    val fields = envelope.getAsJsonObject("payload")
+                    val body = when (fields.string("kind")) {
+                        "browse" -> if ("trash" in seen) {
+                            """{"kind":"page","entries":[${photo("b", "fresh")},${photo("c", "next")}],"nextCursor":"updated"}"""
+                        } else """{"kind":"page","entries":[${photo("a", "a")},${photo("b", "b")}],"nextCursor":"stale"}"""
+                        "stat" -> {
+                            seen.add(fields.getAsJsonObject("target").string("relativePath"))
+                            photo("c", "download")
+                        }
+                        "download" -> {
+                            seen.add(fields.string("fileId"))
+                            """{"kind":"download_chunk","fileId":"download","fileVersion":$version,"offset":"0","dataBase64Url":"${bytes.base64Url()}","sha256":"$hash"}"""
+                        }
+                        else -> """{"kind":"download_complete","fileId":"download","fileVersion":$version,"wholeFileSha256":"$hash"}"""
+                    }
+                    envelope.add("payload", Wire.parse(body.toByteArray()))
+                    return result.body(envelope.toString()).build()
+                }
+            }
+            connectHost()
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            val tapped = vm.state.entries.last()
+            val gate = AuthGate(Prompt { _, _, done -> done(true) }, { 10L })
+            gate.unlock { assertTrue(it) }
+            vm.actions(vm.state.entries.first())
+            vm.tagTrash(checkNotNull(vm.state.selection), gate)
+            await { !vm.state.busy }
+            assertTrue(vm.state.cursorStale)
+            vm.choose(tapped)
+            await { !vm.state.busy }
+            assertEquals(Screen.IMAGE, vm.state.screen)
+            assertEquals("fresh", vm.state.image?.fileId)
+            assertEquals("updated", vm.state.nextCursor)
+            assertEquals(listOf("b.jpg", "c.jpg"), vm.state.entries.map { it.name })
+            val swiped = checkNotNull(vm.state.photoSelection(vm.state.entries.last()))
+            val sdk = Build.VERSION.SDK_INT
+            try {
+                ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 28)
+                vm.savePhoto(swiped)
+                await { !vm.state.busy }
+                assertEquals(UiMessage(R.string.downloaded_private), vm.state.message)
+                assertEquals(listOf("trash", "c.jpg", "download"), seen)
+                assertEquals(Screen.IMAGE, vm.state.screen)
+            } finally {
+                ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", sdk)
+            }
+        }
+    }
+
     @Test fun softTrashRequiresStrongApprovalPreservesBothScrollAnchorsAndRestores() = Fixture().use {
         with(it) {
             server.serveMovie()

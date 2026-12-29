@@ -387,4 +387,17 @@
     <string name="remote_no_text">No text on PC clipboard</string>
     <string name="remote_send_enter">Send + Enter</string>
     <string name="remote_diagnostics">Stream statistics</string>
+    <string name="upload_review">Uploads to check · %1$d. Review unresolved files on the PC.</string>
+    <string name="upload_check">Check result</string>
+    <string name="frame_fit">Fit</string>
+    <string name="frame_zoom">Zoom (Crop)</string>
+    <string name="frame_fill">Fill (Stretch)</string>
+    <string name="frame_choice">Video framing · %1$s</string>
+    <string name="caption_small">Small captions</string>
+    <string name="caption_medium">Medium captions</string>
+    <string name="caption_large">Large captions</string>
+    <string name="caption_background">Dark background</string>
+    <string name="photo_save">Save</string>
+    <string name="photo_share">Share</string>
+    <string name="upload_still_pending">The PC could not confirm all uploads. No files were sent again.</string>
 </resources>

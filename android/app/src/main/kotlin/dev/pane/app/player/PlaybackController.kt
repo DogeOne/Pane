@@ -21,7 +21,6 @@ import dev.pane.app.transport.HostKeyChangedException
 import dev.pane.app.transport.MediaCall
 import dev.pane.app.transport.withCall
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
@@ -33,6 +32,7 @@ internal enum class PlaybackCloseReason {
 internal data class PlaybackRequest(
     val movie: Movie, val resume: Long, val progress: ResumeProgress,
     val connect: ((Long) -> Unit) -> PaneLanApi,
+    val routeValid: () -> Boolean = { true },
     val finished: (PlaybackCloseReason) -> Unit
 )
 
@@ -58,18 +58,27 @@ internal fun nativeAudioOverride(tracks: Tracks, audio: List<Track>, id: String)
 
 private suspend fun PaneLanApi.playbackEntry(movie: Movie): Entry {
     val entry = withCall { stat(movie.share, movie.path, it) }
-    if (entry.directory || entry.version != movie.version) throw MediaVersionMismatchException()
+    if (entry.directory || entry.version != movie.version || entry.name != movie.path.substringAfterLast('/')) throw MediaVersionMismatchException()
     return entry
 }
+
+internal fun renewalDue(grant: GrantRenewal, elapsed: Long, wall: Instant, ended: Boolean,
+                        position: Long, duration: Long) =
+    !ended && position < duration && grant.due(elapsed, wall)
+
+internal fun startDelayMs(timed: Boolean) = if (timed) 0L else 100L
 
 /** Service-owned. Only the loader, grant acquisition and persistence use worker threads. */
 internal class PlaybackController(context: Context) : Player.Listener {
     private val main = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val work = SupervisorJob()
     private val io = CoroutineScope(work + Dispatchers.IO)
-    private val saves = Channel<Pair<PlaybackRequest, Long>>(Channel.UNLIMITED)
+    private val saves = ProgressWriter(io)
+    private var warming: Job? = null
     private val exo = ExoPlayer.Builder(context)
         .setAudioAttributes(AudioAttributes.DEFAULT, true)
+        .setSeekBackIncrementMs(SKIP_MS)
+        .setSeekForwardIncrementMs(SKIP_MS)
         .setHandleAudioBecomingNoisy(true)
         .setWakeMode(C.WAKE_MODE_NETWORK)
         .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(5_000, 15_000, 750, 1_500)
@@ -102,31 +111,22 @@ internal class PlaybackController(context: Context) : Player.Listener {
         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
         exo.addListener(this)
-        io.launch {
-            for ((request, at) in saves) {
-                try { withCall { request.progress.save(at, it) } }
-                catch (e: Exception) {
-                    // Transient progress failures can retry from Room. Never ignore a changed pin.
-                    if (e is MediaVersionMismatchException || e is HostKeyChangedException)
-                        main.launch { if (request === current) failed(e) }
-                }
-            }
-        }
         main.launch {
             while (isActive) {
                 delay(5_000)
-                checkpoint()
                 val time = player.clock ?: continue
+                val ended = player.playbackState == Player.STATE_ENDED
+                if (!ended) checkpoint()
                 val media = loads ?: continue
-                if (media.renewal.due(SystemClock.elapsedRealtime(), Instant.now())) {
-                    // A new connection releases the previous pin, so its expiry cannot taint the new epoch.
-                    start(time.restart(player.currentPosition, time.quality, time.mode == Mode.TRANSCODE_HLS))
+                val playhead = player.currentPosition
+                if (renewalDue(media.renewal, SystemClock.elapsedRealtime(), Instant.now(), ended,
+                        playhead, time.durationMs)) {
+                    if (warming?.isActive != true) warm(media, time)
                     continue
                 }
                 // A slow diagnostics call must not block the next grant renewal check.
-                if (heartbeat?.isActive == true) continue
+                if (ended || playhead >= time.durationMs || heartbeat?.isActive == true) continue
                 val session = time.sessionId
-                val playhead = player.currentPosition
                 val report = time.window.copy(position = playhead)
                 heartbeat = launch {
                     try {
@@ -153,10 +153,14 @@ internal class PlaybackController(context: Context) : Player.Listener {
         start(time.restart(request.resume, Quality.ORIGINAL))
     }
 
-    fun checkpoint() {
+    fun checkpoint(completed: Boolean = player.playbackState == Player.STATE_ENDED) {
         val request = current ?: return
         if (request.movie.audioOnly) return
-        saves.trySend(request to player.currentPosition)
+        val at = if (completed) request.movie.duration else player.currentPosition
+        saves.submit(request.progress, at) { error ->
+            if (error is MediaVersionMismatchException || error is HostKeyChangedException)
+                main.launch { if (current === request) failed(error) }
+        }
     }
 
     override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
@@ -263,6 +267,10 @@ internal class PlaybackController(context: Context) : Player.Listener {
 
     private fun seek(target: Long) {
         val time = player.clock ?: return
+        if (player.playbackState == Player.STATE_ENDED &&
+            loads?.renewal?.due(SystemClock.elapsedRealtime(), Instant.now()) == true) {
+            return start(time.restart(target, time.quality, time.mode == Mode.TRANSCODE_HLS), timed = true)
+        }
         val change = time.seek(target)
         if (change != null) {
             start(change)
@@ -275,6 +283,8 @@ internal class PlaybackController(context: Context) : Player.Listener {
     }
 
     private fun retire(session: String?) {
+        warming?.cancel()
+        warming = null
         heartbeat?.cancel()
         heartbeat = null
         val pending = opening
@@ -296,7 +306,72 @@ internal class PlaybackController(context: Context) : Player.Listener {
         }
     }
 
-    private fun start(plan: PlaybackTimelineCoordinator.Start) {
+    private data class Grant(val api: PaneLanApi, val entry: Entry, val renewal: GrantRenewal)
+
+    private suspend fun acquire(request: PlaybackRequest, prewarm: Boolean = false): Grant {
+        check(request.routeValid())
+        var opened: PaneLanApi? = null
+        try {
+            return withContext(Dispatchers.IO) {
+                val seen = AtomicBoolean()
+                val client = request.connect {
+                    if (seen.getAndSet(true)) main.launch {
+                        if (current === request && (loads?.api === opened || starting?.first === opened)) changed()
+                    }
+                }.also { opened = it }
+                val started = SystemClock.elapsedRealtime()
+                val entry = if (prewarm) {
+                    // Leave room for a cold restart within the grant's 15-second margin.
+                    withTimeoutOrNull(8_000L) { client.playbackEntry(request.movie) }
+                        ?: throw IOException("Playback grant renewal timed out")
+                } else client.playbackEntry(request.movie)
+                client.requireActive()
+                if (client.mediaRevision != 0L) throw MediaVersionMismatchException()
+                Grant(client, entry, GrantRenewal(started, entry.expiresAt))
+            }
+        } catch (e: Exception) {
+            withContext(NonCancellable + Dispatchers.IO) { opened?.close() }
+            throw e
+        }
+    }
+
+    // Keep the current source and pin live during TLS and stat. Only the handoff changes
+    // the timeline, so a pause or an in-window seek during acquisition is preserved.
+    private fun warm(old: MediaLoads, time: PlaybackTimelineCoordinator) {
+        val request = current ?: return
+        warming = main.launch {
+            var grant: Grant? = null
+            try {
+                grant = acquire(request, prewarm = true)
+                if (current !== request || loads !== old || time.pending != null) return@launch
+                check(request.routeValid())
+                old.verify()
+                grant.api.requireActive()
+                val target = player.currentPosition
+                if (player.playbackState == Player.STATE_ENDED || target >= time.durationMs) return@launch
+                warming = null
+                val plan = time.restart(target, time.quality, time.mode == Mode.TRANSCODE_HLS)
+                start(plan, timed = true, prepared = grant)
+                grant = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isActive || current !== request || loads !== old) return@launch
+                warming = null
+                when {
+                    e is HostKeyChangedException || e is MediaVersionMismatchException ||
+                        e is LanFailure && e.unauthorized() || !request.routeValid() -> failed(e)
+                    player.playbackState != Player.STATE_ENDED && player.currentPosition < time.durationMs ->
+                        start(time.restart(player.currentPosition, time.quality, time.mode == Mode.TRANSCODE_HLS),
+                            timed = true)
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) { grant?.api?.close() }
+            }
+        }
+    }
+
+    private fun start(plan: PlaybackTimelineCoordinator.Start, timed: Boolean = false, prepared: Grant? = null) {
         val request = current ?: return
         val time = player.clock ?: return
         val audio = selectedAudioTrackId
@@ -308,34 +383,29 @@ internal class PlaybackController(context: Context) : Player.Listener {
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
         player.refresh()
         opening = main.launch {
-            delay(100) // Coalesce scrubbing and headset repeats, including while a previous start is pending.
-            cleanup?.join()
-            val seen = AtomicBoolean()
-            var api: PaneLanApi? = null
+            var api: PaneLanApi? = prepared?.api
             var delivery: Delivery? = null
             var installed = false
             try {
-                val client = withContext(Dispatchers.IO) {
-                    request.connect {
-                        if (seen.getAndSet(true)) main.launch {
-                            if (current === request && (loads?.api === api || starting?.first === api)) changed()
-                        }
-                    }.also { api = it }
-                }
+                delay(startDelayMs(timed))
+                if (!timed) cleanup?.join()
+                val (client, entry, renewal) = prepared ?: acquire(request)
+                api = client
+                check(request.routeValid())
                 val call = MediaCall()
                 starting = client to call
                 val movie = request.movie
-                val (entry, renewal) = withContext(Dispatchers.IO) {
-                    val statStartedMs = SystemClock.elapsedRealtime()
-                    val entry = client.playbackEntry(movie)
+                withContext(Dispatchers.IO) {
                     if (plan.quality != Quality.ORIGINAL) {
                         // The daemon accepts a start strictly before EOF.
                         val at = minOf(plan.target, movie.duration - 1)
                         delivery = client.startPlayback(StartRequest(entry.fileId, entry.version, at, plan.quality,
                             plan.hls, audioTrack = audio, subtitleTrack = burn), call)
                     }
-                    entry to GrantRenewal(statStartedMs, entry.expiresAt)
+                    client.requireActive()
+                    if (client.mediaRevision != 0L) throw MediaVersionMismatchException()
                 }
+                check(request.routeValid())
                 if (current !== request || !time.install(plan, delivery)) return@launch
                 starting = null
                 val media = MediaLoads(client, renewal) {
@@ -366,7 +436,11 @@ internal class PlaybackController(context: Context) : Player.Listener {
                 if (current !== request || !isActive) return@launch
                 if (e is LanFailure && e.status in setOf(413, 422, 500) && !plan.hls && plan.quality != Quality.ORIGINAL)
                     start(time.restart(plan.target, plan.quality, hls = true))
-                else failed(e)
+                else if (prepared != null && request.routeValid() && e is IOException &&
+                    e !is MediaVersionMismatchException &&
+                    !(e is LanFailure && e.unauthorized())) {
+                    start(time.restart(plan.target, plan.quality, plan.hls), timed = true)
+                } else failed(e)
             } finally {
                 val opened = api
                 if (opened != null && !installed) {
@@ -407,7 +481,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
     }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
-        if (playbackState == Player.STATE_ENDED) checkpoint()
+        if (playbackState == Player.STATE_ENDED) checkpoint(completed = true)
     }
 
     private fun LanFailure.unauthorized() = denied || status == 401 || status == 403
@@ -443,7 +517,6 @@ internal class PlaybackController(context: Context) : Player.Listener {
     fun release() {
         finish()
         main.cancel()
-        saves.close()
         work.complete()
         exo.removeListener(this)
         player.release()
