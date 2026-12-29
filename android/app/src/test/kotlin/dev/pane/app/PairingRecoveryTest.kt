@@ -2,6 +2,7 @@ package dev.pane.app
 
 import android.content.SharedPreferences
 import androidx.room.Room
+import androidx.room.RoomDatabase
 import com.google.gson.JsonObject
 import dev.pane.app.data.*
 import dev.pane.app.protocol.*
@@ -58,7 +59,9 @@ class PairingRecoveryTest {
     @Volatile private var wireError: Throwable? = null
 
     private fun open(preferences: SharedPreferences = prefs) {
-        db = Room.databaseBuilder(app, PaneDatabase::class.java, "recover.db").allowMainThreadQueries().build()
+        db = Room.databaseBuilder(app, PaneDatabase::class.java, "recover.db")
+            .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
+            .allowMainThreadQueries().build()
         repo = PaneRepository(db, protector, preferences) { now }
     }
 
