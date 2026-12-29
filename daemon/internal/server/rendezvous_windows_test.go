@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json/v2"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -536,4 +537,169 @@ func TestAnnounceBeforeSTUN(t *testing.T) {
 	_, err = conn.WriteToUDP(append(req[:], 0, 1, 0, 8, 0, 1, 0x30, 0x39, 203, 0, 113, 44), from)
 	must(t, err)
 	read(2)
+}
+
+func TestRelaySwapResyncAndReplay(t *testing.T) {
+	host, _ := launch(t, t.TempDir())
+	var current atomic.Pointer[signalrelay.Relay]
+	current.Store(signalrelay.New(signalrelay.Config{}))
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			gets.Add(1)
+		}
+		current.Load().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	phone, sender := rendezvousPhone(t, host, srv.URL)
+	receiver, err := signaling.NewMailbox(host.db, "phone", srv.URL)
+	must(t, err)
+	defer receiver.Close()
+	channel, err := sender.Channel(host.db.LocalID(), time.Now())
+	must(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cursor := &relayCursor{channel: channel}
+	query := func() signaling.SignedRendezvous {
+		q, err := signaling.SignRendezvous(phone, signaling.Rendezvous{Kind: signaling.Query, HostID: host.db.LocalID(), DeviceID: "phone"})
+		must(t, err)
+		return q
+	}
+	old := query()
+	for range 5 {
+		must(t, sender.Post(ctx, channel, old))
+	}
+	batch, err := cursor.poll(ctx, receiver)
+	must(t, err)
+	if len(batch) != 5 || cursor.after != 5 || cursor.boot == "" {
+		t.Fatal(len(batch), cursor)
+	}
+	_, err = signaling.VerifyRendezvous(host.db, "phone", batch[0])
+	must(t, err)
+	previous := cursor.boot
+	current.Store(signalrelay.New(signalrelay.Config{}))
+	fresh := query()
+	must(t, sender.Post(ctx, channel, old))
+	receipt, err := sender.PostWithReceipt(ctx, channel, fresh)
+	must(t, err)
+	batch, err = cursor.poll(ctx, receiver)
+	must(t, err)
+	if len(batch) != 2 || cursor.after != 2 || cursor.boot == previous || cursor.boot != receipt.BootID || gets.Load() != 3 {
+		t.Fatal(len(batch), cursor, gets.Load())
+	}
+	if _, err = signaling.VerifyRendezvous(host.db, "phone", batch[0]); !errors.Is(err, store.ErrReplay) {
+		t.Fatal(err)
+	}
+	accepted, err := signaling.VerifyRendezvous(host.db, "phone", batch[1])
+	must(t, err)
+	if accepted.Nonce != fresh.Content.Nonce {
+		t.Fatal(accepted)
+	}
+	// A successful POST to a legacy relay can also reveal a restart. Wake a
+	// long poll even when the relay does not supply a boot header.
+	receipt.BootID = ""
+	receipt.Seq = 1
+	cursor.posted(receipt)
+	if cursor.after != 0 {
+		t.Fatal(cursor)
+	}
+}
+
+func TestRelayThrottlingPreservesCursor(t *testing.T) {
+	host, _ := launch(t, t.TempDir())
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		if r.URL.Query().Get("after") != "42" {
+			t.Error("lost cursor")
+		}
+		w.Header().Set("Retry-After", "999")
+		w.WriteHeader(429)
+	}))
+	defer srv.Close()
+	_, m := rendezvousPhone(t, host, srv.URL)
+	cursor := &relayCursor{channel: strings.Repeat("a", 43), after: 42}
+	_, err := cursor.poll(t.Context(), m)
+	var problem *signaling.HTTPError
+	var retry relayBackoff
+	if !errors.As(err, &problem) || problem.Status != 429 || retry.delay(err) != 30*time.Second || cursor.after != 42 || gets.Load() != 1 {
+		t.Fatal(err, cursor, gets.Load())
+	}
+	retry = relayBackoff{}
+	for i := 1; i <= 10; i++ {
+		d := retry.delay(context.DeadlineExceeded)
+		maxDelay := min(time.Second<<i, 30*time.Second)
+		if d < maxDelay/2 || d > maxDelay {
+			t.Fatal(i, d)
+		}
+	}
+}
+
+func TestEmptyPollCannotMaskFailedPublication(t *testing.T) {
+	host, _ := launch(t, t.TempDir())
+	var gets, posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(429)
+			return
+		}
+		gets.Add(1)
+		_, _ = w.Write([]byte(`{"messages":[]}`))
+	}))
+	defer srv.Close()
+	rendezvousPhone(t, host, srv.URL)
+	w := &rendezvousWorker{server: host, settings: store.WANSettings{Enabled: true, SignalURL: srv.URL}}
+	w.current.Store(&signaling.Rendezvous{Kind: signaling.Announce, HostID: host.db.LocalID(), NATType: stun.Unknown})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	publish := make(chan struct{}, 1)
+	trigger(publish)
+	go func() { defer close(done); w.peer(ctx, "phone", publish, time.Now) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(3 * time.Second)
+	for gets.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gets.Load() < 3 || gets.Load() > 5 || posts.Load() != 1 || w.published.Load() || w.pollFailed.Load() {
+		t.Fatal(gets.Load(), posts.Load(), w.published.Load(), w.pollFailed.Load())
+	}
+}
+
+func TestPeerThrottledPollRetriesSameCursor(t *testing.T) {
+	var polls atomic.Int32
+	throttled := make(chan time.Time, 1)
+	retried := make(chan time.Time, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := polls.Add(1)
+		if n > 1 && r.URL.Query().Get("after") != "42" {
+			t.Error("throttled cursor lost")
+		}
+		switch n {
+		case 1:
+			// Even an undecryptable envelope advances the transport cursor.
+			_, _ = w.Write([]byte(`{"messages":[{"seq":42}]}`))
+		case 2:
+			throttled <- time.Now()
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(429)
+		case 3:
+			retried <- time.Now()
+			<-r.Context().Done()
+		default:
+			t.Error("unexpected poll", n)
+			<-r.Context().Done()
+		}
+	})
+	now := time.Now().Add(time.Minute)
+	startTestPeer(t, handler, func() time.Time { return now })
+	select {
+	case end := <-retried:
+		if elapsed := end.Sub(<-throttled); elapsed < 2*time.Second {
+			t.Fatal(elapsed)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("no retry after 429")
+	}
 }

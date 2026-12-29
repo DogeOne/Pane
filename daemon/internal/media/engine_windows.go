@@ -41,6 +41,7 @@ type Config struct {
 type Engine struct {
 	registry               *files.Registry
 	config                 Config
+	toolsMu                sync.RWMutex // protects config.FFmpegDir during desktop rediscovery
 	slots                  chan struct{}
 	probing                chan struct{}
 	hardware               *Encoders

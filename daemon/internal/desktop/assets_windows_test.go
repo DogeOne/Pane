@@ -39,7 +39,7 @@ func TestEmbeddedPageAndBridge(t *testing.T) {
 			}
 		}
 		for _, label := range []string{"共享目录", "Shared Folders", "已配对设备", "Paired Devices", "外网直连", "Remote Access", "常规设置", "General", "Sunshine", "sunshineRunning",
-			"允许远程控制本机桌面", "Allow remote desktop control", "停止远程控制", "Stop remote control", "remoteControl.update", "remoteControl.stop"} {
+			"允许远程控制本机桌面", "Allow remote desktop control", "停止远程控制", "Stop remote control", "remoteControl.update", "remoteControl.stop", "复制局域网服务地址", "Copy LAN service address", "重新检测", "Recheck", "FFprobe", "--ffmpeg-dir", "media.recheck", "bridgeTooLarge", "bridgeTimeout"} {
 			if !strings.Contains(data, label) {
 				t.Errorf("missing overview label %s", label)
 			}
@@ -315,6 +315,10 @@ func TestNativeWebView(t *testing.T) {
  if ($('updateProgress').hidden || $('updateProgress').position !== 0.75) markFailure();
  update = undefined;
  requestUpdate('status');
+ // A multibyte payload over 64 KiB must be rejected before posting.
+ const oversize = call('state', {hint:'汉'.repeat(23000)});
+ oversize.then(markFailure, reason => { if (reason !== 'bridgeTooLarge') markFailure(); });
+ if (calls.has(sequence)) markFailure();
  const originalCall = call;
  let failPanel;
  call = (method, args) => method === 'trash' ? new Promise((_, reject) => {failPanel = reject;}) : originalCall(method, args);
@@ -411,6 +415,9 @@ func TestNativeWebView(t *testing.T) {
      if (command === 'copy') copied = find('.clipboard').value;
      return true;
    };
+   if (find('#copyBusiness').textContent.trim() !== 'Copy LAN service address' || find('#recheck').textContent !== 'Recheck') return;
+   find('#copyBusiness').click();
+   if (!copied || copied !== find('#businessAddress').textContent || copied === find('#address').textContent) return;
    find('#wanEndpoints button').click();
    if (copied !== address) return;
    find('#copyCommand').click();

@@ -2,6 +2,7 @@ package signalrelay
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
@@ -179,5 +180,23 @@ func TestLongPollDeadline(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("poll exceeded deadline")
+	}
+}
+
+func TestMailboxBootHeader(t *testing.T) {
+	a, b := New(Config{}), New(Config{})
+	first := call(a, "127.0.0.1", "POST", path(id), body).Header().Get(BootHeader)
+	raw, err := hex.DecodeString(first)
+	if err != nil || len(raw) != 16 || first != call(a, "127.0.0.1", "GET", path(id), "").Header().Get(BootHeader) {
+		t.Fatal(first)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "GET", path(id)+"?after=999&wait=25", nil)
+	req.Header.Set(BootHeader, first)
+	res := httptest.NewRecorder()
+	b.ServeHTTP(res, req)
+	if res.Header().Get(BootHeader) == first || res.Body.String() != `{"messages":[]}` || ctx.Err() != nil {
+		t.Fatal(res)
 	}
 }

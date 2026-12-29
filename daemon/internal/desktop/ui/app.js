@@ -6,13 +6,28 @@
   const key = document.currentScript.nonce;
   let sequence = 0;
   const calls = new Map();
-  function send(method, args = {}) {
-    const id = ++sequence;
-    bridge.postMessage({key, id, method, ...args});
-    return id;
+  const utf8 = new TextEncoder();
+  function send(method, args = {}, id = ++sequence) {
+    const message = {key, id, method, ...args};
+    if (utf8.encode(JSON.stringify(message)).byteLength > 64 * 1024) throw 'bridgeTooLarge';
+    bridge.postMessage(message);
   }
   function call(method, args) {
-    return new Promise((resolve, reject) => calls.set(send(method, args), {resolve, reject}));
+    return new Promise((resolve, reject) => {
+      if (calls.size >= 64) return reject('bridgeBusy');
+      const id = ++sequence;
+      const timeout = ['pick', 'recycleTrash', 'update.install'].includes(method) ? 120000 : 20000;
+      const timer = setTimeout(() => {
+        if (calls.delete(id)) reject('bridgeTimeout');
+      }, timeout);
+      calls.set(id, {resolve, reject, timer});
+      try { send(method, args, id); }
+      catch (err) {
+        clearTimeout(timer);
+        calls.delete(id);
+        reject(err === 'bridgeTooLarge' ? err : 'adminFailed');
+      }
+    });
   }
   bridge.addEventListener('message', ({data}) => {
     if (data.event === 'pair') {
@@ -22,11 +37,22 @@
     const pending = calls.get(data.id);
     if (!pending) return;
     calls.delete(data.id);
+    clearTimeout(pending.timer);
     if (data.error) pending.reject(data.error);
     else pending.resolve(data.value);
   });
 
   const labels = {
+    bridgeTooLarge:['请求超过 64 KiB。请减少所选项目或缩短输入后重试。','Request exceeds 64 KiB. Select fewer items or shorten the input and try again.'],
+    bridgeBusy:['请求过多，请稍后重试。','Too many requests. Try again shortly.'],
+    bridgeTimeout:['操作超时，请检查当前状态后重试。','Request timed out. Check the current state before retrying.'],
+    serviceAddress:['局域网服务地址','LAN service address'],
+    copyBusiness:['复制局域网服务地址','Copy LAN service address'],
+    mediaTools:['媒体工具','Media tools'], recheck:['重新检测','Recheck'],
+    encoders:['H.264 编码器','H.264 encoders'],
+    toolReady:['就绪','Ready'], toolMissing:['未找到','Missing'], toolFailed:['运行失败','Failed'],
+    mediaHelp:['请安装完整版，或将 ffmpeg.exe 和 ffprobe.exe 放在 Pane 的 ffmpeg\\bin 目录下，然后重新检测。','Install the Full edition or place ffmpeg.exe and ffprobe.exe in the ffmpeg\\bin folder under Pane, then recheck.'],
+    mediaOverride:['请检查 --ffmpeg-dir 指定的目录中是否有可运行的 ffmpeg.exe 和 ffprobe.exe，然后重新检测。','Check that ffmpeg.exe and ffprobe.exe run in the directory set by --ffmpeg-dir, then recheck.'],
     softwareUpdate:['软件更新','Software updates'],
     checkUpdate:['检查更新','Check for updates'],
     installUpdate:['下载并安装更新','Download & Install'],
@@ -214,6 +240,8 @@
     set('address', s.lanHint || t('noLAN'));
     $('hint').placeholder = s.lanHint || '192.168.1.10:44772';
     $('copyAddress').disabled = !s.lanHint;
+    set('businessAddress', s.businessAddress || t('noLAN'));
+    $('copyBusiness').disabled = !s.businessAddress;
     set('shareCount', s.activeShares);
     set('deviceCount', s.pairedDevices);
     set('trashCount', s.trashCount);
@@ -227,13 +255,32 @@
     set('netguard', t(s.direct ? 'direct' : s.netguard === 'loopback' ? 'loopback' : s.netguard === 'offline' ? 'idle' : 'paused'));
     set('desktop', t(s.lifecycle.desktopOperable ? 'operable' : 'locked'));
     set('leases', s.powerLeases + ' ' + t('leases'));
-    set('ffmpeg', t(s.ffmpeg ? 'yes' : 'no'));
-    set('nvenc', !s.ffmpeg ? '—' : !s.nvenc ? t('checking') :
-      [s.nvenc.h264 && 'H.264', s.nvenc.hevc && 'HEVC'].filter(Boolean).join(' / ') || t('no'));
+    const media = s.media;
+    const toolLabels = {checking:'checking', ready:'toolReady', missing:'toolMissing', failed:'toolFailed'};
+    for (const tool of ['ffmpeg','ffprobe']) {
+      set(tool, t(toolLabels[media[tool]]));
+      $(tool).classList.toggle('problem', ['missing','failed'].includes(media[tool]));
+    }
+    $('recheck').disabled = media.checking || !connected;
+    set('encoders', media.checking ? t('checking') :
+      media.encoders.map(name => name === 'libx264' ? 'CPU (libx264)' : name).join(' · ') || t('no'));
+    $('mediaHelp').hidden = !['ffmpeg','ffprobe'].some(tool => ['missing','failed'].includes(media[tool]));
+    set('mediaHelp', media.explicitDir ? t('mediaOverride') + ' ' + media.explicitDir : t('mediaHelp'));
     set('pin', s.shortFingerprint);
     $('pin').title = s.hostKeyFingerprint;
   }
   $('copyAddress').onclick = () => copy(status?.lanHint);
+  $('copyBusiness').onclick = () => copy(status?.businessAddress);
+  $('recheck').onclick = async () => {
+    if (!status || $('recheck').disabled) return;
+    $('recheck').disabled = true;
+    try {
+      const media = await call('media.recheck');
+      hostRevision++;
+      status.media = media;
+    } catch (err) { notice(err); }
+    finally { renderStatus(); refreshHost(); }
+  };
   $('copyPin').onclick = () => copy(status?.hostKeyFingerprint);
   $('copyInvite').onclick = () => copy(invite?.inviteUri);
 

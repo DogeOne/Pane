@@ -62,7 +62,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
 			}
-		case "files/upload/status", "playback/progress", "trash/tag", "trash/list", "trash/restore":
+		case "files/resolve", "files/upload/status", "playback/progress", "trash/tag", "trash/list", "trash/restore":
 		case "remote-desktop/session", "remote-desktop/stop", "remote-desktop/stream", "remote-desktop/input", "remote-desktop/clipboard":
 		case "media/probe", "media/thumbnail", "media/filmstrip", "media/subtitle", "media/stop", "media/hls-playlist":
 		default:
@@ -235,6 +235,8 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	var result any
 	var finish func(bool)
 	switch op {
+	case "files/resolve":
+		result, err = c.resolveSearchHit(ctx, raw)
 	case "files/upload/status":
 		result, err = c.uploadStatus(ctx, raw)
 	case "files/download/chunk", "files/download/finish":
@@ -320,6 +322,14 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	if err != nil {
+		if op == "files/resolve" && (errors.Is(err, files.VersionMismatch) || errors.Is(err, files.FileIDExpired)) {
+			status := http.StatusConflict
+			if errors.Is(err, files.FileIDExpired) {
+				status = http.StatusNotFound
+			}
+			send(w, status, files.Reject(err))
+			return
+		}
 		var rejection *idempotency.Rejection
 		if op == "files/upload/status" && errors.As(err, &rejection) {
 			send(w, http.StatusConflict, map[string]string{"code": rejection.Code})
@@ -394,6 +404,8 @@ func failure(w http.ResponseWriter, id string, err error) {
 		reply(w, 403, id, files.Reject(code))
 	case errors.Is(err, crypto.ErrWire), errors.Is(err, io.EOF):
 		w.WriteHeader(400)
+	case errors.Is(err, idempotency.ErrCapacity):
+		w.WriteHeader(http.StatusInsufficientStorage)
 	case errors.Is(err, media.ErrBusy):
 		w.WriteHeader(429)
 	case errors.Is(err, media.ErrLimit):

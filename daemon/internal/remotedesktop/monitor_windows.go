@@ -1,21 +1,24 @@
 package remotedesktop
 
 import (
+	"fmt"
 	"strings"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"pane/daemon/internal/crypto"
 )
 
 type Monitor struct {
-	Index   int    `json:"index"`
-	Name    string `json:"name"`
-	Width   int    `json:"width"`
-	Height  int    `json:"height"`
-	X       int    `json:"x"`
-	Y       int    `json:"y"`
-	Primary bool   `json:"primary"`
+	DisplayID string `json:"displayId,omitempty"`
+	Index     int    `json:"index"`
+	Name      string `json:"name"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	X         int    `json:"x"`
+	Y         int    `json:"y"`
+	Primary   bool   `json:"primary"`
 
 	// FFmpeg addresses outputs on adapter 0 independently of the wire index.
 	hasDXGI bool
@@ -41,6 +44,21 @@ func EnumerateMonitors() []Monitor {
 		return []Monitor{}
 	}
 	matchDXGIOutputs(out, dxgiAdapter0Outputs())
+	return displaySnapshot(out)
+}
+
+// Keep identifiers independent of enumeration order, but include the virtual
+// coordinate system used to map input. Never modify a provider's shared slice.
+func displaySnapshot(monitors []Monitor) []Monitor {
+	out := append([]Monitor{}, monitors...)
+	if len(out) == 0 {
+		return out
+	}
+	b := virtualBounds(out)
+	for i, m := range out {
+		id := fmt.Sprintf("%q:%d:%d:%d:%d:%t:%d:%d:%d:%d", m.Name, m.X, m.Y, m.Width, m.Height, m.Primary, b.X, b.Y, b.Width, b.Height)
+		out[i].DisplayID = crypto.SHA256([]byte(id))[:32]
+	}
 	return out
 }
 

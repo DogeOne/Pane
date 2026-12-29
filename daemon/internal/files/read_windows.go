@@ -36,6 +36,54 @@ func (r *Registry) SearchHit(device string, t Target) (Entry, error) {
 	return v.entry(o.owner, o.state)
 }
 
+type ResolveRequest struct {
+	ShareID  string      `json:"shareId"`
+	RootPath string      `json:"rootPath"`
+	FileID   string      `json:"fileId"`
+	Version  FileVersion `json:"fileVersion"`
+}
+
+// ResolveSearchHit walks only the granted name, pinning each parent against
+// rename and requiring both search and browse on the way down. Never return a
+// path derived from a caller-supplied basename or an unverified stale token.
+func (r *Registry) ResolveSearchHit(ctx context.Context, device string, q ResolveRequest, trash *TrashPaths) (string, error) {
+	if validate(q.RootPath, false) != nil || !opaque.MatchString(q.ShareID) || !opaque.MatchString(q.FileID) {
+		return "", InvalidPath
+	}
+	v := r.begin(device)
+	defer v.close()
+	v.request = ctx
+	s, rel, tok, err := v.resolve(ID(q.FileID), resolveHit)
+	if err != nil {
+		return "", err
+	}
+	if s.ShareID != q.ShareID || rel == "" || (q.RootPath != "" && !strings.HasPrefix(rel, q.RootPath+"/")) {
+		return "", AccessDenied
+	}
+	o, err := v.openTarget(s, rel, tok, resolveHit, windows.FILE_READ_ATTRIBUTES, shareRead)
+	if err != nil {
+		return "", err
+	}
+	if o.version != q.Version || tok.version != q.Version || s.relative(o.path) != rel {
+		return "", VersionMismatch
+	}
+	// An overlapping share must not expose a tagged directory through an alias.
+	for id, other := range v.shares {
+		if within(o.path, other.root.path) && trash.Hidden(id, other.relative(o.path)) {
+			return "", AccessDenied
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ctx.Err() != nil || v.policy.Err() != nil {
+		return "", AccessDenied
+	}
+	if _, live := r.tokens[q.FileID]; !live || !r.now().Before(tok.expires) {
+		return "", FileIDExpired
+	}
+	return rel, nil
+}
+
 // WalkSearch visits authorized share-relative names without issuing a grant
 // for each indexed object. A file target visits only the file.
 func (r *Registry) WalkSearch(ctx context.Context, device string, t Target, accept func(string) error) error {

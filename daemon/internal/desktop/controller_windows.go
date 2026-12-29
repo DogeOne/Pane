@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"pane/daemon/internal/admin"
@@ -66,8 +65,9 @@ type Controller struct {
 	close                  func() error
 	wg                     sync.WaitGroup
 	pairAddr, businessAddr string
-	ffmpeg                 bool
-	encoder                atomic.Pointer[encoderStatus]
+	mediaMu                sync.Mutex
+	media                  MediaReadiness
+	probes                 chan bool
 	owner                  uintptr     // set on the UI thread before the bridge is enabled
 	dialog                 *fileDialog // UI thread only, for shutdown during Show
 	compare                chan struct{}
@@ -76,9 +76,77 @@ type Controller struct {
 	state                  PairState
 }
 
-type encoderStatus struct {
-	H264 bool `json:"h264"`
-	HEVC bool `json:"hevc"`
+type MediaReadiness struct {
+	FFmpeg      string   `json:"ffmpeg"`
+	FFprobe     string   `json:"ffprobe"`
+	Encoders    []string `json:"encoders"`
+	Checking    bool     `json:"checking"`
+	ExplicitDir string   `json:"explicitDir,omitempty"`
+}
+
+func (c *Controller) mediaStatus() MediaReadiness {
+	c.mediaMu.Lock()
+	defer c.mediaMu.Unlock()
+	return c.media
+}
+
+func (c *Controller) checkMedia(refresh bool) MediaReadiness {
+	c.mediaMu.Lock()
+	defer c.mediaMu.Unlock()
+	if !c.media.Checking && c.ctx.Err() == nil {
+		c.media = MediaReadiness{FFmpeg: "checking", FFprobe: "checking", Checking: true, ExplicitDir: c.media.ExplicitDir}
+		c.probes <- refresh
+	}
+	return c.media
+}
+
+// One worker owns all checks. Repeated clicks coalesce, and shutdown cancels
+// the process jobs before the server or its WebView can be torn down.
+func (c *Controller) probeMedia() {
+	for {
+		var refresh bool
+		select {
+		case <-c.ctx.Done():
+			return
+		case refresh = <-c.probes:
+		}
+		if refresh {
+			// Retry discovery when the user has just installed the bundled
+			// tools. An explicit directory stays pinned to the startup path.
+			var discovered *string
+			if c.mediaStatus().ExplicitDir == "" {
+				dir, _ := mediaDir("", c.autostart.exe)
+				discovered = &dir
+			}
+			c.host.RefreshMediaTools(c.ctx, discovered)
+		}
+		var versions sync.WaitGroup
+		for _, program := range []string{"ffmpeg", "ffprobe"} {
+			versions.Go(func() {
+				ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
+				defer cancel()
+				result := c.host.MediaToolStatus(ctx, program)
+				c.mediaMu.Lock()
+				defer c.mediaMu.Unlock()
+				if program == "ffmpeg" {
+					c.media.FFmpeg = result
+				} else {
+					c.media.FFprobe = result
+				}
+			})
+		}
+		versions.Wait()
+		ctx, cancel := context.WithTimeout(c.ctx, 12*time.Second)
+		var encoders []string
+		if c.mediaStatus().FFmpeg == "ready" {
+			encoders = c.host.ProbeRemoteEncoders(ctx)
+		}
+		cancel()
+		c.mediaMu.Lock()
+		c.media.Encoders = encoders
+		c.media.Checking = false
+		c.mediaMu.Unlock()
+	}
 }
 
 func hasTools(dir string) bool {
@@ -95,17 +163,29 @@ func mediaDir(explicit, exe string) (string, bool) {
 	if explicit != "" {
 		return explicit, hasTools(explicit)
 	}
+	var partial string
 	if filepath.IsAbs(exe) {
 		root := filepath.Dir(exe)
 		for _, dir := range []string{root, filepath.Join(root, "ffmpeg", "bin")} {
 			if hasTools(dir) {
 				return dir, true
 			}
+			if partial == "" {
+				for _, name := range []string{"ffmpeg.exe", "ffprobe.exe"} {
+					if f, err := os.Stat(filepath.Join(dir, name)); err == nil && f.Mode().IsRegular() {
+						partial = dir
+						break
+					}
+				}
+			}
 		}
 	}
 	_, e1 := exec.LookPath("ffmpeg.exe")
 	_, e2 := exec.LookPath("ffprobe.exe")
-	return "", e1 == nil && e2 == nil
+	if e1 == nil && e2 == nil {
+		return "", true
+	}
+	return partial, false
 }
 
 func Start(cfg Config) (*Controller, error) {
@@ -116,7 +196,7 @@ func Start(cfg Config) (*Controller, error) {
 	if cfg.openRunKey == nil {
 		cfg.openRunKey = currentUserRunKey
 	}
-	dir, found := mediaDir(cfg.FFmpegDir, exe)
+	dir, _ := mediaDir(cfg.FFmpegDir, exe)
 	host, err := server.Start(server.Config{
 		DataDir: cfg.DataDir, MTLSAddr: cfg.MTLSAddr, PairAddr: cfg.PairAddr,
 		AdminAddr: "127.0.0.1:0", DisableMDNS: cfg.DisableMDNS, FFmpegDir: dir,
@@ -133,7 +213,8 @@ func Start(cfg Config) (*Controller, error) {
 	c := &Controller{
 		autostart: autostart{exe: exe, open: cfg.openRunKey},
 		host:      host, client: client, ctx: ctx, cancel: cancel,
-		pairAddr: cfg.PairAddr, businessAddr: cfg.MTLSAddr, ffmpeg: found,
+		pairAddr: cfg.PairAddr, businessAddr: cfg.MTLSAddr,
+		media: MediaReadiness{ExplicitDir: cfg.FFmpegDir}, probes: make(chan bool, 1),
 		state: PairState{State: "idle"}, compare: make(chan struct{}, 1),
 	}
 	c.close = sync.OnceValue(func() error {
@@ -148,12 +229,8 @@ func Start(cfg Config) (*Controller, error) {
 		}
 		return nil
 	})
-	if found {
-		c.wg.Go(func() {
-			enc, err := host.ProbeEncoders(ctx)
-			c.encoder.Store(&encoderStatus{err == nil && enc.H264.Usable, err == nil && enc.HEVC.Usable})
-		})
-	}
+	c.wg.Go(c.probeMedia)
+	c.checkMedia(false)
 	return c, nil
 }
 
@@ -190,8 +267,7 @@ type Status struct {
 	Lifecycle          lifecycle.Diagnostic      `json:"lifecycle"`
 	Netguard           string                    `json:"netguard"`
 	Direct             bool                      `json:"direct"`
-	FFmpeg             bool                      `json:"ffmpeg"`
-	NVENC              *encoderStatus            `json:"nvenc"`
+	Media              MediaReadiness            `json:"media"`
 }
 
 func (c *Controller) Status() (Status, error) {
@@ -217,7 +293,7 @@ func (c *Controller) Status() (Status, error) {
 	s.LAN = netguard.LANAddresses()
 	s.LANHint = suggest(c.pairAddr, s.PairPort, s.LAN)
 	s.BusinessAddress = suggest(c.businessAddr, s.MTLSPort, s.LAN)
-	s.FFmpeg, s.NVENC = c.ffmpeg, c.encoder.Load()
+	s.Media = c.mediaStatus()
 	s.ActiveConnections = c.host.ActiveConnections()
 	enabled, err := c.autostart.Enabled()
 	s.Autostart, s.AutostartAvailable = enabled, err == nil

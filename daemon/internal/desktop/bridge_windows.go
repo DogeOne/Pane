@@ -70,6 +70,8 @@ func (c *Controller) handle(r request) (any, error) {
 	switch r.Method {
 	case "status":
 		return c.Status()
+	case "media.recheck":
+		return c.checkMedia(true), nil
 	case "update.status", "update.check", "update.install":
 		status, err := c.client.Update(c.ctx, strings.TrimPrefix(r.Method, "update."))
 		if err != nil {
@@ -135,7 +137,7 @@ func (w *window) queue(method string) chan request {
 	switch method {
 	case "remoteControl.stop":
 		return w.stops
-	case "status", "setAutostart", "remoteControl.update":
+	case "status", "media.recheck", "setAutostart", "remoteControl.update":
 		return w.hostRequests
 	case "update.status", "update.install", "update.check":
 		return w.updates

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -37,16 +39,18 @@ type Config struct {
 }
 
 type Server struct {
-	dir      string
-	db       *store.Store
-	registry *files.Registry
-	ledger   *idempotency.Ledger
-	channels *signaling.Channels
-	power    *lifecycle.PowerGuard
-	engine   *media.Engine
-	remoteDB *store.RemoteControlStore
-	remote   *remotedesktop.Manager
-	updates  *updater.Manager
+	dir            string
+	db             *store.Store
+	registry       *files.Registry
+	ledger         *idempotency.Ledger
+	stopCompaction chan struct{}
+	channels       *signaling.Channels
+	power          *lifecycle.PowerGuard
+	engine         *media.Engine
+	remoteDB       *store.RemoteControlStore
+	capture        *remotedesktop.WindowsCapture
+	remote         *remotedesktop.Manager
+	updates        *updater.Manager
 
 	pairing                        *admin.Pairing
 	pair                           *http.Server
@@ -164,10 +168,11 @@ func Start(c Config) (*Server, error) {
 	}
 	desktop := c.desktop
 	if desktop == nil {
+		s.capture = &remotedesktop.WindowsCapture{Engine: s.engine}
 		desktop = &remotedesktop.Desktop{
 			Monitors: remotedesktop.EnumerateMonitors,
 			Operable: func() bool { return lifecycle.Probe().DesktopOperable },
-			Screen:   remotedesktop.WindowsCapture{Engine: s.engine},
+			Screen:   s.capture,
 			Input:    remotedesktop.WindowsInput{}, Clipboard: remotedesktop.WindowsClipboard{},
 		}
 	}
@@ -224,6 +229,20 @@ func Start(c Config) (*Server, error) {
 	s.serve(func() error { return s.pair.ServeTLS(s.pairListener, "", "") })
 	s.serve(func() error { return s.business.Serve(s.businessListener) })
 	s.serve(s.local.Serve)
+	s.stopCompaction = make(chan struct{})
+	s.serving.Go(func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			// A failed batch rolls back atomically. Retry on the next tick.
+			_, _ = s.ledger.CompactExpired(time.Now(), 256)
+			select {
+			case <-s.stopCompaction:
+				return
+			case <-ticker.C:
+			}
+		}
+	})
 	ok = true
 	return s, nil
 }
@@ -265,10 +284,32 @@ func (s *Server) admit(next http.Handler) http.Handler {
 func (s *Server) Errors() <-chan error { return s.failures }
 func (s *Server) Close() error         { return s.shutdown() }
 
-// ProbeEncoders lets the local desktop reuse the playback engine's cached
-// hardware check without adding a network operation.
-func (s *Server) ProbeEncoders(ctx context.Context) (media.Encoders, error) {
-	return s.engine.ProbeEncoders(ctx)
+// Local desktop diagnostics share playback's tool directory and process jobs.
+func (s *Server) MediaToolStatus(ctx context.Context, program string) string {
+	if program != "ffmpeg" && program != "ffprobe" {
+		return "failed"
+	}
+	if _, err := s.engine.ToolIdentity(program); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
+			return "missing"
+		}
+		return "failed"
+	}
+	if s.engine.ToolVersion(ctx, program) != nil {
+		return "failed"
+	}
+	return "ready"
+}
+
+func (s *Server) RefreshMediaTools(ctx context.Context, discovered *string) {
+	if s.capture != nil {
+		s.capture.Invalidate()
+	}
+	s.engine.RefreshTools(ctx, discovered)
+}
+
+func (s *Server) ProbeRemoteEncoders(ctx context.Context) []string {
+	return remotedesktop.ProbeRemoteEncoders(ctx, s.engine)
 }
 
 // ActiveConnections counts authenticated business sessions for the local UI.
@@ -280,6 +321,9 @@ func (s *Server) ActiveConnections() int {
 
 func (s *Server) close() error {
 	s.closed.Store(true)
+	if s.stopCompaction != nil {
+		close(s.stopCompaction)
+	}
 	s.updates.Close()
 	if s.remote != nil {
 		s.remote.Close()

@@ -428,6 +428,7 @@ type operation uint8
 const (
 	browse operation = iota
 	search
+	resolveHit
 	stat
 	preview
 	download
@@ -442,7 +443,7 @@ func (op operation) allowed(p Permissions) bool {
 	switch op {
 	case browse:
 		return p.Browse
-	case search:
+	case search, resolveHit:
 		return p.Search
 	case stat:
 		return p.Stat
@@ -468,7 +469,7 @@ func (v *view) descend(s *share, op operation) func(*node) error {
 		if err != nil {
 			return err
 		}
-		if !op.allowed(p) || !v.current() {
+		if !op.allowed(p) || (op == resolveHit && !p.Browse) || !v.current() {
 			return AccessDenied
 		}
 		return nil

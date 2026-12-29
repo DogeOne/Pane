@@ -82,7 +82,11 @@ dd { font-weight:550; margin:0; text-align:right; font-size:13px; white-space:pr
 .fingerprint { justify-content:center; gap:12px; padding-top:14px; flex-wrap:wrap }
 #wan { display:grid; grid-template-columns:minmax(0,1fr); gap:15px }
 #wan p:not(:empty) { margin-top:8px }
-.general,.updates { margin-top:15px }
+.general,.updates,.media { margin-top:15px }
+#copyBusiness { margin:12px 0 0 auto; white-space:normal; text-align:right }
+#recheck { margin-left:auto }
+.media .problem { color:var(--red) }
+#mediaHelp { margin-top:14px; padding:12px; background:var(--bg); border-radius:10px; overflow-wrap:anywhere }
 .updates .row { flex-wrap:wrap }
 #checkUpdate { margin-left:auto }
 .updates p:not(:empty),#installUpdate { margin-top:12px }

@@ -50,7 +50,7 @@ func checkMonitorJSON(t *testing.T, m Monitor) {
 		t.Fatal(err)
 	}
 	var fields map[string]any
-	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) != 7 {
+	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) != 8 || len(m.DisplayID) != 32 || fields["displayId"] != m.DisplayID {
 		t.Fatalf("unexpected monitor JSON %s: %v", raw, err)
 	}
 	for _, name := range []string{"index", "name", "width", "height", "x", "y", "primary"} {
@@ -66,7 +66,7 @@ func TestMatchDXGIOutputs(t *testing.T) {
 	if !monitors[0].hasDXGI || monitors[0].dxgiIdx != 2 || !monitors[1].hasDXGI || monitors[1].dxgiIdx != 0 || monitors[2].hasDXGI {
 		t.Fatal(monitors)
 	}
-	checkMonitorJSON(t, monitors[0])
+	checkMonitorJSON(t, displaySnapshot(monitors)[0])
 }
 
 func TestRemoteInfo(t *testing.T) {

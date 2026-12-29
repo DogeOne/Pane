@@ -33,7 +33,7 @@ func remoteError(w http.ResponseWriter, err error) {
 	switch err {
 	case remotedesktop.ErrDisabled, remotedesktop.ErrInput, remotedesktop.ErrClipboard:
 		status = http.StatusForbidden
-	case remotedesktop.ErrClipboardEmpty, remotedesktop.ErrUnavailable, remotedesktop.ErrAttached:
+	case remotedesktop.ErrMonitorChanged, remotedesktop.ErrClipboardEmpty, remotedesktop.ErrUnavailable, remotedesktop.ErrAttached:
 		status = http.StatusConflict
 	case remotedesktop.ErrSession:
 		status = http.StatusNotFound

@@ -43,7 +43,7 @@ func (s *Server) remoteEndpoints(w store.WANSettings) remoteAccess {
 		s.wanMu.Lock()
 		if worker := s.signals; worker != nil && worker.settings.Equal(w) {
 			r.NATType = worker.snapshot().NATType
-			r.SignalConnected = worker.connected.Load()
+			r.SignalConnected = worker.published.Load() && !worker.pollFailed.Load()
 		}
 		s.wanMu.Unlock()
 	}
