@@ -22,11 +22,11 @@ function Assert-Required($Definition, [string[]]$Fields, [string]$Context) {
 }
 
 function Assert-Scaffold {
-    foreach ($dir in 'daemon','android','shared/protocol','scripts','docs/p0') {
+    foreach ($dir in 'daemon','android','shared/protocol','scripts','docs') {
         Assert-Check (Test-Path -LiteralPath (Join-Path $root $dir) -PathType Container) "Missing directory $dir"
     }
-    $files = @('.gitignore','README.md','TASKS.md','daemon/README.md','android/README.md',
-        'shared/protocol/README.md','scripts/check-env.ps1','scripts/probe-common.ps1','scripts/verify-t01.ps1','docs/p0/01-build-and-deps.md')
+    $files = @('.gitignore','README.md','README_ZH.md','docs/README.md','daemon/README.md','android/README.md',
+        'shared/protocol/README.md','scripts/check-env.ps1','scripts/probe-common.ps1','scripts/verify-protocol.ps1')
     foreach ($name in 'envelope','auth-pairing-signaling','idempotency','files','media','agent-events') {
         $files += "shared/protocol/$name.schema.json"
     }
@@ -436,21 +436,8 @@ try {
     $probe = $rawProbe | ConvertFrom-Json
     Assert-Probe $probe
     Write-Output "PASS probe and binary health (Go $($probe.go.status), FFmpeg $($probe.ffmpeg.status), FFprobe $($probe.ffprobe.status))"
-    $audit = Get-Content -LiteralPath (Join-Path $root 'docs/p0/01-build-and-deps.md') -Raw -Encoding UTF8
-    foreach ($heading in 'Environment Probe','Dependency Matrix','Gaps/Blockers','Reproducible Build Plan') {
-        Assert-Check ($audit -cmatch "(?m)^## $heading\s*$") "Missing audit section $heading"
-    }
-    foreach ($term in 'JAVA_HOME','ANDROID_HOME','WinGet','Go','FFmpeg','FFprobe','ADB','NVENC','modernc.org/sqlite','Pion','Media3') {
-        Assert-Check ($audit.Contains($term)) "Missing audit finding for $term"
-    }
-    # The audit is a historical snapshot. Later tool upgrades should be visible.
-    foreach ($version in $probe.os.windowsBuild,$probe.powershell,$probe.git.version,$probe.jdk.known.java.version,
-        $probe.gpu.version,$probe.codex.version,$probe.antigravity.version) {
-        if ($version -and !$audit.Contains($version)) { Write-Output "INFO version $version differs from P0-01 snapshot" }
-    }
-    Write-Output 'PASS P0-01 audit'
     exit 0
 } catch {
-    [Console]::Error.WriteLine("FAIL T01 at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)")
+    [Console]::Error.WriteLine("FAIL protocol at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)")
     exit 1
 }

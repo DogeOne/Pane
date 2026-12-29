@@ -90,7 +90,11 @@ func loadIcon(size int) uintptr {
 	images := int(binary.LittleEndian.Uint16(iconData[4:]))
 	for i := range images {
 		entry := iconData[6+i*16:]
-		if int(entry[0]) < size && i+1 < images {
+		w := int(entry[0])
+		if w == 0 {
+			w = 256
+		}
+		if w < size && i+1 < images {
 			continue
 		}
 		length := binary.LittleEndian.Uint32(entry[8:])

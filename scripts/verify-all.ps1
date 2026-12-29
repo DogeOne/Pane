@@ -112,7 +112,7 @@ function Test-AndroidResults {
 
 function Invoke-Verification {
     Write-Output '[1/6] Protocol and environment audit'
-    Invoke-PaneScript 'verify-t01'
+    Invoke-PaneScript 'verify-protocol'
     foreach ($path in 'build/', 'build/SHA256SUMS.txt') {
         Invoke-Checked 'git.exe' @('check-ignore', '-q', '--', $path)
     }
