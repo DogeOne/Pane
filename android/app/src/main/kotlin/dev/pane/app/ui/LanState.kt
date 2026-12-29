@@ -28,7 +28,7 @@ internal enum class Screen(@param:StringRes @get:StringRes val title: Int) {
     COMPUTERS(R.string.app_name), PAIR(R.string.pair_computer), SHARES(R.string.shares),
     FOLDER(R.string.files), PLAYER(R.string.player), IMAGE(R.string.image_viewer),
     TEXT_VIEWER(R.string.text_viewer), PDF_VIEWER(R.string.pdf_viewer), DOC_VIEWER(R.string.doc_viewer),
-    INSTALL(R.string.install_apk)
+    INSTALL(R.string.install_apk), REMOTE_DESKTOP(R.string.remote_native)
 }
 
 internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int) {
@@ -90,6 +90,8 @@ internal data class LanState(
     val remoteDesktop: RemoteDesktop? = null,
     val remoteDesktopLoading: Boolean = false,
     val remoteDesktopError: UiMessage? = null,
+    val remoteSession: RemoteControlSession? = null,
+    val remoteQuality: RemoteQuality = RemoteQuality.BALANCED,
     val shares: List<Share> = emptyList(),
     val tab: HostTab = HostTab.SHARES,
     val favorites: List<FavoriteEntity> = emptyList(),

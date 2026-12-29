@@ -95,6 +95,26 @@ class BusinessClient internal constructor(
     fun listTrash() = client.execute("GET", "/v1/trash/list", null)
     fun remoteDesktop(call: MediaCall? = null) = client.execute("GET", "/v1/remote-desktop", null, mediaCall = call)
 
+    internal fun remoteTarget(options: JsonObject) =
+        Target(OperationType.REMOTE_CONTROL, hostId, Wire.canonical(options).sha256().hex())
+
+    internal fun startRemote(options: JsonObject, gate: AuthGate, token: OperationAuthToken, call: MediaCall): Reply {
+        val snapshot = options.deepCopy()
+        check(gate.consume(token, remoteTarget(snapshot)))
+        return client.execute("POST", "/v1/remote-desktop/session", snapshot, mediaCall = call)
+    }
+
+    internal fun remoteStream(id: String, call: MediaCall, read: (java.io.InputStream) -> Unit) =
+        client.stream("/v1/remote-desktop/stream", mapOf("sessionId" to id), call, read)
+
+    internal fun remoteClipboard(id: String, call: MediaCall) =
+        client.execute("GET", "/v1/remote-desktop/clipboard", null, query = mapOf("sessionId" to id), mediaCall = call)
+
+    internal fun remotePost(route: String, value: JsonObject, call: MediaCall): Reply {
+        require(route in setOf("input", "clipboard", "stop"))
+        return client.execute("POST", "/v1/remote-desktop/$route", value, mediaCall = call)
+    }
+
     val mediaRevision get() = client.mediaRevision
     fun requireActive() = client.requireActive()
     fun evictIdleConnections() = client.evictIdleConnections()

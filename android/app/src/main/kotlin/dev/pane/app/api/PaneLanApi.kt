@@ -1,5 +1,6 @@
 package dev.pane.app.api
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
@@ -7,6 +8,9 @@ import dev.pane.app.auth.AuthGate
 import dev.pane.app.auth.OperationAuthToken
 import dev.pane.app.data.LedgerState
 import dev.pane.app.protocol.*
+import dev.pane.app.remote.RemoteFrame
+import dev.pane.app.remote.RemoteInput
+import dev.pane.app.remote.RemoteStreamReader
 import dev.pane.app.transport.BusinessClient
 import dev.pane.app.transport.InvalidResponse
 import dev.pane.app.transport.MediaCall
@@ -141,6 +145,36 @@ private fun JsonObject.remoteAccessInfo(): RemoteAccessInfo {
     )
 }
 
+private fun JsonObject.positiveInt(field: String) = Math.toIntExact(number(field)).also { require(it > 0) }
+private fun JsonObject.optionalFlag(field: String) = has(field) && flag(field)
+private fun JsonObject.coordinate(field: String): Int {
+    val value = get(field) ?: return 0
+    require(value is JsonPrimitive && value.isNumber)
+    return value.asString.toInt()
+}
+
+private fun remoteOptions(monitorIndex: Int, quality: RemoteQuality) = JsonObject().apply {
+    require(monitorIndex >= 0)
+    addProperty("monitorIndex", monitorIndex)
+    addProperty("maxWidth", quality.maxWidth)
+    addProperty("fps", quality.fps)
+    addProperty("bitrateKbps", quality.bitrateKbps)
+}
+
+// Only recognized desktop errors are local to the viewer. A bare denial still rejects the route.
+private fun Reply.remoteChecked(expected: Int = 200): JsonElement? {
+    val obj = body as? JsonObject
+    val code = ((obj?.get("code") ?: obj?.get("error") ?: body) as? JsonPrimitive)?.takeIf { it.isString }?.asString
+    val recognized = when (code) {
+        "remote_control_disabled", "remote_input_disabled", "remote_clipboard_disabled" -> status == 403
+        "desktop_unavailable" -> status == 409
+        "ffmpeg_unavailable" -> status == 503
+        else -> false
+    }
+    if (recognized) throw LanFailure(status, code)
+    return checked(expected)
+}
+
 /** Blocking v1 operations. Only call on an IO dispatcher or a Media3 loader thread. */
 class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     private val control = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -188,17 +222,73 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
 
     suspend fun remoteDesktop(): RemoteDesktop = withCall { call ->
         decode {
-            with(client.remoteDesktop(call).checked()!!.asJsonObject) {
-                exactly("sunshineInstalled", "sunshineRunning", "sunshinePort", "hostAddress", "moonlightUri")
+            with(client.remoteDesktop(call).remoteChecked()!!.asJsonObject) {
                 RemoteDesktop(
-                    flag("sunshineInstalled"),
-                    flag("sunshineRunning"),
-                    number("sunshinePort").also { require(it in 1..65535) }.toInt(),
-                    string("hostAddress"),
-                    string("moonlightUri")
+                    sunshineInstalled = optionalFlag("sunshineInstalled"),
+                    sunshineRunning = optionalFlag("sunshineRunning"),
+                    sunshinePort = if (has("sunshinePort")) positiveInt("sunshinePort").also { require(it <= 65535) } else 47984,
+                    hostAddress = if (has("hostAddress")) string("hostAddress") else "",
+                    moonlightUri = if (has("moonlightUri")) string("moonlightUri") else "",
+                    nativeSupported = optionalFlag("nativeSupported"),
+                    nativeEnabled = optionalFlag("nativeEnabled"),
+                    desktopOperable = optionalFlag("desktopOperable"),
+                    allowInput = optionalFlag("allowInput"),
+                    allowClipboard = optionalFlag("allowClipboard"),
+                    activeSession = optionalFlag("activeSession"),
+                    monitors = get("monitors")?.takeUnless { it.isJsonNull }?.asJsonArray?.map { el ->
+                        with(el.asJsonObject) {
+                            RemoteMonitor(Math.toIntExact(number("index")), string("name"), positiveInt("width"),
+                                positiveInt("height"), coordinate("x"), coordinate("y"), optionalFlag("primary"))
+                        }
+                    }.orEmpty()
                 )
             }
         }
+    }
+
+    fun remoteTarget(monitorIndex: Int, quality: RemoteQuality) = client.remoteTarget(remoteOptions(monitorIndex, quality))
+
+    fun startRemoteControl(monitorIndex: Int, quality: RemoteQuality, gate: AuthGate, token: OperationAuthToken,
+                           call: MediaCall = MediaCall()): RemoteControlSession {
+        val reply = client.startRemote(remoteOptions(monitorIndex, quality), gate, token, call)
+        return decode {
+            with(reply.remoteChecked()!!.asJsonObject) {
+                RemoteControlSession(id("sessionId"), Math.toIntExact(number("monitorIndex")),
+                    positiveInt("sourceWidth"), positiveInt("sourceHeight"), positiveInt("streamWidth"),
+                    positiveInt("streamHeight"), positiveInt("fps"), string("encoder"),
+                    flag("allowInput"), flag("allowClipboard"))
+            }
+        }
+    }
+
+    fun streamRemote(sessionId: String, call: MediaCall, frame: (RemoteFrame) -> Unit) {
+        client.remoteStream(sessionId, call) { input ->
+            while (!call.isCancelled) {
+                val next = RemoteStreamReader.readFrame(input) ?: break
+                if (!call.isCancelled) frame(next)
+            }
+        }.remoteChecked()
+    }
+
+    fun remoteInput(sessionId: String, events: List<RemoteInput>, call: MediaCall = MediaCall()) {
+        require(events.size in 1..64)
+        client.remotePost("input", session(sessionId).apply {
+            add("events", JsonArray().apply { events.forEach { add(it.json()) } })
+        }, call).remoteChecked(204)
+    }
+
+    fun pullRemoteClipboard(sessionId: String, call: MediaCall = MediaCall()): String = decode {
+        client.remoteClipboard(sessionId, call).remoteChecked()!!.asJsonObject.string("text")
+    }
+
+    fun pushRemoteClipboard(sessionId: String, text: String, call: MediaCall = MediaCall()) {
+        require(text.length <= 65_536 && '\u0000' !in text)
+        require(text.encodeToByteArray(throwOnInvalidSequence = true).size <= 65_536)
+        client.remotePost("clipboard", session(sessionId).apply { addProperty("text", text) }, call).remoteChecked(204)
+    }
+
+    fun stopRemoteControl(sessionId: String, call: MediaCall = MediaCall()) {
+        client.remotePost("stop", session(sessionId), call).remoteChecked(204)
     }
 
     fun shares() = decode {

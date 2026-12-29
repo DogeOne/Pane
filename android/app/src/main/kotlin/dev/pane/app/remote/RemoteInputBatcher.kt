@@ -1,0 +1,109 @@
+package dev.pane.app.remote
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
+
+private val relativeRange = -2000..2000
+private val wheelRange = -2400..2400
+
+sealed class RemoteInput(private val kind: String) {
+    data class Move(val point: VideoPoint) : RemoteInput("mouse_move")
+    data class Relative(val dx: Int, val dy: Int) : RemoteInput("mouse_move_rel") {
+        init { require(dx in relativeRange && dy in relativeRange) }
+    }
+    data class Button(val button: String, val action: String, val point: VideoPoint? = null) : RemoteInput("mouse_button") {
+        init {
+            require(button in setOf("left", "right", "middle"))
+            require(action in setOf("down", "up", "click", "dblclick"))
+        }
+    }
+    class Wheel(dy: Int, dx: Int = 0) : RemoteInput("mouse_wheel") {
+        val dy = dy.coerceIn(wheelRange)
+        val dx = dx.coerceIn(wheelRange)
+    }
+    data class Key(val vk: Int, val modifiers: Set<String> = emptySet(), val action: String = "tap") : RemoteInput("key") {
+        init {
+            require(allowed(vk, modifiers) && action in setOf("down", "up", "tap"))
+        }
+
+        companion object {
+            private val supported = setOf("ctrl", "alt", "shift", "win")
+            private fun allowed(vk: Int, modifiers: Set<String>) =
+                vk in 1..254 && supported.containsAll(modifiers) &&
+                    !(vk == 0x2e && "ctrl" in modifiers && "alt" in modifiers)
+
+            fun tapOrNull(vk: Int, modifiers: Set<String>): Key? =
+                if (allowed(vk, modifiers)) Key(vk, modifiers) else null
+        }
+    }
+    data class Text(val text: String) : RemoteInput("text") {
+        init { require(allowed(text)) }
+
+        companion object {
+            fun allowed(text: String) = text.length in 1..512 && '\u0000' !in text
+        }
+    }
+
+    fun json() = JsonObject().also { out ->
+        out.addProperty("kind", kind)
+        fun position(p: VideoPoint) {
+            out.addProperty("x", p.x)
+            out.addProperty("y", p.y)
+        }
+        fun delta(dx: Int, dy: Int) {
+            out.addProperty("dx", dx)
+            out.addProperty("dy", dy)
+        }
+        when (this) {
+            is Move -> position(point)
+            is Relative -> delta(dx, dy)
+            is Wheel -> delta(dx, dy)
+            is Button -> {
+                out.addProperty("button", button)
+                out.addProperty("action", action)
+                point?.let(::position)
+            }
+            is Key -> {
+                out.addProperty("vk", vk)
+                out.addProperty("action", action)
+                if (modifiers.isNotEmpty()) out.add("modifiers", JsonArray().apply { modifiers.forEach { add(it) } })
+            }
+            is Text -> out.addProperty("text", text)
+        }
+    }
+}
+
+/** Main-thread queue. A single sender preserves down/move/up order even when an HTTP call stalls. */
+internal class RemoteInputBatcher {
+    private val pending = ArrayDeque<RemoteInput>()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+
+    fun offer(event: RemoteInput): Boolean {
+        val last = pending.lastOrNull()
+        when {
+            last is RemoteInput.Move && event is RemoteInput.Move -> pending[pending.lastIndex] = event
+            // Preserve both axes. Start a new event if either sum would exceed the PC's limit.
+            last is RemoteInput.Relative && event is RemoteInput.Relative &&
+                last.dx + event.dx in relativeRange && last.dy + event.dy in relativeRange ->
+                pending[pending.lastIndex] = RemoteInput.Relative(last.dx + event.dx, last.dy + event.dy)
+            pending.size >= 256 -> return false // End a stalled session instead of losing a button-up.
+            else -> pending.addLast(event)
+        }
+        if (last == null || event.urgent) wake.trySend(Unit)
+        return true
+    }
+
+    private val RemoteInput.urgent get() = this !is RemoteInput.Move && this !is RemoteInput.Relative
+
+    suspend fun sendBatches(send: suspend (List<RemoteInput>) -> Unit) {
+        while (true) {
+            if (pending.isEmpty()) wake.receive()
+            wake.tryReceive()
+            if (pending.none { it.urgent }) withTimeoutOrNull(20L) { wake.receive() }
+            val batch = List(minOf(pending.size, 64)) { pending.removeFirst() }
+            send(batch)
+        }
+    }
+}

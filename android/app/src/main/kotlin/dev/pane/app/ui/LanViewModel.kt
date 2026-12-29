@@ -34,6 +34,9 @@ import dev.pane.app.protocol.SignalBoxEnvelope
 import dev.pane.app.protocol.Wire
 import dev.pane.app.protocol.hex
 import dev.pane.app.protocol.sha256
+import dev.pane.app.remote.RemoteController
+import dev.pane.app.remote.RemoteFrameSink
+import dev.pane.app.remote.RemoteInput
 import dev.pane.app.transport.*
 import dev.pane.app.transfer.PaneTransferService
 import dev.pane.app.transfer.TransferQueue
@@ -178,6 +181,9 @@ internal class LanViewModel @JvmOverloads constructor(
     private var loadingChunkIndex: Int? = null
     private val spriteChunkCache = SpriteChunkCache()
     private var remoteDesktopJob: Job? = null
+    private var remoteController: RemoteController? = null
+    private var remoteJob: Job? = null
+    private var remoteOrigin: Screen? = null
     private var foreground = true
     private var backgroundedAtMs: Long? = null
     private var handoffActive by mutableStateOf(false)
@@ -358,6 +364,7 @@ internal class LanViewModel @JvmOverloads constructor(
         preserveResume: ResumeLocation? = null,
         remoteOnly: Boolean = false
     ) {
+        leaveRemoteControl()
         val terminal = reason == Connection.REVOKED ||
             message?.id in setOf(R.string.host_key_changed, R.string.route_refused, R.string.play_denied)
         if (terminal) suppressAutoConnect = true
@@ -394,10 +401,18 @@ internal class LanViewModel @JvmOverloads constructor(
         val client = api
         api = null
         playback?.finish(save = reason != Connection.REVOKED)
-        client?.close()
+        val path = monitor
+        val stopping = remoteJob
+        remoteJob = null
+        if (stopping != null && !stopping.isCompleted) {
+            // The stream is already cancelled. Give stop one bounded attempt on the original verified path.
+            stopping.invokeOnCompletion { client?.close(); path?.close() }
+        } else {
+            client?.close()
+            path?.close()
+        }
         host = null
         hostGeneration = null
-        monitor?.close()
         monitor = null
         pickerLan = false
         val disconnected = state.disconnected(reason, message)
@@ -986,7 +1001,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun loadRemoteDesktop() {
         val client = api ?: return
-        if (!state.available) return
+        if (!state.available || state.screen == Screen.REMOTE_DESKTOP) return
         remoteDesktopJob?.cancel()
         state = state.copy(remoteDesktopLoading = true, remoteDesktopError = null)
         remoteDesktopJob = viewModelScope.launch {
@@ -1007,7 +1022,7 @@ internal class LanViewModel @JvmOverloads constructor(
                         disconnect(Connection.UNVERIFIED, UiMessage(R.string.route_refused))
                     route != null && !route.isVerified -> pathLost(route)
                     else -> state = state.copy(remoteDesktop = null, remoteDesktopLoading = false,
-                        remoteDesktopError = UiMessage(R.string.remote_load_failed))
+                        remoteDesktopError = remoteError(e, R.string.remote_load_failed))
                 }
             }
         }
@@ -1047,6 +1062,80 @@ internal class LanViewModel @JvmOverloads constructor(
                 viewModelScope.launch { handleFailure(e) }
             }
         }
+    }
+
+    private fun remoteError(e: Exception, fallback: Int) = UiMessage(when ((e as? LanFailure)?.code) {
+        "remote_control_disabled" -> R.string.remote_disabled
+        "desktop_unavailable" -> R.string.remote_locked
+        else -> fallback
+    })
+
+    fun startRemoteControl(gate: AuthGate, monitorIndex: Int, quality: RemoteQuality) {
+        val client = api ?: return
+        val desktop = state.remoteDesktop ?: return
+        val current = state.remoteSession
+        if (!desktop.nativeReady || state.remoteDesktopLoading ||
+            state.screen !in setOf(Screen.SHARES, Screen.FOLDER, Screen.REMOTE_DESKTOP) ||
+            (state.screen == Screen.REMOTE_DESKTOP && current == null) ||
+            (desktop.monitors.isEmpty() && monitorIndex != 0) ||
+            (desktop.monitors.isNotEmpty() && desktop.monitors.none { it.index == monitorIndex })) return
+
+        val target = client.remoteTarget(monitorIndex, quality)
+        authorize(gate, client, target) { token ->
+            if (state.remoteDesktop !== desktop || state.remoteDesktopLoading || state.remoteSession !== current) return@authorize
+            if (token == null) {
+                val error = UiMessage(R.string.verification_stopped)
+                if (current == null) state = state.copy(remoteDesktopError = error) else note(error)
+                return@authorize
+            }
+            val previous = remoteJob
+            previous?.cancel()
+            if (current == null) remoteOrigin = state.screen
+            clearPreviews()
+            val controller = RemoteController(client)
+            remoteController = controller
+            state = state.copy(screen = Screen.REMOTE_DESKTOP, remoteSession = null, remoteQuality = quality,
+                remoteDesktopError = null, message = null)
+            remoteJob = viewModelScope.launch {
+                // A PC allows only one live session. Finish the old stop before creating its replacement.
+                if (previous != null) withContext(NonCancellable) { previous.join() }
+                ensureActive()
+                controller.run(monitorIndex, quality, gate, token, onSession = { session ->
+                    if (remoteController === controller) state = state.copy(
+                        remoteSession = session,
+                        remoteDesktop = state.remoteDesktop?.copy(allowInput = session.allowInput, allowClipboard = session.allowClipboard)
+                    )
+                }, failed = { error ->
+                    if (remoteController === controller) {
+                        leaveRemoteControl(remoteError(error, R.string.remote_ended))
+                        if (error is HostKeyChangedException || error is LanFailure &&
+                            (error.status == 401 || error.status == 403 && !error.denied)) {
+                            viewModelScope.launch { if (api === client) handleFailure(error) }
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    fun displayRemote(session: RemoteControlSession, factory: () -> RemoteFrameSink): Closeable? =
+        if (state.remoteSession === session) remoteController?.display(factory) else null
+
+    fun remoteInput(event: RemoteInput) {
+        if (!foreground || state.remoteSession?.allowInput != true) return
+        if (remoteController?.offer(event) == false) leaveRemoteControl(UiMessage(R.string.remote_ended))
+    }
+
+    fun remoteClipboard(push: String?, complete: (String?) -> Unit) {
+        if (foreground && state.remoteSession?.allowClipboard == true) remoteController?.clipboard(push, complete)
+    }
+
+    private fun leaveRemoteControl(message: UiMessage? = null) {
+        val origin = remoteOrigin ?: return
+        remoteOrigin = null
+        remoteController = null
+        remoteJob?.cancel()
+        state = state.copy(screen = origin, remoteSession = null, message = message)
     }
 
     private suspend fun reloadFavorites(repository: PaneRepository) {
@@ -1821,6 +1910,7 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun back() {
+        if (state.screen == Screen.REMOTE_DESKTOP) return leaveRemoteControl()
         ready = null
         if (state.transfer != null && !state.collapsed) {
             state = state.copy(collapsed = true, busy = false)
@@ -1911,6 +2001,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun background() {
         foreground = false
+        leaveRemoteControl()
         backgroundedAtMs = backgroundedAtMs ?: clockMs()
         handoff?.cancel()
         handoff = null
