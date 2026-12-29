@@ -2,11 +2,11 @@
 
 ## Install or update
 
-Download `Pane-Setup-v1.2.1-windows-amd64.exe` from [GitHub Releases](https://github.com/DogeOne/Pane/releases). Setup runs without elevation and defaults to `%LOCALAPPDATA%\Programs\Pane`. Run it again with the same destination to upgrade. The portable ZIP also contains `Pane.exe`, the command-line tools and the guides.
+Download `Pane-Setup-v1.3.0-windows-amd64.exe` from [GitHub Releases](https://github.com/DogeOne/Pane/releases). Setup runs without elevation and defaults to `%LOCALAPPDATA%\Programs\Pane`. Run it again with the same destination to upgrade. The portable ZIP also contains `Pane.exe`, the command-line tools and the guides.
 
 For unattended deployment, use `--install --silent --dir "D:\Apps\Pane" --no-shortcuts --no-launch`. Remove Pane through Windows **Settings → Apps → Installed apps**, or run `Pane-Uninstall.exe --uninstall --silent`. Pairings and settings stay in `%APPDATA%\Pane` unless you check the removal option or specify `--remove-data`.
 
-The Windows amd64 commands include checked-in PE resources. From `daemon/`, regenerate the icon with `go run ./cmd/pane-resgen -generate-icon`. For example, refresh the desktop object with `go run ./cmd/pane-resgen -version 1.2.1 -desc "Pane Desktop" -internal pane-desktop -original Pane.exe -out cmd/pane-desktop/resource_windows_amd64.syso`. The [release script](../scripts/build-release.ps1) builds setup with the portable payload. A plain developer build of setup has no payload.
+The Windows amd64 commands include checked-in PE resources. From `daemon/`, regenerate the icon with `go run ./cmd/pane-resgen -generate-icon`. For example, refresh the desktop object with `go run ./cmd/pane-resgen -version 1.3.0 -desc "Pane Desktop" -internal pane-desktop -original Pane.exe -out cmd/pane-desktop/resource_windows_amd64.syso`. The [release script](../scripts/build-release.ps1) builds setup with the portable payload. A plain developer build of setup has no payload.
 
 ## Desktop application
 
