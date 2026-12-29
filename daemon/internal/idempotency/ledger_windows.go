@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS receipt_scopes (
  PRIMARY KEY(device_id,idempotency_key),
  FOREIGN KEY(device_id,idempotency_key) REFERENCES operations(device_id,idempotency_key)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS scoped_results (
+ device_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, response BLOB NOT NULL,
+ PRIMARY KEY(device_id,idempotency_key),
+ FOREIGN KEY(device_id,idempotency_key) REFERENCES receipt_scopes(device_id,idempotency_key)
+) STRICT;
 CREATE TABLE IF NOT EXISTS agent_receipts (
  device_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, response BLOB NOT NULL,
  PRIMARY KEY(device_id,idempotency_key),
@@ -117,6 +122,38 @@ func (l *Ledger) ExecuteScoped(ctx context.Context, device string, b Binding, bo
 	return l.execute(ctx, device, b, body, scope, nil, effect, nil)
 }
 
+// ExecuteScopedResult saves the server's actual publication result atomically
+// with success. The original scope remains immutable for retries.
+func (l *Ledger) ExecuteScopedResult(ctx context.Context, device string, b Binding, body Body, scope []byte, effect func(context.Context) (State, []byte, error)) (Record, error) {
+	if len(scope) == 0 || b.ApprovalRef != nil || effect == nil {
+		return Record{}, crypto.ErrWire
+	}
+	var response []byte
+	return l.execute(ctx, device, b, body, scope, nil, func(ctx context.Context) (State, error) {
+		state, data, err := effect(ctx)
+		if state == Succeeded && (err != nil || len(data) == 0) {
+			return Uncertain, errors.Join(ErrUnproven, err)
+		}
+		response = data
+		return state, err
+	}, &response)
+}
+
+// ReplayScopedResult returns stored bytes only after the same authorization
+// and binding checks used by a commit retry. It never reserves a key.
+func (l *Ledger) ReplayScopedResult(ctx context.Context, device string, b Binding, authorize func([]byte) (Body, error)) (Record, []byte, bool, error) {
+	r, found, err := l.ReplayScoped(ctx, device, b, authorize)
+	if err != nil || !found || r.State != Succeeded {
+		return r, nil, found, err
+	}
+	var response []byte
+	err = l.db.QueryRowContext(ctx, "SELECT response FROM scoped_results WHERE device_id=? AND idempotency_key=?", device, b.IdempotencyKey).Scan(&response)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrUnproven
+	}
+	return r, response, true, err
+}
+
 // ExecuteAgent uses the same reservations and approval claims as Execute.
 // The non-enveloped agent API needs its original response on replay, even
 // when the CLI and its live session are gone. Never re-run a missing receipt.
@@ -194,7 +231,7 @@ func (l *Ledger) execute(ctx context.Context, device string, b Binding, body Bod
 		}
 	}
 	if response != nil && state == Succeeded {
-		return l.commitAgent(r, *response)
+		return l.commitResult(r, *response, scope != nil)
 	}
 	result, saveErr := l.transition(r, state)
 	return result, errors.Join(err, saveErr)
@@ -387,13 +424,17 @@ func (l *Ledger) transition(r Record, to State) (Record, error) {
 
 // Commit result and state together independently of the HTTP context. A
 // failed commit leaves a pending reservation for startup recovery.
-func (l *Ledger) commitAgent(r Record, response []byte) (Record, error) {
+func (l *Ledger) commitResult(r Record, response []byte, scoped bool) (Record, error) {
 	tx, err := l.db.Begin()
 	if err != nil {
 		return r, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec("INSERT INTO agent_receipts VALUES(?,?,?)", r.Binding.DeviceID, r.Binding.IdempotencyKey, response); err != nil {
+	query := "INSERT INTO agent_receipts VALUES(?,?,?)"
+	if scoped {
+		query = "INSERT INTO scoped_results VALUES(?,?,?)"
+	}
+	if _, err = tx.Exec(query, r.Binding.DeviceID, r.Binding.IdempotencyKey, response); err != nil {
 		return r, err
 	}
 	result, err := transition(tx, r, Succeeded)

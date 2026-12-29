@@ -149,6 +149,85 @@ func TestTrashPhone(t *testing.T) {
 	}
 }
 
+func TestTrashExactReview(t *testing.T) {
+	x := trashFixture(t)
+	path := filepath.Join(x.share.Path, "clip")
+	must(t, os.WriteFile(path, []byte("old"), 0600))
+	tag := x.tag(t, "clip")
+	calls := 0
+	x.s.recycleItem = func(target *files.RecycleTarget) error {
+		calls++
+		if target.Path() != path {
+			return fmt.Errorf("unexpected recycle path %q", target.Path())
+		}
+		return nil
+	}
+	list := func() admin.AdminTrashItem {
+		t.Helper()
+		var items []admin.AdminTrashItem
+		must(t, x.a.Call(t.Context(), "trash", nil, &items))
+		if len(items) != 1 || items[0].ReviewRef == "" {
+			t.Fatal(items)
+		}
+		return items[0]
+	}
+	confirm := func(ref string, stale bool) {
+		t.Helper()
+		var result admin.RecycleResult
+		req := admin.RecycleRequest{IDs: []string{tag.ID}}
+		if ref != "" {
+			req.ReviewRefs = map[string]string{tag.ID: ref}
+		}
+		must(t, x.a.Call(t.Context(), "trash/confirm", req, &result))
+		if stale {
+			if calls != 0 || result.Code != "review_stale" || !slices.Equal(result.Failed, req.IDs) || len(result.Recycled) != 0 {
+				t.Fatal(result, calls)
+			}
+		} else if calls != 1 || !slices.Equal(result.Recycled, req.IDs) || result.Code != "" {
+			t.Fatal(result, calls)
+		}
+	}
+	before := list()
+	confirm("", true)
+	var empty admin.RecycleResult
+	must(t, x.a.Call(t.Context(), "trash/confirm", admin.RecycleRequest{IDs: []string{tag.ID}, ReviewRefs: map[string]string{}}, &empty))
+	if empty.Code != "review_stale" || calls != 0 {
+		t.Fatal(empty, calls)
+	}
+	confirm(before.ReviewRef+"bad", true)
+	must(t, os.Rename(path, path+".moved"))
+	confirm(before.ReviewRef, true)
+	missing := list()
+	if missing.Exists {
+		t.Fatal(missing)
+	}
+	must(t, os.Rename(path+".moved", path))
+	confirm(missing.ReviewRef, true)
+	must(t, os.WriteFile(path, []byte("reviewed"), 0600))
+	confirm(before.ReviewRef, true)
+	edited := list()
+	if edited.CurrentSize != 8 || edited.ReviewRef == before.ReviewRef || edited.VersionMatches {
+		t.Fatal(edited)
+	}
+	// Restore both the size and last-write timestamp. NTFS change time
+	// must still distinguish the two reviews.
+	stamp := time.Unix(0, edited.CurrentMtimeUnixNano)
+	time.Sleep(10 * time.Millisecond)
+	must(t, os.WriteFile(path, []byte("tampered"), 0600))
+	must(t, os.Chtimes(path, stamp, stamp))
+	confirm(edited.ReviewRef, true)
+	fresh := list()
+	if fresh.CurrentMtimeUnixNano != edited.CurrentMtimeUnixNano || fresh.ReviewRef == edited.ReviewRef {
+		t.Fatal(fresh)
+	}
+	tag = x.tag(t, "clip")
+	confirm(fresh.ReviewRef, true)
+	confirm(list().ReviewRef, false)
+	if _, err := x.s.db.GetTrash(tag.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+}
+
 func TestTrashConfirmationCannotFollowReplacement(t *testing.T) {
 	x := trashFixture(t)
 	path := filepath.Join(x.share.Path, "clip")
@@ -166,7 +245,7 @@ func TestTrashConfirmationCannotFollowReplacement(t *testing.T) {
 		t.Fatal("replacement reused the reviewed ID")
 	}
 	var result admin.RecycleResult
-	must(t, x.a.Call(t.Context(), "trash/recycle-os", admin.RecycleRequest{IDs: []string{review[0].ID}}, &result))
+	must(t, x.a.Call(t.Context(), "trash/recycle-os", admin.RecycleRequest{IDs: []string{review[0].ID}, ReviewRefs: map[string]string{first.ID: review[0].ReviewRef}}, &result))
 	if !slices.Equal(result.Failed, []string{first.ID}) || len(result.Recycled)+len(result.Missing) != 0 {
 		t.Fatal(result)
 	}
@@ -537,8 +616,14 @@ func TestTrashAdminRecycleOS(t *testing.T) {
 	}
 	replacement := filepath.Join(x.share.Path, "changed")
 	must(t, os.WriteFile(replacement, []byte("replacement"), 0600))
+	var items []admin.AdminTrashItem
+	must(t, x.a.Call(t.Context(), "trash/list", nil, &items))
+	refs := map[string]string{}
+	for _, item := range items {
+		refs[item.ID] = item.ReviewRef
+	}
 	var result admin.RecycleResult
-	must(t, x.a.Call(t.Context(), "trash/recycle-os", admin.RecycleRequest{IDs: []string{tagged.ID, gone.ID, changed.ID}}, &result))
+	must(t, x.a.Call(t.Context(), "trash/recycle-os", admin.RecycleRequest{IDs: []string{tagged.ID, gone.ID, changed.ID}, ReviewRefs: refs}, &result))
 	if !slices.Equal(result.Recycled, []string{tagged.ID}) || !slices.Equal(result.Missing, []string{gone.ID}) || !slices.Equal(result.Failed, []string{changed.ID}) {
 		t.Fatal(result)
 	}

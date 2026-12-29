@@ -356,11 +356,11 @@ func (c *Controller) PruneTrash() (admin.PruneResult, error) {
 	return result, err
 }
 
-func (c *Controller) RecycleTrash(ids []string) (admin.RecycleResult, error) {
+func (c *Controller) RecycleTrash(ids []string, refs map[string]string) (admin.RecycleResult, error) {
 	var result admin.RecycleResult
 	// Shell review can take longer than an ordinary admin request, especially
 	// when protecting a large file. Use the admin client's longer deadline.
-	if len(ids) == 0 || c.client.Call(c.ctx, "trash/recycle-os", admin.RecycleRequest{IDs: ids}, &result) != nil {
+	if len(ids) == 0 || c.client.Call(c.ctx, "trash/confirm", admin.RecycleRequest{IDs: ids, ReviewRefs: refs}, &result) != nil {
 		return admin.RecycleResult{}, errAdmin
 	}
 	return result, nil

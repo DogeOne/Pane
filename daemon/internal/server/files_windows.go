@@ -13,6 +13,7 @@ import (
 	"pane/daemon/internal/idempotency"
 	"pane/daemon/internal/recycle"
 	"pane/daemon/internal/transfer"
+	"pane/daemon/internal/transport/mtls"
 )
 
 type target struct {
@@ -68,6 +69,25 @@ func browseOrder(raw string) (files.BrowseOrder, error) {
 		}
 	}
 	return order, nil
+}
+
+func (c *client) uploadStatus(ctx context.Context, raw []byte) (transfer.CommitStatus, error) {
+	q, err := crypto.DecodeWire[transfer.StatusQuery](raw)
+	if err != nil {
+		return transfer.CommitStatus{}, err
+	}
+	s := c.server
+	s.policy.RLock()
+	defer s.policy.RUnlock()
+	peer, ok := mtls.Peer(ctx)
+	if !ok || !peer.MutualVerification || peer.DeviceID != c.device {
+		return transfer.CommitStatus{}, files.AccessDenied
+	}
+	device, err := s.db.Peer(c.device)
+	if err != nil || device.Fingerprint != peer.PeerCertificateKeyFingerprint {
+		return transfer.CommitStatus{}, files.AccessDenied
+	}
+	return transfer.UploadStatus(ctx, s.ledger, s.registry, c.device, q)
 }
 
 // All payloads have already passed the embedded v1 schema, including

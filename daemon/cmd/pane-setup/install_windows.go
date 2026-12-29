@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -175,16 +176,6 @@ func validateFolder(dir string, data ...string) error {
 	return nil
 }
 
-func writeFile(path string, src io.ReadCloser) (int64, error) {
-	defer src.Close()
-	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-	if err != nil {
-		return 0, err
-	}
-	n, err := io.Copy(dst, src)
-	return n, errors.Join(err, dst.Close())
-}
-
 func (s *setup) install(o options) (err error) {
 	if err := validateDir(o.dir, s.data); err != nil {
 		return err
@@ -197,10 +188,19 @@ func (s *setup) install(o options) (err error) {
 		return err
 	}
 	upgrade := strings.EqualFold(filepath.Clean(location), dir)
+	var previous installManifest
+	if upgrade {
+		previous = readManifest(dir)
+	} else if location != "" {
+		if _, e := os.Stat(filepath.Join(location, "Pane.exe")); !os.IsNotExist(e) {
+			return fmt.Errorf("Uninstall Pane from %s before installing here. / 请先卸载 %s 中的 Pane，再安装到此处。", location, location)
+		}
+	}
 	names := []string{uninstaller}
 	for _, f := range s.payload.files {
 		names = append(names, f.Name)
 	}
+	names = append(names, manifestName)
 	for _, name := range names {
 		path := filepath.Join(dir, name)
 		// Check parents even when the destination does not exist yet. In
@@ -218,6 +218,11 @@ func (s *setup) install(o options) (err error) {
 		if !upgrade || !info.Mode().IsRegular() {
 			return fmt.Errorf("%w (%s)", errDir, name)
 		}
+		if slices.Contains(ffmpegNames, name) {
+			if err = previous.checkBundle(path, name, false); err != nil {
+				return err
+			}
+		}
 	}
 	if err = os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -226,7 +231,19 @@ func (s *setup) install(o options) (err error) {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stage)
+	defer func() {
+		if !errors.Is(err, errRecovery) {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	manifest := make(installManifest)
+	// A Slim upgrade leaves any previously bundled tools in place. Carry
+	// their original records forward without adopting user replacements.
+	for _, name := range ffmpegNames {
+		if old, ok := previous[name]; ok {
+			manifest[name] = old
+		}
+	}
 	bundled := hasBundledFFmpeg(s.payload.files)
 	if bundled {
 		if err = os.MkdirAll(filepath.Join(stage, "ffmpeg", "bin"), 0755); err != nil {
@@ -239,7 +256,7 @@ func (s *setup) install(o options) (err error) {
 		if err != nil {
 			return err
 		}
-		n, err := writeFile(filepath.Join(stage, f.Name), r)
+		n, err := manifest.stageFile(stage, f.Name, r)
 		if err != nil {
 			return err
 		}
@@ -250,7 +267,7 @@ func (s *setup) install(o options) (err error) {
 		return err
 	}
 	prefix := io.LimitReader(s.payload.File, s.payload.peEnd)
-	n, err := writeFile(filepath.Join(stage, uninstaller), io.NopCloser(prefix))
+	n, err := manifest.stageFile(stage, uninstaller, io.NopCloser(prefix))
 	if err != nil {
 		return err
 	}
@@ -258,6 +275,18 @@ func (s *setup) install(o options) (err error) {
 		return io.ErrUnexpectedEOF
 	}
 	total += n
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(filepath.Join(stage, manifestName), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = out.Write(data)
+	if err = errors.Join(err, out.Close()); err != nil {
+		return err
+	}
 
 	// All CRC checks and the self-copy finish before an upgrade stops the app.
 	if bundled {
@@ -293,43 +322,75 @@ func (s *setup) install(o options) (err error) {
 			return err
 		}
 	}
-	if err = replaceFiles(dir, stage, names, upgrade, func() error { return s.register(dir, total) }); err != nil {
+	if err = replaceFiles(dir, stage, names, upgrade, previous, func() error { return s.register(dir, total) }); err != nil {
 		return err
 	}
 	return s.shortcuts(dir, o.desktop, o.menu, false)
 }
 
-// Replace files with same-volume renames. Keep a backup of each old file
-// until every new file is in place, so locked files cannot split an upgrade.
-func replaceFiles(dir, stage string, names []string, upgrade bool, register func() error) (err error) {
-	var replaced []string
+var errRecovery = errors.New("rollback incomplete, recover .old files from")
+
+// Backup paths mirror the installation tree with an .old suffix. Record a
+// move immediately, even if publication of its replacement then fails.
+func replaceFiles(dir, stage string, names []string, upgrade bool, previous installManifest, register func() error) (err error) {
+	type change struct {
+		name              string
+		backup, published bool
+	}
+	var changes []change
 	defer func() {
 		if err == nil {
 			return
 		}
-		for _, name := range replaced {
-			path := filepath.Join(dir, name)
-			backup := filepath.Join(stage, name+".old")
-			if _, e := os.Stat(backup); e == nil {
-				err = errors.Join(err, os.Rename(backup, path))
-			} else {
-				err = errors.Join(err, os.Remove(path))
+		var rollback error
+		for _, c := range slices.Backward(changes) {
+			path := filepath.Join(dir, c.name)
+			if c.backup {
+				backup := filepath.Join(stage, c.name+".old")
+				if c.published {
+					rollback = errors.Join(rollback, os.Rename(backup, path))
+				} else {
+					// Publication may have lost a race. Never overwrite the arrival.
+					rollback = errors.Join(rollback, windows.MoveFile(wide(backup), wide(path)))
+				}
+			} else if c.published {
+				rollback = errors.Join(rollback, os.Remove(path))
 			}
+		}
+		if rollback != nil {
+			err = errors.Join(err, fmt.Errorf("%w %s: %w", errRecovery, stage, rollback))
 		}
 	}()
 	for _, name := range names {
 		path := filepath.Join(dir, name)
-		if old, e := os.Open(path); e == nil {
-			if _, err = writeFile(filepath.Join(stage, name+".old"), old); err != nil {
-				return err
+		backup := filepath.Join(stage, name+".old")
+		c := change{name: name}
+		if upgrade {
+			if e := os.Rename(path, backup); e == nil {
+				c.backup = true
+			} else if !os.IsNotExist(e) {
+				return e
 			}
-		} else if !os.IsNotExist(e) {
-			return e
 		}
-		if err = os.Rename(filepath.Join(stage, name), path); err != nil {
+		changes = append(changes, c)
+		if c.backup {
+			// A target could have changed during extraction or shutdown.
+			// Never let stage cleanup recursively remove a substituted folder.
+			info, e := os.Lstat(backup)
+			if e != nil || !info.Mode().IsRegular() || !inside(stage, backup) {
+				return fmt.Errorf("%w (%s)", errDir, name)
+			}
+			if slices.Contains(ffmpegNames, name) {
+				if err = previous.checkBundle(backup, name, false); err != nil {
+					return err
+				}
+			}
+		}
+		// Do not overwrite an unexpected arrival after the backup.
+		if err = windows.MoveFile(wide(filepath.Join(stage, name)), wide(path)); err != nil {
 			return err
 		}
-		replaced = append(replaced, name)
+		changes[len(changes)-1].published = true
 	}
 	if upgrade {
 		// Older installers shipped the Chinese guide under a separate name.
@@ -343,7 +404,7 @@ func replaceFiles(dir, stage string, names []string, upgrade bool, register func
 			if err = os.Rename(path, filepath.Join(stage, legacyReadme+".old")); err != nil {
 				return err
 			}
-			replaced = append(replaced, legacyReadme)
+			changes = append(changes, change{name: legacyReadme, backup: true})
 		}
 	}
 	return register()
@@ -376,7 +437,8 @@ func (s *setup) uninstall(o options) error {
 	if err = s.shortcuts(dir, true, true, true); err != nil {
 		return err
 	}
-	for _, name := range slices.Concat(payloadNames, ffmpegNames, []string{legacyReadme}) {
+	manifest := readManifest(dir)
+	for _, name := range slices.Concat(payloadNames, ffmpegNames, []string{legacyReadme, manifestName}) {
 		path := filepath.Join(dir, name)
 		if !inside(dir, path) {
 			continue
@@ -389,6 +451,11 @@ func (s *setup) uninstall(o options) error {
 			return e
 		}
 		if !info.Mode().IsRegular() {
+			continue
+		}
+		if slices.Contains(ffmpegNames, name) {
+			// Leave any unverified, locked or user-linked file alone.
+			_ = manifest.checkBundle(path, name, true)
 			continue
 		}
 		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {

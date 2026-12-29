@@ -66,10 +66,17 @@ func (s *Server) direct(w http.ResponseWriter, r *http.Request, ln net.Listener,
 	if _, ok := mtls.Peer(r.Context()); !ok || ln != s.businessListener {
 		return false
 	}
-	if s.directLAN(w, r, ln, next) {
+	// An explicit loopback bind retains its local admission path. Legacy
+	// evidence may describe either a LAN or a WAN and still probes LAN first.
+	if (ln.Addr().(*net.TCPAddr).IP.IsLoopback() || !wanOnly(r.Header)) && s.directLAN(w, r, ln, next) {
 		return true
 	}
 	return s.directWAN(w, r, ln, next, netguard.InspectWAN)
+}
+
+func wanOnly(h http.Header) bool {
+	values := h.Values("Pane-Direct-Evidence")
+	return len(values) == 1 && (values[0] == "wan,no-captive-portal" || values[0] == "overlay,no-captive-portal")
 }
 
 func (s *Server) directWAN(w http.ResponseWriter, r *http.Request, ln net.Listener, next http.Handler, inspect wanProbe) bool {
@@ -116,7 +123,7 @@ func (s *Server) directLAN(w http.ResponseWriter, r *http.Request, ln net.Listen
 		},
 	}
 	guard := netguard.New(lanProbe{probe})
-	stop, err := guard.WatchWindows()
+	stop, err := guard.Watch(&s.network, netguard.AddressFamily(local.Addr()))
 	if err != nil {
 		return false
 	}
@@ -139,7 +146,11 @@ func (s *Server) directLAN(w http.ResponseWriter, r *http.Request, ln net.Listen
 		return false
 	}
 	// Invalidate writes already blocked by HTTP/2 backpressure on a route change.
-	detach := context.AfterFunc(permit, func() { _ = conn.Close() })
+	detach := context.AfterFunc(permit, func() {
+		paused := guard.Snapshot()
+		s.last.CompareAndSwap(&path, &paused)
+		_ = conn.Close()
+	})
 	defer detach()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -212,7 +223,12 @@ func (s *Server) admitWAN(r *http.Request, ln net.Listener, inspect wanProbe) *w
 	client := s.wanClients[conn]
 	if client == nil {
 		valid, changed := context.WithCancel(life)
-		stop, err := netguard.WatchWindows(changed)
+		client = &wanClient{permit: valid, revoke: changed}
+		stop, err := s.network.Subscribe(netguard.AddressFamily(local.Addr()), func() {
+			paused := netguard.Connection{Kind: "connection", State: netguard.Paused, LANPermission: "not_required", Reason: "network_changed"}
+			s.last.CompareAndSwap(&client.path, &paused)
+			changed()
+		})
 		if err != nil {
 			changed()
 			return nil
@@ -224,26 +240,27 @@ func (s *Server) admitWAN(r *http.Request, ln net.Listener, inspect wanProbe) *w
 			changed()
 			return nil
 		}
-		client = &wanClient{
-			permit: valid, revoke: changed,
-			path: netguard.Connection{
-				Kind: "connection", State: mode, LANPermission: "not_required", TransmissionAllowed: true,
-				Evidence: &netguard.Evidence{InterfacesVerified: true, RoutesVerified: true, ProxyRiskExcluded: true, RedirectRiskExcluded: true},
-			},
+		client.path = netguard.Connection{
+			Kind: "connection", State: mode, LANPermission: "not_required", TransmissionAllowed: true,
+			Evidence: &netguard.Evidence{InterfacesVerified: true, RoutesVerified: true, ProxyRiskExcluded: true, RedirectRiskExcluded: true},
 		}
 		s.wanClients[conn] = client
 		context.AfterFunc(valid, func() {
+			s.last.CompareAndSwap(&client.path, nil)
 			_ = conn.Close()
 			stop()
 			s.wanMu.Lock()
 			delete(s.wanClients, conn)
-			s.last.CompareAndSwap(&client.path, nil)
 			s.wanMu.Unlock()
 		})
 	} else if client.permit.Err() != nil || !allowedWANMode(client.path.State, s.wan.AllowOverlay) || !wanTuple(r.Header, client.path.State, local, remote) {
 		return nil
 	}
 	s.last.Store(&client.path)
+	if client.permit.Err() != nil {
+		s.last.CompareAndSwap(&client.path, nil)
+		return nil
+	}
 	return client
 }
 

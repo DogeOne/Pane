@@ -5,13 +5,16 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json/v2"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/netguard"
@@ -215,7 +218,10 @@ func wanPhone(t *testing.T, x *fixture, mode string) (*phoneClient, <-chan conte
 	must(t, err)
 	admitted := make(chan context.Context, 8)
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/remote-desktop" {
+		if r.URL.Path == "/v1/media/original-range" {
+			admitted <- r.Context()
+		}
+		if r.URL.Path == "/v1/remote-desktop" || r.URL.Path == "/v1/media/original-range" {
 			c := x.s.client(r.Context())
 			if c == nil {
 				panic(http.ErrAbortHandler)
@@ -236,6 +242,10 @@ func wanPhone(t *testing.T, x *fixture, mode string) (*phoneClient, <-chan conte
 		send(w, 200, r.Context().Value(pathKey{}))
 	})
 	service, err := mtls.NewServer(x.s.db, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The raw HTTP/2 backpressure fixture sends only pseudo-headers.
+		if r.URL.Path == "/v1/media/original-range" {
+			r.Header.Set("Pane-Direct-Evidence", "wan,no-captive-portal")
+		}
 		if !x.s.directWAN(w, r, ln, next, func(netip.Addr, netip.Addr, bool) string { return mode }) {
 			w.WriteHeader(http.StatusForbidden)
 		}
@@ -253,6 +263,56 @@ func wanPhone(t *testing.T, x *fixture, mode string) (*phoneClient, <-chan conte
 		noCert.reject()
 	}
 	return connect(t, ln, x.key, x.pin), admitted
+}
+
+func TestWANFamilyInvalidatesBlockedWrites(t *testing.T) {
+	x := setupPhone(t, false)
+	_, err := x.a.UpdateWAN(t.Context(), store.WANSettings{Enabled: true})
+	must(t, err)
+	v4, admitted := wanPhone(t, x, netguard.IPv4)
+	for _, family := range []uint16{windows.AF_INET, windows.AF_UNSPEC} {
+		stream := v4.stalled(x.p.stat())
+		active := <-admitted
+		x.s.network.Changed(windows.AF_INET6)
+		// A PING must still round trip while the response is out of credit.
+		stream.checkAlive()
+		if active.Err() != nil {
+			t.Fatal("IPv6 churn cancelled the IPv4 stream")
+		}
+		x.s.network.Changed(family)
+		if last := x.s.last.Load(); last == nil || last.State != netguard.Paused || last.TransmissionAllowed {
+			t.Fatalf("permit did not pause immediately: %+v", last)
+		}
+		select {
+		case <-active.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked write did not stop")
+		}
+		must(t, stream.conn.SetDeadline(time.Now().Add(2*time.Second)))
+		if frame, err := stream.ReadFrame(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected prompt socket close, got %v, %v", frame, err)
+		}
+		awaitRelease(t, x.s, x.share.Path)
+	}
+}
+
+func TestWANOnlyEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		values []string
+		only   bool
+	}{
+		{nil, false},
+		{[]string{"interfaces,routes,no-proxy,no-redirect"}, false},
+		{[]string{"wan,no-captive-portal"}, true},
+		{[]string{"overlay,no-captive-portal"}, true},
+		{[]string{"wan,no-captive-portal", "interfaces,routes,no-proxy,no-redirect"}, false},
+	} {
+		if wanOnly(http.Header{"Pane-Direct-Evidence": tc.values}) != tc.only {
+			t.Fatal(tc)
+		}
+	}
+	x := setupPhone(t, false)
+	x.p.do("GET", "/v1/diagnostics", nil, http.Header{"Pane-Direct-Evidence": {"wan,no-captive-portal"}}, 200)
 }
 
 func TestWANAdmissionAndRevocation(t *testing.T) {

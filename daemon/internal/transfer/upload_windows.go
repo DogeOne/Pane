@@ -10,10 +10,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"hash"
 	"io"
+	"path"
 	"strconv"
 	"sync"
+	"time"
 
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/files"
@@ -154,6 +157,75 @@ type uploadScope struct {
 	Size        int64             `json:"size,string"`
 	SHA256      string            `json:"sha256"`
 	Collision   string            `json:"collision"`
+	UploadID    string            `json:"uploadId,omitempty"`
+}
+
+type StatusQuery struct {
+	IdempotencyKey string `json:"idempotencyKey"`
+	PayloadDigest  string `json:"payloadDigest"`
+	TTLSeconds     int64  `json:"ttlSeconds"`
+}
+
+type CommitStatus struct {
+	State        idempotency.State `json:"state"`
+	FileID       string            `json:"fileId,omitempty"`
+	RelativePath string            `json:"relativePath,omitempty"`
+}
+
+func authorizedUpload(raw []byte, r *files.Registry, device string) (uploadScope, error) {
+	scope, err := crypto.DecodeWire[uploadScope](raw)
+	if err == nil {
+		err = r.CheckReceipt(device, "upload_commit", files.MutationScope{Destination: scope.Destination})
+	}
+	return scope, err
+}
+
+func (s uploadScope) body(id string) idempotency.Body {
+	spec := Upload{Destination: SharePath{s.Destination.ShareID, s.Destination.RelativePath}, Size: s.Size, SHA256: s.SHA256, Collision: s.Collision}
+	return CommitBody(spec, id)
+}
+
+// UploadStatus does not need a live upload session. ReplayScoped checks the
+// original ledger expiry even when the peer supplies a longer TTL.
+func UploadStatus(ctx context.Context, l *idempotency.Ledger, r *files.Registry, device string, q StatusQuery) (CommitStatus, error) {
+	b := idempotency.Binding{DeviceID: device, IdempotencyKey: q.IdempotencyKey, OpType: "upload_commit", PayloadDigest: q.PayloadDigest, TTLSeconds: q.TTLSeconds, IssuedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	var dest files.ReceiptPath
+	record, raw, found, err := l.ReplayScopedResult(ctx, device, b, func(scopeBytes []byte) (idempotency.Body, error) {
+		scope, err := authorizedUpload(scopeBytes, r, device)
+		if err != nil {
+			return idempotency.Body{}, err
+		}
+		// Older commit scopes did not persist the upload ID or the result
+		// of collision resolution. Never infer a publication from a path.
+		if scope.UploadID == "" {
+			return idempotency.Body{}, idempotency.ErrUnproven
+		}
+		dest = scope.Destination
+		return scope.body(scope.UploadID), nil
+	})
+	if errors.Is(err, idempotency.ErrUnproven) {
+		return CommitStatus{State: idempotency.Uncertain}, nil
+	}
+	if err != nil {
+		return CommitStatus{}, err
+	}
+	if !found {
+		return CommitStatus{State: "unknown"}, nil
+	}
+	if record.State != idempotency.Succeeded {
+		return CommitStatus{State: record.State}, nil
+	}
+	status, err := crypto.DecodeWire[CommitStatus](raw)
+	if err != nil || status.State != record.State || status.FileID == "" || status.RelativePath == "" {
+		return CommitStatus{}, idempotency.ErrUnproven
+	}
+	if dest.RelativePath != status.RelativePath {
+		dest.RelativePath = status.RelativePath
+		if err := r.CheckReceipt(device, b.OpType, files.MutationScope{Destination: dest}); err != nil {
+			return CommitStatus{}, err
+		}
+	}
+	return status, nil
 }
 
 func ReplayCommit(ctx context.Context, l *idempotency.Ledger, r *files.Registry, device string, c Commit) (idempotency.Record, bool, error) {
@@ -161,18 +233,14 @@ func ReplayCommit(ctx context.Context, l *idempotency.Ledger, r *files.Registry,
 		return idempotency.Record{}, false, crypto.ErrWire
 	}
 	return l.ReplayScoped(ctx, device, c.Binding, func(raw []byte) (idempotency.Body, error) {
-		scope, err := crypto.DecodeWire[uploadScope](raw)
+		scope, err := authorizedUpload(raw, r, device)
 		if err != nil {
-			return idempotency.Body{}, err
-		}
-		if err = r.CheckReceipt(device, c.Binding.OpType, files.MutationScope{Destination: scope.Destination}); err != nil {
 			return idempotency.Body{}, err
 		}
 		if scope.SHA256 != c.SHA256 {
 			return idempotency.Body{}, files.DigestMismatch
 		}
-		spec := Upload{Destination: SharePath{scope.Destination.ShareID, scope.Destination.RelativePath}, Size: scope.Size, SHA256: c.SHA256, Collision: scope.Collision}
-		return CommitBody(spec, c.UploadID), nil
+		return scope.body(c.UploadID), nil
 	})
 }
 
@@ -186,15 +254,15 @@ func (s *Session) Commit(ctx context.Context, l *idempotency.Ledger, device stri
 	if c.SHA256 != s.spec.SHA256 {
 		return idempotency.Record{}, files.DigestMismatch
 	}
-	scope, err := crypto.Canonical(uploadScope{s.stage.ReceiptPath(), s.spec.Size, s.spec.SHA256, s.spec.Collision})
+	scope, err := crypto.Canonical(uploadScope{s.stage.ReceiptPath(), s.spec.Size, s.spec.SHA256, s.spec.Collision, s.id})
 	if err != nil {
 		return idempotency.Record{}, err
 	}
-	return l.ExecuteScoped(ctx, device, c.Binding, CommitBody(s.spec, s.id), scope, func(ctx context.Context) (idempotency.State, error) {
+	return l.ExecuteScopedResult(ctx, device, c.Binding, CommitBody(s.spec, s.id), scope, func(ctx context.Context) (idempotency.State, []byte, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.verified != s.spec.Size {
-			return idempotency.Failed, files.DigestMismatch
+			return idempotency.Failed, nil, files.DigestMismatch
 		}
 		var verified func(context.Context, files.FileVersion) bool
 		if confirm != nil {
@@ -205,13 +273,14 @@ func (s *Session) Commit(ctx context.Context, l *idempotency.Ledger, device stri
 		digest, _ := hex.DecodeString(c.SHA256)
 		name, err := s.stage.Publish(ctx, s.spec.Size, [32]byte(digest), verified)
 		if err == files.ErrCommitUnknown {
-			return idempotency.Uncertain, err
+			return idempotency.Uncertain, nil, err
 		}
 		if err != nil {
-			return idempotency.Failed, err
+			return idempotency.Failed, nil, err
 		}
 		s.published = name
-		return idempotency.Succeeded, nil
+		receipt, err := crypto.Canonical(CommitStatus{State: idempotency.Succeeded, FileID: s.stage.PublishedID(), RelativePath: path.Join(path.Dir(s.spec.Destination.RelativePath), name)})
+		return idempotency.Succeeded, receipt, err
 	})
 }
 func (s *Session) PublishedName() string {

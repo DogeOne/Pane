@@ -130,36 +130,47 @@ func (r *Registry) CanRestoreTrash(device string, t Target) bool {
 	return err == nil && v.current()
 }
 
+// TrashSnapshot includes the NTFS change stamp without changing the phone's
+// FileVersion wire format.
+type TrashSnapshot struct {
+	FileVersion
+	ChangeTime int64 `json:"changeTime,string"`
+}
+
 // InspectTrash distinguishes a missing child from an inaccessible, changed
 // or unsafe root. Only a verified walk can supply evidence for pruning.
-func InspectTrash(host string, root FileVersion, rel string) (string, FileVersion, error) {
+func InspectTrash(host string, root FileVersion, rel string) (string, TrashSnapshot, error) {
 	if err := validate(rel, true); err != nil {
-		return "", FileVersion{}, err
+		return "", TrashSnapshot{}, err
 	}
 	var pins route
 	defer pins.close()
 	d, err := pins.root(host)
 	if err != nil || !d.version.sameObject(root) {
-		return "", FileVersion{}, AccessDenied
+		return "", TrashSnapshot{}, AccessDenied
 	}
 	full := filepath.Join(host, rel)
 	n, err := pins.walk(d, rel, 0, shareAll)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return full, FileVersion{}, err
+			return full, TrashSnapshot{}, err
 		}
-		return "", FileVersion{}, err
+		return "", TrashSnapshot{}, err
 	}
 	if !strings.EqualFold(n.path, d.path+`\`+filepath.FromSlash(rel)) {
-		return "", FileVersion{}, AccessDenied
+		return "", TrashSnapshot{}, AccessDenied
 	}
-	return full, n.version, nil
+	return full, TrashSnapshot{n.version, n.changeTime}, nil
 }
 
 // WithReviewedRecycleTarget is for an explicit local Windows action. Keep
 // this capability separate from WithRecycleTarget, which always refuses live
 // phone requests. Reopen and bind the exact version inspected for this action.
 func (r *Registry) WithReviewedRecycleTarget(t Target, root, expected FileVersion, fn func(*RecycleTarget) error) error {
+	return r.WithReviewedTrash(t, root, TrashSnapshot{FileVersion: expected}, fn)
+}
+
+func (r *Registry) WithReviewedTrash(t Target, root FileVersion, expected TrashSnapshot, fn func(*RecycleTarget) error) error {
 	v := r.begin("local:review")
 	defer v.close()
 	s := v.shares[t.ShareID]
@@ -171,7 +182,8 @@ func (r *Registry) WithReviewedRecycleTarget(t Target, root, expected FileVersio
 		return err
 	}
 	defer rt.finish()
-	if rt.item.version != expected || !strings.EqualFold(s.relative(rt.item.path), t.RelativePath) {
+	if rt.item.version != expected.FileVersion || (expected.ChangeTime != 0 && rt.item.changeTime != expected.ChangeTime) ||
+		!strings.EqualFold(s.relative(rt.item.path), t.RelativePath) {
 		return VersionMismatch
 	}
 	return fn(rt)

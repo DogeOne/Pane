@@ -75,13 +75,13 @@ func (o *object) query(iid *windows.GUID) (*object, error) {
 	return out, err
 }
 
-func (link *object) setAppID() error {
+func (link *object) setAppID(id string) error {
 	store, err := link.query(&iidStore)
 	if err != nil {
 		return err
 	}
 	defer store.release()
-	value := stringVariant{vt: 31, str: wide(appID)} // VT_LPWSTR
+	value := stringVariant{vt: 31, str: wide(id)} // VT_LPWSTR
 	if err = store.call(6, uintptr(unsafe.Pointer(&appIDKey)), uintptr(unsafe.Pointer(&value))); err != nil {
 		return err
 	}
@@ -113,7 +113,11 @@ func (s shortcut) save(path string) error {
 	if err = link.call(17, uintptr(unsafe.Pointer(wide(s.icon))), 0); err != nil {
 		return err
 	} // SetIconLocation
-	if err = link.setAppID(); err != nil {
+	id := appID
+	if filepath.Base(s.target) == uninstaller {
+		id += ".Uninstall"
+	}
+	if err = link.setAppID(id); err != nil {
 		return err
 	}
 	persist, err := link.query(&iidPersist)

@@ -62,7 +62,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
 			}
-		case "playback/progress", "trash/tag", "trash/list", "trash/restore":
+		case "files/upload/status", "playback/progress", "trash/tag", "trash/list", "trash/restore":
 		case "remote-desktop/session", "remote-desktop/stop", "remote-desktop/stream", "remote-desktop/input", "remote-desktop/clipboard":
 		case "media/probe", "media/thumbnail", "media/filmstrip", "media/subtitle", "media/stop", "media/hls-playlist":
 		default:
@@ -77,6 +77,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	// playback nor bulk writes can take a control or cancellation slot.
 	var slots chan struct{}
 	switch {
+	case op == "files/upload/status": // read-only control request
 	case strings.HasPrefix(op, "files/download/") || strings.HasPrefix(op, "files/upload/") || op == "files/organize":
 		slots = c.server.bulk
 	case op == "media/thumbnail" || op == "media/subtitle":
@@ -234,6 +235,8 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	var result any
 	var finish func(bool)
 	switch op {
+	case "files/upload/status":
+		result, err = c.uploadStatus(ctx, raw)
 	case "files/download/chunk", "files/download/finish":
 		result, finish, err = c.download(ctx, op, m.Payload, interrupt)
 	case "media/thumbnail":
@@ -317,6 +320,11 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	if err != nil {
+		var rejection *idempotency.Rejection
+		if op == "files/upload/status" && errors.As(err, &rejection) {
+			send(w, http.StatusConflict, map[string]string{"code": rejection.Code})
+			return
+		}
 		failure(w, m.RequestID, err)
 		return
 	}

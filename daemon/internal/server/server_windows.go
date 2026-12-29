@@ -62,8 +62,10 @@ type Server struct {
 
 	policy           sync.RWMutex
 	trash            sync.RWMutex // serialize tag changes with local review and organize
+	recycleItem      func(*files.RecycleTarget) error
 	mu               sync.Mutex
 	clients          map[context.Context]*client // one lifetime per authenticated transport
+	network          netguard.SharedWatcher
 	wanMu            sync.Mutex
 	wan              store.WANSettings
 	signals          *rendezvousWorker

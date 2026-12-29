@@ -169,7 +169,11 @@ func TestInstallUpgradeUninstall(t *testing.T) {
 			if !strings.EqualFold(link.target, target) || !strings.EqualFold(link.icon, target) || (target == remove) != (link.args == "--uninstall") {
 				return fmt.Errorf("%s: %+v", name, link)
 			}
-			if err := checkLinkID(name); err != nil {
+			want := "DogeOne.Pane"
+			if target == remove {
+				want += ".Uninstall"
+			}
+			if err := checkLinkID(name, want); err != nil {
 				return err
 			}
 		}
@@ -191,7 +195,7 @@ func TestInstallUpgradeUninstall(t *testing.T) {
 	expect(t, filepath.Join(s.data, "pairing"), "paired")
 }
 
-func checkLinkID(path string) error {
+func checkLinkID(path, want string) error {
 	var store *object
 	hr, _, _ := windows.NewLazySystemDLL("shell32.dll").NewProc("SHGetPropertyStoreFromParsingName").Call(
 		uintptr(unsafe.Pointer(wide(path))), 0, 0, uintptr(unsafe.Pointer(&iidStore)), uintptr(unsafe.Pointer(&store)))
@@ -204,7 +208,7 @@ func checkLinkID(path string) error {
 		return err
 	}
 	defer ole.NewProc("PropVariantClear").Call(uintptr(unsafe.Pointer(&value)))
-	if value.vt != 31 || windows.UTF16PtrToString(value.str) != "DogeOne.Pane" {
+	if value.vt != 31 || windows.UTF16PtrToString(value.str) != want {
 		return fmt.Errorf("missing AppUserModelID on %s", path)
 	}
 	return nil
@@ -470,7 +474,7 @@ func TestLegacyReadmeRollback(t *testing.T) {
 	check(t, os.WriteFile(legacy, []byte("original"), 0600))
 	check(t, os.WriteFile(filepath.Join(stage, "README_EN.md"), []byte("new"), 0600))
 	failure := errors.New("registration failed")
-	err := replaceFiles(dir, stage, []string{"README_EN.md"}, true, func() error {
+	err := replaceFiles(dir, stage, []string{"README_EN.md"}, true, nil, func() error {
 		absent(t, legacy)
 		return failure
 	})
@@ -695,6 +699,11 @@ func TestFFmpegUpgradeAndRollback(t *testing.T) {
 	check(t, installFixture(t, s, o, payload(t, "upgrade")))
 	expect(t, user, "user")
 	absent(t, filepath.Join(o.dir, ffprobeExe))
+	if err := installFixture(t, s, o, full); !errors.Is(err, errDir) || !strings.Contains(err.Error(), "conflict") {
+		t.Fatalf("expected user tool conflict, got %v", err)
+	}
+	expect(t, user, "user")
+	check(t, os.Remove(user))
 	check(t, installFixture(t, s, o, full))
 	locked, err := os.Open(filepath.Join(o.dir, ffmpegLicense))
 	check(t, err)
@@ -712,6 +721,171 @@ func TestFFmpegUpgradeAndRollback(t *testing.T) {
 	expect(t, extra, "keep")
 	for _, name := range names {
 		absent(t, filepath.Join(o.dir, name))
+	}
+}
+
+func TestSlimPreservesUserTools(t *testing.T) {
+	s, o, _, _ := fixture(t)
+	check(t, installFixture(t, s, o, payload(t, "slim")))
+	check(t, os.MkdirAll(filepath.Join(o.dir, "ffmpeg/bin"), 0700))
+	external := filepath.Join(t.TempDir(), "tool")
+	check(t, os.WriteFile(external, []byte("user"), 0600))
+	check(t, os.Link(external, filepath.Join(o.dir, ffmpegExe)))
+	for _, name := range []string{ffprobeExe, ffmpegLicense} {
+		check(t, os.WriteFile(filepath.Join(o.dir, name), []byte("user"), 0600))
+	}
+	check(t, s.uninstall(o))
+	for _, name := range ffmpegNames {
+		expect(t, filepath.Join(o.dir, name), "user")
+	}
+	sameFile(t, external, filepath.Join(o.dir, ffmpegExe))
+	absent(t, filepath.Join(o.dir, manifestName))
+}
+
+func sameFile(t *testing.T, a, b string) {
+	t.Helper()
+	first, err := os.Stat(a)
+	check(t, err)
+	second, err := os.Stat(b)
+	check(t, err)
+	if !os.SameFile(first, second) {
+		t.Fatalf("%s and %s no longer linked", a, b)
+	}
+}
+
+func TestFullOwnership(t *testing.T) {
+	for _, mode := range []string{"clean", "slim", "modified", "linked", "replaced", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			s, o, _, _ := fixture(t)
+			o.desktop, o.menu = false, false
+			full := payload(t, "full", slices.Concat(payloadNames, ffmpegNames)...)
+			check(t, installFixture(t, s, o, full))
+			m := readManifest(o.dir)
+			if len(m) != len(payloadNames)+len(ffmpegNames)+1 {
+				t.Fatalf("missing ownership records: %+v", m)
+			}
+			path := filepath.Join(o.dir, ffmpegExe)
+			ext := filepath.Join(t.TempDir(), "external")
+			want := "full"
+			switch mode {
+			case "clean":
+				check(t, installFixture(t, s, o, full))
+			case "slim":
+				check(t, installFixture(t, s, o, payload(t, "slim")))
+			case "linked":
+				check(t, os.Link(path, ext))
+			case "modified":
+				want = "edit"
+				check(t, os.WriteFile(path, []byte(want), 0600))
+			case "replaced":
+				check(t, os.Rename(path, ext))
+				check(t, os.WriteFile(path, []byte(want), 0600))
+			case "legacy":
+				check(t, os.Remove(filepath.Join(o.dir, manifestName)))
+			}
+			clean := mode == "clean" || mode == "slim"
+			if !clean && installFixture(t, s, o, full) == nil {
+				t.Fatal("accepted conflicting FFmpeg")
+			}
+			check(t, s.uninstall(o))
+			if clean {
+				absent(t, filepath.Join(o.dir, "ffmpeg/bin"))
+				absent(t, filepath.Join(o.dir, "ffmpeg"))
+				absent(t, o.dir)
+			} else {
+				expect(t, path, want)
+				if mode == "linked" {
+					sameFile(t, path, ext)
+				}
+			}
+		})
+	}
+}
+
+func TestTargetChangesDuringStop(t *testing.T) {
+	for _, mode := range []string{"user tool", "hard link", "directory"} {
+		t.Run(mode, func(t *testing.T) {
+			s, o, _, _ := fixture(t)
+			o.desktop, o.menu = false, false
+			names := slices.Concat(payloadNames, ffmpegNames)
+			check(t, installFixture(t, s, o, payload(t, "old", names...)))
+			tool := filepath.Join(o.dir, ffprobeExe)
+			external := filepath.Join(t.TempDir(), "tool")
+			readme := filepath.Join(o.dir, "README.md")
+			s.stop = func(string) error {
+				switch mode {
+				case "hard link":
+					return os.Link(tool, external)
+				case "user tool":
+					return os.WriteFile(tool, []byte("user"), 0600)
+				default:
+					check(t, os.Rename(readme, readme+".previous"))
+					check(t, os.Mkdir(readme, 0700))
+					return os.WriteFile(filepath.Join(readme, "personal"), []byte("user"), 0600)
+				}
+			}
+			if err := installFixture(t, s, o, payload(t, "new", names...)); !errors.Is(err, errDir) {
+				t.Fatalf("expected conflict: %v", err)
+			}
+			expect(t, filepath.Join(o.dir, "Pane.exe"), "old")
+			switch mode {
+			case "hard link":
+				sameFile(t, tool, external)
+			case "user tool":
+				expect(t, tool, "user")
+			case "directory":
+				expect(t, filepath.Join(readme, "personal"), "user")
+			}
+		})
+	}
+}
+
+func TestLiveInstallBlocksRelocation(t *testing.T) {
+	s, o, reg, stops := fixture(t)
+	check(t, installFixture(t, s, o, payload(t, "old")))
+	reg.values["sentinel"] = "untouched"
+	first := o.dir
+	o.dir += " B"
+	if err := installFixture(t, s, o, payload(t, "new")); err == nil || !strings.Contains(err.Error(), "Uninstall") || !strings.Contains(err.Error(), "卸载") {
+		t.Fatalf("unexpected relocation result: %v", err)
+	}
+	absent(t, o.dir)
+	expect(t, filepath.Join(first, "Pane.exe"), "old")
+	if *stops != 0 || reg.values["sentinel"] != "untouched" || reg.values["InstallLocation"] != first {
+		t.Fatal("relocation changed registered install")
+	}
+}
+
+func TestRenameBackupAndRollback(t *testing.T) {
+	for _, locked := range []bool{false, true} {
+		dir, stage := t.TempDir(), t.TempDir()
+		path, ext := filepath.Join(dir, "Pane.exe"), filepath.Join(dir, "external")
+		check(t, os.WriteFile(path, []byte("old"), 0600))
+		check(t, os.Link(path, ext))
+		check(t, os.WriteFile(filepath.Join(stage, "Pane.exe"), []byte("new"), 0600))
+		backup := filepath.Join(stage, "Pane.exe.old")
+		var lock *os.File
+		failure := errors.New("registry unavailable")
+		err := replaceFiles(dir, stage, []string{"Pane.exe"}, true, nil, func() error {
+			sameFile(t, backup, ext)
+			expect(t, path, "new")
+			if locked {
+				var e error
+				lock, e = os.Open(path)
+				check(t, e)
+			}
+			return failure
+		})
+		if !errors.Is(err, failure) || errors.Is(err, errRecovery) != locked {
+			t.Fatalf("rollback: %v", err)
+		}
+		if locked {
+			check(t, lock.Close())
+			sameFile(t, backup, ext)
+		} else {
+			sameFile(t, path, ext)
+			absent(t, backup)
+		}
 	}
 }
 
