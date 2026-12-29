@@ -41,7 +41,8 @@ internal data class ResumeLocation(
     val screen: Screen,
     val shareId: String? = null,
     val path: String = "",
-    val tab: HostTab = HostTab.SHARES
+    val tab: HostTab = HostTab.SHARES,
+    val remoteOnly: Boolean = false
 )
 
 internal class LanViewModel @JvmOverloads constructor(
@@ -293,8 +294,12 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun captureResumeLocation(): ResumeLocation? {
+    private fun captureResumeLocation(remoteOnly: Boolean = false): ResumeLocation? {
         val id = host ?: return null
+        val pending = resumeLocation?.takeIf { it.hostId == id }
+        if (pending != null) {
+            return pending.copy(remoteOnly = pending.remoteOnly || remoteOnly)
+        }
         val origin = mediaOrigin ?: state
         val screen = when (origin.screen) {
             Screen.SHARES, Screen.FOLDER -> origin.screen
@@ -307,7 +312,8 @@ internal class LanViewModel @JvmOverloads constructor(
             screen = screen,
             shareId = origin.share?.id,
             path = if (origin.share != null) origin.path else "",
-            tab = if (screen == Screen.SHARES) origin.tab else HostTab.SHARES
+            tab = if (screen == Screen.SHARES) origin.tab else HostTab.SHARES,
+            remoteOnly = remoteOnly
         )
     }
 
@@ -315,15 +321,16 @@ internal class LanViewModel @JvmOverloads constructor(
         reason: Connection,
         message: UiMessage?,
         recoverable: Boolean = false,
-        preserveResume: ResumeLocation? = null
+        preserveResume: ResumeLocation? = null,
+        remoteOnly: Boolean = false
     ) {
         val terminal = reason == Connection.REVOKED ||
             message?.id in setOf(R.string.host_key_changed, R.string.route_refused, R.string.play_denied)
         if (terminal) suppressAutoConnect = true
         val captured = when {
             terminal -> null
-            preserveResume != null -> preserveResume
-            recoverable -> captureResumeLocation()
+            preserveResume != null -> preserveResume.copy(remoteOnly = preserveResume.remoteOnly || remoteOnly)
+            recoverable -> captureResumeLocation(remoteOnly)
             else -> null
         }
         resumeLocation = captured
@@ -358,7 +365,12 @@ internal class LanViewModel @JvmOverloads constructor(
         monitor?.close()
         monitor = null
         pickerLan = false
-        state = state.disconnected(reason, message)
+        val disconnected = state.disconnected(reason, message)
+        state = if (captured?.remoteOnly == true && reason != Connection.CHECKING) {
+            disconnected.copy(handoffHost = captured.hostId, handoffRemoteOnly = true)
+        } else {
+            disconnected
+        }
     }
 
     fun select(hint: DiscoveryHint) {
@@ -383,7 +395,7 @@ internal class LanViewModel @JvmOverloads constructor(
         val canRecover = wasConnected && pc != null &&
             !(remoteOnly && remoteAddresses(pc.id).candidates.isEmpty()) &&
             !(!remoteOnly && route == DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
-        disconnect(Connection.from(route), UiMessage(route.diagnosticRes), recoverable = canRecover)
+        disconnect(Connection.from(route), UiMessage(route.diagnosticRes), recoverable = canRecover, remoteOnly = remoteOnly)
         if (!canRecover) return
         val target = checkNotNull(pc)
         state = state.copy(handoffHost = target.id, handoffRemoteOnly = remoteOnly)
@@ -396,7 +408,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private fun scheduleHandoff(pc: Computer) {
         if (pc.revoked || !foreground || !autoConnect || suppressAutoConnect || handoff?.isActive == true) return
-        val remoteOnly = state.handoffRemoteOnly
+        val remoteOnly = state.handoffRemoteOnly || (resumeLocation?.hostId == pc.id && resumeLocation?.remoteOnly == true)
         handoffActive = true
         handoff = viewModelScope.launch {
             val job = coroutineContext.job
@@ -408,10 +420,10 @@ internal class LanViewModel @JvmOverloads constructor(
                     }
                 } catch (_: RuntimeException) { return@launch }
                 if (isActive && foreground && autoConnect && !suppressAutoConnect &&
-                    state.handoffHost == pc.id && !state.busy && api == null) {
-                    val inPlace = resumeLocation?.takeIf { it.hostId == pc.id }
+                    (state.handoffHost == pc.id || resumeLocation?.hostId == pc.id) && !state.busy && api == null) {
+                    val inPlace = resumeLocation?.takeIf { it.hostId == pc.id }?.copy(remoteOnly = remoteOnly)
                         ?: if (state.screen in setOf(Screen.SHARES, Screen.FOLDER, Screen.PLAYER))
-                            ResumeLocation(pc.id, Screen.SHARES) else null
+                            ResumeLocation(pc.id, Screen.SHARES, remoteOnly = remoteOnly) else null
                     handoff = null
                     handoffActive = false
                     connectInternal(pc, "", useSaved = true, remoteOnly = remoteOnly, inPlace = inPlace)
@@ -426,10 +438,11 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun switchToRemote() {
-        val pc = state.computers.firstOrNull { it.id == state.handoffHost && !it.revoked } ?: return
+        val id = state.handoffHost ?: resumeLocation?.hostId ?: return
+        val pc = state.computers.firstOrNull { it.id == id && !it.revoked } ?: return
         if (!canUseRemote(pc.id, networks())) return note(UiMessage(R.string.path_unavailable))
         suppressAutoConnect = false
-        val inPlace = resumeLocation?.takeIf { it.hostId == pc.id }
+        val inPlace = resumeLocation?.takeIf { it.hostId == pc.id }?.copy(remoteOnly = true)
         connectInternal(pc, "", useSaved = true, remoteOnly = true, inPlace = inPlace)
     }
 
@@ -551,10 +564,14 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun reconnectInPlace() {
         if (state.busy || api != null) return
-        val target = resumeLocation ?: state.handoffHost?.let { ResumeLocation(it, Screen.SHARES) } ?: return
+        val base = resumeLocation ?: state.handoffHost?.let {
+            ResumeLocation(it, Screen.SHARES, remoteOnly = state.handoffRemoteOnly)
+        } ?: return
+        val remoteOnly = base.remoteOnly || state.handoffRemoteOnly
+        val target = base.copy(remoteOnly = remoteOnly)
         val pc = state.computers.firstOrNull { it.id == target.hostId && !it.revoked } ?: return
         suppressAutoConnect = false
-        connectInternal(pc, "", useSaved = true, remoteOnly = state.handoffRemoteOnly, inPlace = target)
+        connectInternal(pc, "", useSaved = true, remoteOnly = remoteOnly, inPlace = target)
     }
 
     private fun connectInternal(
@@ -627,8 +644,14 @@ internal class LanViewModel @JvmOverloads constructor(
                 if (monitor != null) disconnect(Connection.OFFLINE, state.message, preserveResume = keepResume)
                 else resumeLocation = keepResume
                 val destination = if (inPlace != null && !terminal) Screen.SHARES else Screen.COMPUTERS
-                state = state.copy(screen = destination, failedEndpoint = attempted.takeIf { it.isNotBlank() },
-                    failedHost = computer.id, tried = tried)
+                state = state.copy(
+                    screen = destination,
+                    failedEndpoint = attempted.takeIf { it.isNotBlank() },
+                    failedHost = computer.id,
+                    tried = tried,
+                    handoffHost = if (keepResume?.remoteOnly == true) keepResume.hostId else state.handoffHost,
+                    handoffRemoteOnly = if (keepResume?.remoteOnly == true) true else state.handoffRemoteOnly
+                )
             }
         }
     }
@@ -1254,6 +1277,8 @@ internal class LanViewModel @JvmOverloads constructor(
                 when {
                     e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
                     e is LanFailure && e.status == 401 -> pairingRejected()
+                    e is LanFailure && e.status == 403 && !e.denied ->
+                        disconnect(Connection.UNVERIFIED, UiMessage(R.string.route_refused))
                     route != null && !route.isVerified -> pathLost(route)
                     thumbnail && ((e is LanFailure && e.denied) || e is MediaVersionMismatchException) -> Unit
                     e is LanFailure && e.fileIdExpired -> note(UiMessage(R.string.source_changed))
@@ -1615,9 +1640,15 @@ internal class LanViewModel @JvmOverloads constructor(
         val resume = resumeLocation
         if (resume != null && !state.busy && state.connection != Connection.REVOKED &&
             state.computers.any { it.id == resume.hostId && !it.revoked }) {
-            if (api == null && state.screen in setOf(Screen.SHARES, Screen.FOLDER, Screen.PLAYER) &&
-                !state.handoffRemoteOnly) {
-                reconnectInPlace()
+            val remoteOnly = resume.remoteOnly || state.handoffRemoteOnly
+            if (api == null && state.screen in setOf(Screen.SHARES, Screen.FOLDER, Screen.PLAYER)) {
+                if (!remoteOnly) {
+                    reconnectInPlace()
+                } else if (autoConnect && !suppressAutoConnect) {
+                    val pc = state.computers.first { it.id == resume.hostId && !it.revoked }
+                    if (canUseRemote(pc.id, networks())) reconnectInPlace()
+                    else scheduleHandoff(pc)
+                }
             } else if (api != null && state.available && host == resume.hostId && state.screen == Screen.SHARES) {
                 run { repository ->
                     restoreLocation(repository, resume)

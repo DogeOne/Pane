@@ -18,9 +18,13 @@ import dev.pane.app.auth.Prompt
 import dev.pane.app.auth.Target
 import dev.pane.app.data.PaneDatabase
 import dev.pane.app.data.PaneRepository
+import dev.pane.app.lan.DiscoveryHint
 import dev.pane.app.lan.Endpoint
 import dev.pane.app.lan.LocalNetworkPermissionController
+import dev.pane.app.lan.PANE_NSD
+import dev.pane.app.netguard.DirectPathGuard
 import dev.pane.app.netguard.DirectPathState
+import dev.pane.app.netguard.Evidence
 import dev.pane.app.netguard.MonitoredPath
 import dev.pane.app.netguard.NetworkAvailability
 import dev.pane.app.player.PanePlaybackService
@@ -78,6 +82,7 @@ class T31ResilienceAndRemoteDesktopTest {
         var now = 1_000L
         var connectCalls = 0
         var activeMonitors = 0
+        val routeAttempts = CopyOnWriteArrayList<String>()
         var network = NetworkAvailability(true, false, false, null)
         lateinit var reportPath: (DirectPathState) -> Unit
         lateinit var vm: LanViewModel
@@ -99,18 +104,44 @@ class T31ResilienceAndRemoteDesktopTest {
             server.serveMovie()
         }
 
-        fun launch() {
+        fun launch(permission: LocalNetworkPermissionController = LocalNetworkPermissionController(36) { false }) {
             store.clear()
             val factory = viewModelFactory {
                 initializer {
                     LanViewModel(
                         app = app,
-                        permission = LocalNetworkPermissionController(36) { false },
+                        permission = permission,
                         openRepository = { repo },
                         networks = { network },
+                        observeRemote = { target, report ->
+                            connectCalls++
+                            activeMonitors++
+                            routeAttempts.add("remote")
+                            reportPath = report
+                            val guard = DirectPathGuard(target, permission, testLoopback = true)
+                            guard.changed {
+                                Evidence(
+                                    networkHandle = network.handle,
+                                    internet = true,
+                                    cellular = true,
+                                    vpn = false,
+                                    redirect = false,
+                                    bindNetwork = {},
+                                    resolve = { listOf(InetAddress.getByName("127.0.0.1")) }
+                                )
+                            }
+                            object : MonitoredPath {
+                                override val guard = guard
+                                override fun close() {
+                                    activeMonitors--
+                                    guard.close()
+                                }
+                            }
+                        },
                         observePath = { _, report ->
                             connectCalls++
                             activeMonitors++
+                            routeAttempts.add("lan")
                             reportPath = report
                             object : MonitoredPath {
                                 override val guard = loopbackGuard(server.port)
@@ -744,6 +775,138 @@ class T31ResilienceAndRemoteDesktopTest {
             reportPath(DirectPathState.OFFLINE)
             main.idle()
             assertNull(vm.state.activeHostId)
+        }
+    }
+
+    @Test fun bare403ThumbnailDuringPreviewSuppressesAutoReconnectOnUnlock() = Fixture().use { f ->
+        with(f) {
+            val normal = server.dispatcher
+            val thumbCalls = AtomicInteger()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target == "/v1/media/thumbnail") {
+                        thumbCalls.incrementAndGet()
+                        return MockResponse.Builder().code(403).body("").build()
+                    }
+                    return normal.dispatch(request)
+                }
+            }
+            connectHost()
+            vm.rememberAutoConnect(true)
+            vm.open(vm.state.shares.single(), "clips")
+            await { !vm.state.busy }
+            assertEquals(1, connectCalls)
+            val entry = vm.state.entries.single()
+
+            val job = vm.viewModelScope.launch { vm.thumbnail(entry) }
+            await { job.isCompleted }
+            assertEquals(1, thumbCalls.get())
+            assertEquals(Connection.UNVERIFIED, vm.state.connection)
+            assertEquals(R.string.route_refused, vm.state.message?.id)
+            assertFalse(vm.canReconnectInPlace)
+
+            // Neither foreground() nor lock -> afterUnlock() may auto-reconnect after bare 403 refusal.
+            vm.background()
+            vm.afterUnlock()
+            main.idleFor(Duration.ofSeconds(1))
+            assertEquals(1, connectCalls)
+            assertFalse(vm.state.available)
+        }
+    }
+
+    @Test fun secondOfflineDuringFolderRestorePreservesPendingFolder() = Fixture().use { f ->
+        with(f) {
+            val normal = server.dispatcher
+            connectHost()
+            vm.rememberAutoConnect(true)
+            vm.open(vm.state.shares.single(), "clips")
+            await { !vm.state.busy }
+            assertEquals("clips", vm.state.path)
+
+            // Hold the first /v1/files/browse during auto-handoff folder restore.
+            val browseEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseBrowse = java.util.concurrent.CountDownLatch(1)
+            val blockOnce = java.util.concurrent.atomic.AtomicBoolean(true)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target == "/v1/files/browse" && blockOnce.compareAndSet(true, false)) {
+                        browseEntered.countDown()
+                        releaseBrowse.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    return normal.dispatch(request)
+                }
+            }
+            try {
+                // First OFFLINE triggers Auto-connect -> verification + shares succeed, then blocks in browse.
+                reportPath(DirectPathState.OFFLINE)
+                await(advance = true) { browseEntered.count == 0L }
+                assertTrue(vm.state.available)
+                assertEquals(Screen.SHARES, vm.state.screen)
+
+                // Background, then report a SECOND OFFLINE on the current monitor before releasing browse.
+                vm.background()
+                reportPath(DirectPathState.OFFLINE)
+                main.idle()
+                assertFalse(vm.state.available)
+                assertTrue(vm.canReconnectInPlace)
+            } finally {
+                releaseBrowse.countDown()
+            }
+
+            // Return to foreground -> must still restore videos/clips (NOT empty root path!).
+            vm.foreground()
+            await(advance = true) { !vm.state.busy && vm.state.available && vm.state.screen == Screen.FOLDER }
+            assertEquals("videos", vm.state.share?.id)
+            assertEquals("clips", vm.state.path)
+        }
+    }
+
+    @Test fun interruptedPickerHandoffPreservesRemoteOnlyAndNeverRetriesLan() = Fixture().use { f ->
+        with(f) {
+            val lanPeer = Endpoint.parse("192.168.1.2:44771")
+            val permission = LocalNetworkPermissionController(37) { false }
+            val txt = mapOf(
+                "v" to "1",
+                "id" to saved.id,
+                "fp" to host.pin.take(16),
+                "pair" to "44772",
+                "mtls" to lanPeer.port.toString()
+            ).mapValues { it.value.toByteArray() }
+            network = NetworkAvailability(lan = true, wan = true, overlay = false, handle = 1L)
+            permission.picked(DiscoveryHint.parse(PANE_NSD, lanPeer.address, lanPeer.port, txt), 1L)
+
+            launch(permission)
+            vm.rememberAutoConnect(true)
+            vm.saveRemote(saved.id, "home.example.com:${server.port}")
+
+            // Initial connect over picker-scoped LAN.
+            vm.connect(saved, "")
+            await(advance = true) { !vm.state.busy && vm.state.available }
+            assertEquals(listOf("lan"), routeAttempts)
+            vm.open(vm.state.shares.single(), "clips")
+            await { !vm.state.busy }
+            assertEquals("clips", vm.state.path)
+
+            // PAUSED_NETWORK_CHANGE while picker grant is still present -> remote-only handoff starts after debounce.
+            reportPath(DirectPathState.PAUSED_NETWORK_CHANGE)
+            // Advance 50ms at a time until remote verification begins (still inside the 350ms verify delay).
+            await(advance = true) { routeAttempts.size == 2 }
+            assertEquals(listOf("lan", "remote"), routeAttempts)
+            assertTrue(vm.state.busy)
+            assertEquals(Connection.CHECKING, vm.state.connection)
+
+            // Background during the 350ms remote verification delay.
+            vm.background()
+            main.idle()
+            assertFalse(vm.state.available)
+            assertTrue(vm.state.handoffRemoteOnly)
+
+            // Return to foreground -> must stay remote-only (LAN -> remote -> remote, NEVER a 2nd LAN attempt!).
+            vm.foreground()
+            await(advance = true) { !vm.state.busy && vm.state.available && vm.state.screen == Screen.FOLDER }
+            assertEquals(listOf("lan", "remote", "remote"), routeAttempts)
+            assertEquals("videos", vm.state.share?.id)
+            assertEquals("clips", vm.state.path)
         }
     }
 }
