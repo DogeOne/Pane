@@ -387,8 +387,8 @@
     - 修复手机同时开着代理/VPN 时外网直连被本地 `collectRemote()` 误判为「无法验证直连」的问题：非组网外网模式自动从 `allNetworks` 选择底层物理 5G/Wi-Fi 网卡并通过 `bindSocket` 直连绕过代理（与局域网模式保持一致的代理/VPN 共存体验），并在被拦截时给出清晰的中文/英文诊断提示。
     - 同步保存电脑 `/v1/diagnostics` 下发或手动配置的 `pane-signal` URL 与 STUN 服务器列表；外网直连失败时自动通过 A1 轮换频道（`epochSeconds = 300`）拉取并解密验签电脑最新 `endpoint_announce`（AES-256-GCM `Box` + Ed25519 签名 + 防重放，逐字节匹配 `TestBoxVector`），动态刷新 IPv6/IPv4 并静默重试连接，展示 NAT 类型与信令状态。零新增外部依赖、零 Room 架构改动。
 
-- [ ] **T34｜v1.0 Release 正式打包体系（Android R8 压缩签名 Release APK + Windows 便携发布包与统一版本号）**
-  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `antigravity / gemini-4-neon (high)`
+- [x] **T34｜v1.0 Release 正式打包体系（Android R8 压缩签名 Release APK + Windows 便携发布包与统一版本号）**（已在 `4aa3647` 合并 `c1b2e6c` 并完成 Neon 交叉独立评审与开箱即用复测 PASS）
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (high)` ｜ Review `antigravity / gemini-4-neon (high)`
   - **目标与交付物**：
     - 配置 Android `release` buildType（`isMinifyEnabled = true`、`isShrinkResources = true`、`proguard-rules.pro`、本地 keystore 签名与 ABI 裁剪支持），显著缩小 APK 体积并跑通 Release 验签。
     - 统一注入 `1.0.0` 版本号元数据（含 Windows PE 文件版本与产品信息以降低安全软件误报），新增 `scripts/build-release.ps1` 一键产出 `build/release/`（Windows 便携包 + Android Release APK + `SHA256SUMS.txt`），同步更新 `README.md` 与 `README_ZH.md`。
