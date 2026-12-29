@@ -95,28 +95,128 @@ private fun DrawScope.frame(sprite: Sprite, index: Int, x: Int, width: Int, fit:
     }
 }
 
+internal data class TrackTile(
+    val sprite: Sprite,
+    val frameIndex: Int,
+    val startPx: Int,
+    val widthPx: Int,
+    val isDetailChunk: Boolean
+)
+
+internal fun layoutCenteredTiles(
+    deck: FilmstripDeck,
+    durationMs: Long,
+    totalPx: Float,
+    tilePx: Float,
+    visibleStartPx: Float,
+    visibleEndPx: Float
+): List<TrackTile> {
+    if (durationMs <= 0L || totalPx <= 0f || tilePx <= 0f || !deck.hasAny) return emptyList()
+    val visStart = visibleStartPx.coerceIn(0f, totalPx)
+    val visEnd = visibleEndPx.coerceIn(visStart, totalPx)
+    if (visEnd <= visStart) return emptyList()
+
+    fun timeToPx(ms: Long): Float =
+        (ms.toDouble() / durationMs.toDouble() * totalPx).toFloat().coerceIn(0f, totalPx)
+    fun pxToTime(px: Float): Long =
+        (durationMs * (px.toDouble() / totalPx.toDouble()).coerceIn(0.0, 1.0)).roundToLong()
+
+    val tiles = mutableListOf<TrackTile>()
+    val covered = deck.chunks
+        .filter { it.sprite.times.isNotEmpty() && it.endMs > it.startMs }
+        .sortedBy { it.startMs }
+
+    fun emitUniformTiles(sprite: Sprite, startPx: Float, endPx: Float, isDetail: Boolean) {
+        val clipStart = maxOf(startPx, visStart)
+        val clipEnd = minOf(endPx, visEnd)
+        if (clipEnd <= clipStart) return
+        val first = (clipStart / tilePx).toInt()
+        val end = ceil(clipEnd / tilePx).toInt()
+        for (i in first until end) {
+            val left = maxOf(i * tilePx, startPx)
+            val right = minOf((i + 1) * tilePx, endPx)
+            val startInt = left.roundToInt()
+            val widthInt = right.roundToInt() - startInt
+            if (widthInt <= 0) continue
+            val midMs = pxToTime((left + right) * 0.5f)
+            tiles.add(TrackTile(sprite, frameIndex(sprite.times, midMs), startInt, widthInt, isDetail))
+        }
+    }
+
+    fun emitGlobalGap(gapStartMs: Long, gapEndMs: Long) {
+        if (gapEndMs <= gapStartMs) return
+        val global = deck.global?.takeIf { it.times.isNotEmpty() } ?: return
+        val gapStartPx = timeToPx(gapStartMs)
+        val gapEndPx = timeToPx(gapEndMs)
+        if (gapEndPx <= visStart || gapStartPx >= visEnd) return
+        val avgGlobalPx = totalPx / global.times.size.toFloat()
+        if (avgGlobalPx < tilePx) {
+            emitUniformTiles(global, gapStartPx, gapEndPx, isDetail = false)
+            return
+        }
+        val times = global.times
+        val firstIdx = frameIndex(times, maxOf(gapStartMs, pxToTime(visStart)))
+        for (k in firstIdx until times.size) {
+            val frameStartMs = if (k == 0) 0L else times[k]
+            val frameEndMs = if (k < times.lastIndex) times[k + 1] else durationMs
+            if (frameStartMs >= gapEndMs) break
+            val segStartMs = maxOf(frameStartMs, gapStartMs)
+            val segEndMs = minOf(frameEndMs, gapEndMs)
+            if (segEndMs <= segStartMs) continue
+            val x0 = timeToPx(segStartMs)
+            val x1 = timeToPx(segEndMs)
+            if (x1 <= visStart) continue
+            if (x0 >= visEnd) break
+            val startInt = x0.roundToInt()
+            val widthInt = x1.roundToInt() - startInt
+            if (widthInt > 0) {
+                tiles.add(TrackTile(global, k, startInt, widthInt, isDetailChunk = false))
+            }
+        }
+    }
+
+    var cursorMs = 0L
+    for (chunk in covered) {
+        val chunkStart = chunk.startMs.coerceIn(cursorMs, durationMs)
+        val chunkEnd = chunk.endMs.coerceIn(chunkStart, durationMs)
+        if (chunkStart > cursorMs) emitGlobalGap(cursorMs, chunkStart)
+        if (chunkEnd > chunkStart) {
+            emitUniformTiles(chunk.sprite, timeToPx(chunkStart), timeToPx(chunkEnd), isDetail = true)
+            cursorMs = chunkEnd
+        }
+    }
+    if (cursorMs < durationMs) emitGlobalGap(cursorMs, durationMs)
+    return tiles
+}
+
 private fun DrawScope.centeredTrack(deck: FilmstripDeck, duration: Long, fraction: Float, total: Float, outline: Path) {
     val centerX = size.width / 2f
     val left = centerX - fraction * total
     val right = left + total
     val tile = tileWidth.toPx()
-    val first = ((-left).coerceAtLeast(0f) / tile).toInt()
-    val end = ceil(minOf(size.width - left, total) / tile).toInt()
+    val visStart = (-left).coerceAtLeast(0f)
+    val visEnd = minOf(size.width - left, total)
     outline.reset()
     outline.addRoundRect(RoundRect(left, 0f, right, size.height, CornerRadius(9.dp.toPx())))
     clipPath(outline) {
         drawRect(Color(0xff48484c))
         // Translate once to retain subpixel motion even when the movie advances only a few pixels per second.
         translate(left = left) {
-            for (i in first until end) {
-                val x = i * tile
-                val time = (duration * ((i + .5) * tile / total).coerceAtMost(1.0)).roundToLong()
-                val resolved = deck.resolve(time, duration)
-                if (resolved != null) {
-                    val (tileSprite, tileIndex) = resolved
-                    val start = x.roundToInt()
-                    frame(tileSprite, tileIndex, start, (x + tile).roundToInt() - start, false)
-                } else {
+            if (deck.hasAny) {
+                val tiles = layoutCenteredTiles(deck, duration, total, tile, visStart, visEnd)
+                val divider = 1.dp.toPx()
+                for (item in tiles) {
+                    frame(item.sprite, item.frameIndex, item.startPx, item.widthPx, false)
+                    if (!item.isDetailChunk && item.startPx > 0) {
+                        drawLine(Color.Black.copy(alpha = 0.25f), Offset(item.startPx.toFloat(), 0f),
+                            Offset(item.startPx.toFloat(), size.height), divider)
+                    }
+                }
+            } else {
+                val first = (visStart / tile).toInt()
+                val end = ceil(visEnd / tile).toInt()
+                for (i in first until end) {
+                    val x = i * tile
                     for (tick in 0..3) {
                         val at = x + tick * tile / 4
                         val inset = size.height * if (tick == 0) .2f else .37f

@@ -75,6 +75,7 @@ internal const val FILMSTRIP_WINDOW_5M_MS = 5 * 60_000L
 internal const val FILMSTRIP_WINDOW_10M_MS = 10 * 60_000L
 internal const val FILMSTRIP_CHUNK_FRAME_COUNT = 60
 internal const val FILMSTRIP_CHUNK_FRAME_WIDTH = 120
+internal const val FILMSTRIP_MIN_WINDOW_SPAN_MS = 4L
 internal const val FILMSTRIP_MAX_CHUNKS = 5
 
 internal data class SpriteWindowSpec(
@@ -84,6 +85,13 @@ internal data class SpriteWindowSpec(
     val frameCount: Int = FILMSTRIP_CHUNK_FRAME_COUNT,
     val frameWidth: Int = FILMSTRIP_CHUNK_FRAME_WIDTH
 )
+
+private fun buildSpriteWindowSpec(index: Int, startMs: Long, endMs: Long): SpriteWindowSpec? {
+    val span = endMs - startMs
+    if (span < FILMSTRIP_MIN_WINDOW_SPAN_MS) return null
+    val count = minOf(FILMSTRIP_CHUNK_FRAME_COUNT.toLong(), span).toInt().coerceAtLeast(4)
+    return SpriteWindowSpec(index, startMs, endMs, count, FILMSTRIP_CHUNK_FRAME_WIDTH)
+}
 
 internal data class SpriteWindow(
     val index: Int,
@@ -113,8 +121,7 @@ internal fun planFilmstripWindow(durationMs: Long, timestampMs: Long, globalFram
     val index = (clamped / windowSize).toInt()
     val startMs = index * windowSize
     val endMs = minOf(startMs + windowSize, durationMs)
-    if (endMs <= startMs) return null
-    return SpriteWindowSpec(index, startMs, endMs, FILMSTRIP_CHUNK_FRAME_COUNT, FILMSTRIP_CHUNK_FRAME_WIDTH)
+    return buildSpriteWindowSpec(index, startMs, endMs)
 }
 
 internal fun planFilmstripWindows(durationMs: Long, globalFrameCount: Int): List<SpriteWindowSpec> {
@@ -124,9 +131,7 @@ internal fun planFilmstripWindows(durationMs: Long, globalFrameCount: Int): List
         var startMs = 0L
         while (startMs < durationMs) {
             val endMs = minOf(startMs + windowSize, durationMs)
-            if (endMs > startMs) {
-                add(SpriteWindowSpec(index, startMs, endMs, FILMSTRIP_CHUNK_FRAME_COUNT, FILMSTRIP_CHUNK_FRAME_WIDTH))
-            }
+            buildSpriteWindowSpec(index, startMs, endMs)?.let(::add)
             startMs += windowSize
             index++
         }

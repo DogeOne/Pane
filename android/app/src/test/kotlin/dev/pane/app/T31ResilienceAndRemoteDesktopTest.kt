@@ -77,6 +77,9 @@ class T31ResilienceAndRemoteDesktopTest {
         private val store = ViewModelStore()
         var now = 1_000L
         var connectCalls = 0
+        var activeMonitors = 0
+        var network = NetworkAvailability(true, false, false, null)
+        lateinit var reportPath: (DirectPathState) -> Unit
         lateinit var vm: LanViewModel
 
         init {
@@ -104,12 +107,17 @@ class T31ResilienceAndRemoteDesktopTest {
                         app = app,
                         permission = LocalNetworkPermissionController(36) { false },
                         openRepository = { repo },
-                        networks = { NetworkAvailability(true, false, false, null) },
-                        observePath = { _, _ ->
+                        networks = { network },
+                        observePath = { _, report ->
                             connectCalls++
+                            activeMonitors++
+                            reportPath = report
                             object : MonitoredPath {
                                 override val guard = loopbackGuard(server.port)
-                                override fun close() = guard.close()
+                                override fun close() {
+                                    activeMonitors--
+                                    guard.close()
+                                }
                             }
                         }
                     ).apply { clockMs = { now } }
@@ -503,6 +511,239 @@ class T31ResilienceAndRemoteDesktopTest {
             assertEquals(Screen.FOLDER, vm.state.screen)
             vm.openRemote(gate) { launches++ }
             assertEquals(2, launches)
+        }
+    }
+
+    @Test fun networkChangePauseWithAutoConnectOffDoesNotStickBrowserOnReconnecting() = Fixture().use { f ->
+        with(f) {
+            connectHost()
+            assertFalse(vm.autoConnect)
+            vm.open(vm.state.shares.single(), "clips")
+            await { !vm.state.busy }
+            reportPath(DirectPathState.PAUSED_NETWORK_CHANGE)
+            main.idleFor(Duration.ofSeconds(3))
+            assertEquals(Connection.CHECKING, vm.state.connection)
+            assertFalse(vm.isReconnecting)
+            assertTrue(vm.canReconnectInPlace)
+            assertEquals(Screen.SHARES, vm.state.screen)
+        }
+    }
+
+    @Test fun autoHandoffRestoresCapturedFolderAndExplicitBackCancelsPendingHandoff() = Fixture().use { f ->
+        with(f) {
+            connectHost()
+            vm.rememberAutoConnect(true)
+            vm.open(vm.state.shares.single(), "clips")
+            await { !vm.state.busy }
+            assertEquals("clips", vm.state.path)
+
+            // (a) Automatic route handoff restores the exact captured folder in place.
+            val before = connectCalls
+            reportPath(DirectPathState.OFFLINE)
+            await(advance = true) { connectCalls > before && !vm.state.busy && vm.state.available }
+            assertEquals(Screen.FOLDER, vm.state.screen)
+            assertEquals("videos", vm.state.share?.id)
+            assertEquals("clips", vm.state.path)
+
+            // (b) Pressing Back during pending handoff cancels it and yields 0 subsequent connect attempts.
+            network = NetworkAvailability(false, false, false, null)
+            reportPath(DirectPathState.OFFLINE)
+            main.idle()
+            assertEquals(saved.id, vm.state.handoffHost)
+            assertTrue(vm.isReconnecting)
+            val afterDrop = connectCalls
+            vm.back()
+            assertEquals(Screen.COMPUTERS, vm.state.screen)
+            assertNull(vm.state.handoffHost)
+            assertFalse(vm.isReconnecting)
+            network = NetworkAvailability(true, false, false, null)
+            main.idleFor(Duration.ofSeconds(3))
+            assertEquals(afterDrop, connectCalls)
+        }
+    }
+
+    @Test fun backDuringInPlaceVerificationAndDelayedLoadSharesCleansUpConnectionState() = Fixture().use { f ->
+        with(f) {
+            val normal = server.dispatcher
+            connectHost()
+            vm.open(vm.state.shares.single(), "clips")
+            await { !vm.state.busy }
+
+            // Trigger recoverable offline disconnect.
+            reportPath(DirectPathState.OFFLINE)
+            main.idle()
+            assertTrue(vm.canReconnectInPlace)
+            assertEquals(0, activeMonitors)
+
+            // (a) Press Back during the 350ms in-place path verification window.
+            vm.reconnectInPlace()
+            await { activeMonitors == 1 }
+            vm.back()
+            main.idleFor(Duration.ofMillis(500))
+            assertEquals(Screen.COMPUTERS, vm.state.screen)
+            assertEquals(Connection.OFFLINE, vm.state.connection)
+            assertFalse(vm.state.busy)
+            assertFalse(vm.isReconnecting)
+            assertEquals(0, activeMonitors)
+
+            // (b) Reconnect again, then press Back while /v1/shares is blocked after diagnostics succeeded.
+            connectHost()
+            vm.open(vm.state.shares.single(), "clips")
+            await { !vm.state.busy }
+            reportPath(DirectPathState.OFFLINE)
+            main.idle()
+
+            val sharesEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseShares = java.util.concurrent.CountDownLatch(1)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target == "/v1/shares") {
+                        sharesEntered.countDown()
+                        releaseShares.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    return normal.dispatch(request)
+                }
+            }
+            try {
+                vm.reconnectInPlace()
+                await(advance = true) { sharesEntered.count == 0L }
+                vm.back()
+            } finally {
+                releaseShares.countDown()
+            }
+            main.idleFor(Duration.ofMillis(200))
+            assertEquals(Screen.COMPUTERS, vm.state.screen)
+            assertEquals(Connection.OFFLINE, vm.state.connection)
+            assertFalse(vm.state.busy)
+            assertFalse(vm.state.available)
+            assertEquals(0, activeMonitors)
+        }
+    }
+
+    @Test fun afterUnlockDoesNotAutoReconnectAfterTerminalRejection() = Fixture().use { f ->
+        with(f) {
+            val normal = server.dispatcher
+            connectHost()
+            vm.rememberAutoConnect(true)
+
+            // 401 terminal rejection -> lock -> afterUnlock() must make 0 automatic connect attempts.
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse.Builder().code(401).build()
+            }
+            vm.refresh()
+            await { !vm.state.busy && !vm.state.available }
+            assertEquals(Connection.REVOKED, vm.state.connection)
+            val after401 = connectCalls
+            vm.background()
+            vm.afterUnlock()
+            main.idleFor(Duration.ofSeconds(1))
+            assertEquals(after401, connectCalls)
+
+            // Explicit user connect clears suppression; 403 route_refused suppresses again across afterUnlock().
+            server.dispatcher = normal
+            vm.connect(saved, "")
+            await(advance = true) { !vm.state.busy && vm.state.available }
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse.Builder().code(403).build()
+            }
+            vm.refresh()
+            await { !vm.state.busy && !vm.state.available }
+            assertEquals(R.string.route_refused, vm.state.message?.id)
+            val after403 = connectCalls
+            vm.background()
+            vm.afterUnlock()
+            main.idleFor(Duration.ofSeconds(1))
+            assertEquals(after403, connectCalls)
+        }
+    }
+
+    @Test fun secondBackgroundDuringFolderRestoreResumesTargetFolderOnReturn() = Fixture().use { f ->
+        with(f) {
+            val normal = server.dispatcher
+            connectHost()
+            vm.open(vm.state.shares.single(), "clips")
+            await { !vm.state.busy }
+            assertEquals("clips", vm.state.path)
+
+            // Disconnect recoverably while in background.
+            vm.background()
+            reportPath(DirectPathState.OFFLINE)
+            main.idle()
+            assertTrue(vm.canReconnectInPlace)
+
+            // Block /v1/files/browse during the first foreground restore.
+            val browseEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseBrowse = java.util.concurrent.CountDownLatch(1)
+            val blockOnce = java.util.concurrent.atomic.AtomicBoolean(true)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target == "/v1/files/browse" && blockOnce.compareAndSet(true, false)) {
+                        browseEntered.countDown()
+                        releaseBrowse.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    return normal.dispatch(request)
+                }
+            }
+            try {
+                vm.foreground()
+                await(advance = true) { browseEntered.count == 0L }
+                assertTrue(vm.state.available)
+                assertEquals(Screen.SHARES, vm.state.screen)
+                // Second background cancels in-flight restore without losing "clips".
+                vm.background()
+            } finally {
+                releaseBrowse.countDown()
+            }
+            main.idleFor(Duration.ofMillis(100))
+            assertTrue(vm.state.available)
+            assertEquals(Screen.SHARES, vm.state.screen)
+
+            // Next foreground resumes restoring "clips" cleanly over the verified connection!
+            vm.foreground()
+            await { !vm.state.busy && vm.state.screen == Screen.FOLDER }
+            assertEquals("videos", vm.state.share?.id)
+            assertEquals("clips", vm.state.path)
+        }
+    }
+
+    @Test fun failedRemoteDesktopRefreshClearsStaleStatusAndActiveHostIdClearsOnDisconnect() = Fixture().use { f ->
+        with(f) {
+            val normal = server.dispatcher
+            val failRemote = java.util.concurrent.atomic.AtomicBoolean(false)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target == "/v1/remote-desktop") {
+                        return if (failRemote.get()) MockResponse.Builder().code(500).body("{}").build()
+                        else MockResponse.Builder()
+                            .body("""{"sunshineInstalled":true,"sunshineRunning":true,"sunshinePort":47984,"hostAddress":"192.168.8.107","moonlightUri":"moonlight://192.168.8.107:47984"}""")
+                            .build()
+                    }
+                    return normal.dispatch(request)
+                }
+            }
+            connectHost()
+            assertEquals(saved.id, vm.state.activeHostId)
+
+            vm.loadRemoteDesktop()
+            await { !vm.state.remoteDesktopLoading && vm.state.remoteDesktop != null }
+            assertTrue(vm.state.remoteDesktop!!.sunshineRunning)
+
+            // Refresh fails with 500 -> stale remoteDesktop is cleared, error is set, launch is blocked.
+            failRemote.set(true)
+            vm.loadRemoteDesktop()
+            await { !vm.state.remoteDesktopLoading && vm.state.remoteDesktopError != null }
+            assertNull(vm.state.remoteDesktop)
+            assertEquals(UiMessage(R.string.remote_load_failed), vm.state.remoteDesktopError)
+
+            val gate = AuthGate(Prompt { _, _, done -> done(true) }, { now }, requireUnlock = false)
+            var launches = 0
+            vm.openRemote(gate) { launches++ }
+            assertEquals(0, launches)
+
+            // Disconnect clears activeHostId so parent LanApp resets remoteSheet across sessions.
+            reportPath(DirectPathState.OFFLINE)
+            main.idle()
+            assertNull(vm.state.activeHostId)
         }
     }
 }

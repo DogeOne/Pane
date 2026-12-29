@@ -16,6 +16,7 @@ import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.ErrorCode
 import okhttp3.internal.http2.StreamResetException
 import java.io.Closeable
 import java.io.EOFException
@@ -214,8 +215,10 @@ internal class DirectClient(
             ?: throw InvalidResponse("Invalid media epoch")
     }
 
-    private fun IOException.isStalePooledSocketFailure(): Boolean = when (this) {
-        is ConnectionShutdownException, is StreamResetException, is EOFException, is SocketException -> true
+    private fun IOException.isStalePooledSocketFailure(exchange: Exchange?): Boolean = when (this) {
+        is ConnectionShutdownException, is EOFException, is SocketException -> true
+        is StreamResetException -> errorCode == ErrorCode.REFUSED_STREAM ||
+            (errorCode == ErrorCode.CANCEL && exchange?.connection?.socket()?.isClosed == true)
         else -> false
     }
 
@@ -267,7 +270,7 @@ internal class DirectClient(
                     mediaCall?.isCancelled != true &&
                     ex?.headersCommitted != true &&
                     usedPooled &&
-                    e.isStalePooledSocketFailure()
+                    e.isStalePooledSocketFailure(ex)
                 if (retryable) {
                     try {
                         checkPath()

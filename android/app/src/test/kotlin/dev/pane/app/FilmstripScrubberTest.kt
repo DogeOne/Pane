@@ -71,6 +71,57 @@ class FilmstripScrubberTest {
         assertEquals(longWindows[5], planFilmstripWindow(twoHoursFive, 3_300_000L, 120))
     }
 
+    @Test fun shortTrailingWindowsCapFrameCountAndSkipSubFourMillisecondTails() {
+        // 20ms tail window: cap explicit frameCount to 20 (never 60, which daemon rejects with 422).
+        val shortTailSpec = checkNotNull(planFilmstripWindow(1_200_020L, 1_200_010L, 101))
+        assertEquals(SpriteWindowSpec(4, 1_200_000L, 1_200_020L, frameCount = 20, frameWidth = 120), shortTailSpec)
+        assertTrue(shortTailSpec.frameCount <= 20)
+
+        // Sub-4ms tail window is skipped cleanly (both single-window and full-list planners).
+        assertNull(planFilmstripWindow(1_200_003L, 1_200_001L, 101))
+        val windows = planFilmstripWindows(1_200_003L, 101)
+        assertEquals(4, windows.size)
+        assertEquals(1_200_000L, windows.last().endMs)
+    }
+
+    @Test fun centeredTileLayoutSpansGlobalFramesWithoutDuplicatesAndSwitchesIntoDetailChunks() {
+        val durationMs = 7_200_000L // 2h movie
+        val globalBitmap = Bitmap.createBitmap(32, 18, Bitmap.Config.ARGB_8888).asImageBitmap()
+        val chunkBitmap = Bitmap.createBitmap(32, 18, Bitmap.Config.ARGB_8888).asImageBitmap()
+        val globalTimes = (0 until 120).map { it * 60_000L } // 60s global spacing
+        val global = Sprite(globalBitmap, 16, 9, 10, globalTimes)
+        val totalPx = centeredTrackWidthDp(durationMs, 360f, FilmstripDeck(global).targetTileIntervalMs(durationMs))
+        assertEquals(31_680f, totalPx, 0.1f)
+
+        // (a) Missing chunks (global-only): each global frame is drawn ONCE across its 60s (264px) interval,
+        // NOT sliced into 6 duplicate 44px copies of frame 0.
+        val globalOnlyTiles = layoutCenteredTiles(FilmstripDeck(global), durationMs, totalPx, 44f, 0f, 600f)
+        assertEquals(listOf(0, 1, 2), globalOnlyTiles.map { it.frameIndex })
+        assertEquals(listOf(0, 264, 528), globalOnlyTiles.map { it.startPx })
+        assertEquals(listOf(264, 264, 264), globalOnlyTiles.map { it.widthPx })
+        assertTrue(globalOnlyTiles.all { !it.isDetailChunk && it.sprite === global })
+
+        // (b) Partial chunk coverage: chunk 1 covers [600s, 1200s) -> [2640px, 5280px) at 10s/frame (44px/tile).
+        val chunkTimes = (0 until 60).map { 600_000L + it * 10_000L }
+        val chunkSprite = Sprite(chunkBitmap, 16, 9, 10, chunkTimes)
+        val chunk1 = SpriteWindow(index = 1, startMs = 600_000L, endMs = 1_200_000L, sprite = chunkSprite)
+        val boundaryTiles = layoutCenteredTiles(FilmstripDeck(global, listOf(chunk1)), durationMs, totalPx, 44f, 2376f, 2904f)
+        val globalSide = boundaryTiles.filter { !it.isDetailChunk }
+        val detailSide = boundaryTiles.filter { it.isDetailChunk }
+        assertEquals(1, globalSide.size)
+        assertEquals(TrackTile(global, 9, 2376, 264, false), globalSide.single())
+        assertEquals(listOf(0, 1, 2, 3, 4, 5), detailSide.map { it.frameIndex })
+        assertEquals(2640, detailSide.first().startPx)
+        assertEquals(2904, detailSide.last().startPx + detailSide.last().widthPx)
+        assertTrue(detailSide.all { it.widthPx == 44 && it.sprite === chunkSprite })
+
+        // (c) Failed detail load fallback: chunk 1 absent falls back cleanly to single-span global frames 10 and 11.
+        val failedFallback = layoutCenteredTiles(FilmstripDeck(global, emptyList()), durationMs, totalPx, 44f, 2640f, 3168f)
+        assertEquals(listOf(10, 11), failedFallback.map { it.frameIndex })
+        assertEquals(listOf(2640, 2904), failedFallback.map { it.startPx })
+        assertEquals(listOf(264, 264), failedFallback.map { it.widthPx })
+    }
+
     @Test fun filmstripDeckPrefersLoadedDetailChunkAndFallsBackToGlobalSprite() {
         val globalBitmap = Bitmap.createBitmap(32, 18, Bitmap.Config.ARGB_8888).asImageBitmap()
         val chunkBitmap = Bitmap.createBitmap(32, 18, Bitmap.Config.ARGB_8888).asImageBitmap()

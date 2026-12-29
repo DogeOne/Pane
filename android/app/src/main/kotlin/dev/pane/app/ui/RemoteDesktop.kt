@@ -69,13 +69,12 @@ internal fun openMoonlight(context: Context) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             val desktop = state.remoteDesktop
+            state.remoteDesktopError?.let {
+                Text(it.resolve(context), style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error)
+            }
             if (desktop != null) {
                 RemoteDesktopCard(desktop, vm, gate)
-            } else if (!state.remoteDesktopLoading) {
-                state.remoteDesktopError?.let {
-                    Text(it.resolve(context), style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
             }
         }
     }

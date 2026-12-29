@@ -50,7 +50,7 @@ private val SortBy.labelRes get() = when (this) {
 @Composable internal fun Browser(vm: LanViewModel, gate: AuthGate, pickDocument: (Boolean) -> Unit) {
     val state = vm.state
     if (!state.available) {
-        if (state.busy || state.connection == Connection.CHECKING) {
+        if (vm.isReconnecting) {
             Row(Modifier.padding(vertical = 20.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)

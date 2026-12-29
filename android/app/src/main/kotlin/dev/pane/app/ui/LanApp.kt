@@ -50,7 +50,10 @@ import java.util.Date
         key(item) { DirectOpen(vm, item) }
         return
     }
-    var remoteSheet by remember { mutableStateOf(false) }
+    var remoteSheet by remember(state.activeHostId) { mutableStateOf(false) }
+    LaunchedEffect(state.available, state.activeHostId) {
+        if (!state.available || state.activeHostId == null) remoteSheet = false
+    }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
         if (state.screen == Screen.COMPUTERS) {
             HomeTopBar(vm, activity)

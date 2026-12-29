@@ -250,6 +250,33 @@ class TransportTest {
         }
     }
 
+    @Test fun protocolErrorStreamResetDoesNotRetryWhileRefusedStreamRetriesOnce() {
+        start()
+        enqueue("1", """{"activeShares":1,"mdns":true}""")
+        server.enqueue(MockResponse.Builder()
+            .onResponseStart(mockwebserver3.SocketEffect.CloseStream(1)) // HTTP/2 PROTOCOL_ERROR
+            .build())
+        enqueue("1", """{"activeShares":3,"mdns":true}""")
+        server.enqueue(MockResponse.Builder()
+            .onResponseStart(mockwebserver3.SocketEffect.CloseStream(7)) // HTTP/2 REFUSED_STREAM
+            .build())
+        enqueue("1", """{"activeShares":5,"mdns":true}""")
+        api().use { lan ->
+            // Warm the pooled HTTP/2 connection.
+            assertEquals(1, lan.diagnostics().activeShares)
+            assertEquals(1, server.requestCount)
+            // PROTOCOL_ERROR (code 1) before headers MUST NOT trigger a stale-socket retry.
+            val err = assertThrows(okhttp3.internal.http2.StreamResetException::class.java) { lan.diagnostics() }
+            assertEquals(okhttp3.internal.http2.ErrorCode.PROTOCOL_ERROR, err.errorCode)
+            assertEquals(2, server.requestCount)
+            // Warm a fresh pooled connection, then REFUSED_STREAM (code 7) retries once and succeeds.
+            assertEquals(3, lan.diagnostics().activeShares)
+            assertEquals(3, server.requestCount)
+            assertEquals(5, lan.diagnostics().activeShares)
+            assertEquals(5, server.requestCount)
+        }
+    }
+
     @Test fun progressQueriesAreEncodedAndPutRequiresNoContent() {
         start()
         val path = "电影/A +&%#1.mp4"
