@@ -10,8 +10,10 @@ import dev.pane.app.lan.Endpoint
 import dev.pane.app.protocol.*
 import dev.pane.app.security.*
 import java.io.Closeable
+import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.Callable
+import java.util.concurrent.CopyOnWriteArraySet
 
 /** Process singleton. Call on an IO dispatcher. No decrypted pairing-secret cache. */
 class PaneRepository internal constructor(
@@ -122,14 +124,106 @@ class PaneRepository internal constructor(
     @Synchronized internal fun isPaired(host: String) =
         host !in blocked && dao.host(host)?.status == HostStatus.PAIRED
 
-    /** Returns a copy of the 32-byte per-device pairing key for an active host, or null if revoked/unpaired. Caller must zeroize. */
-    @Synchronized fun pairingKey(host: String): ByteArray? {
-        if (!isPaired(host)) return null
-        return runCatching { active(host) { _, key -> key.copyOf() } }.getOrNull()
+    /**
+     * Live signaling lease bound to one active pairing generation. Revoking the host or rotating
+     * phone identity immediately cancels every attached network resource and blocks further key use
+     * or replay/endpoint commits from this lease, even if the host is later re-paired.
+     */
+    internal class SignalLease internal constructor(
+        private val repository: PaneRepository,
+        val hostId: String,
+        val hostPin: String,
+        val phone: DeviceIdentity,
+        private val startedRevision: Long,
+        private val onRevoke: () -> Unit
+    ) : Closeable {
+        @Volatile private var closed = false
+        private val attached = CopyOnWriteArraySet<Closeable>()
+        internal val tracker = Closeable { revokeNow() }
+
+        fun isAlive(): Boolean = !closed && repository.isLeaseAlive(hostId, phone, startedRevision)
+
+        fun attach(resource: Closeable): AutoCloseable {
+            if (!isAlive()) {
+                runCatching { resource.close() }
+                throw IOException("Pairing revoked")
+            }
+            attached.add(resource)
+            if (!isAlive()) {
+                attached.remove(resource)
+                runCatching { resource.close() }
+                throw IOException("Pairing revoked")
+            }
+            return AutoCloseable { attached.remove(resource) }
+        }
+
+        /** Decrypts the pairing key on the caller (IO) thread, runs [block], and wipes the key before returning. */
+        fun <T> withKey(block: (ByteArray) -> T): T? {
+            if (!isAlive()) return null
+            return repository.withLeasePairingKey(hostId, phone, startedRevision, block)
+        }
+
+        /** Runs [block] serialized under PaneRepository's lock only if this pairing generation is still live. */
+        fun <T> commitIfAlive(block: () -> T): T? {
+            if (!isAlive()) return null
+            return repository.commitIfLeaseAlive(hostId, phone, startedRevision, block)
+        }
+
+        private fun revokeNow() {
+            closed = true
+            onRevoke()
+            attached.forEach { runCatching { it.close() } }
+            attached.clear()
+        }
+
+        override fun close() {
+            closed = true
+            attached.forEach { runCatching { it.close() } }
+            attached.clear()
+            repository.detachLease(hostId, tracker)
+        }
     }
 
-    @Synchronized internal fun hostPin(host: String): String? =
-        dao.host(host)?.takeIf { host !in blocked && it.status == HostStatus.PAIRED }?.hostSpkiSha256
+    @Synchronized internal fun openSignalLease(host: String, onRevoke: () -> Unit = {}): SignalLease? {
+        if (!isPaired(host)) return null
+        val row = dao.host(host) ?: return null
+        if (row.status != HostStatus.PAIRED || row.keyAlias != protector.alias || row.sealedPairingSecret == null) {
+            return null
+        }
+        val lease = SignalLease(this, host, row.hostSpkiSha256, identity, revision, onRevoke)
+        clients.getOrPut(host) { mutableSetOf() }.add(lease.tracker)
+        return lease
+    }
+
+    @Synchronized private fun isLeaseAlive(host: String, phone: DeviceIdentity, startedRevision: Long): Boolean =
+        phone === identity &&
+            host !in blocked &&
+            (revokedAt[host] ?: 0L) <= startedRevision &&
+            dao.host(host)?.status == HostStatus.PAIRED
+
+    @Synchronized private fun <T> withLeasePairingKey(
+        host: String,
+        phone: DeviceIdentity,
+        startedRevision: Long,
+        block: (ByteArray) -> T
+    ): T? {
+        if (!isLeaseAlive(host, phone, startedRevision)) return null
+        return runCatching { active(host) { _, key -> block(key) } }.getOrNull()
+    }
+
+    @Synchronized private fun <T> commitIfLeaseAlive(
+        host: String,
+        phone: DeviceIdentity,
+        startedRevision: Long,
+        block: () -> T
+    ): T? {
+        if (!isLeaseAlive(host, phone, startedRevision)) return null
+        return block()
+    }
+
+    @Synchronized private fun detachLease(host: String, tracker: Closeable) {
+        clients[host]?.remove(tracker)
+    }
 
     @Synchronized fun channels(host: String, epochSeconds: Long = 60) = active(host) { _, key ->
         Channels.window(key, host, identity.id, now(), epochSeconds)

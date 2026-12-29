@@ -277,8 +277,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                 }.distinct()
                 Text(stringResource(R.string.paths_attempted, paths.joinToString(" → ")), style = MaterialTheme.typography.bodySmall)
             }
-            if (state.symmetricNatHint || (pc != null && vm.remoteAddresses(pc.id).natType == "symmetric" &&
-                    state.tried.any { it != TransportPathMode.LAN })) {
+            if (state.symmetricNatHint) {
                 Text(stringResource(R.string.symmetric_nat_hint), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -286,8 +285,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                 if (!state.handoffRemoteOnly) {
                     Button({ retry(pc) }, enabled = !state.busy) { Text(stringResource(R.string.retry)) }
                 }
-                if (vm.remoteAddresses(pc.id).candidates.isNotEmpty() ||
-                    vm.remoteAddresses(pc.id).effectiveSignalUrl.isNotEmpty()) {
+                if (vm.remoteAddresses(pc.id).hasRemotePath) {
                     OutlinedButton({
                         if (state.handoffHost != null) vm.switchToRemote() else vm.connect(pc, "", remoteOnly = true)
                     }, enabled = !state.busy) { Text(stringResource(R.string.remote_switch)) }
@@ -427,9 +425,9 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
         else -> R.string.nat_unknown
     }
     val signalStatusRes = when {
+        addresses.effectiveSignalUrl.isEmpty() -> R.string.signal_not_configured
         addresses.signalConnected -> R.string.signal_connected
-        addresses.effectiveSignalUrl.isNotEmpty() -> R.string.signal_configured
-        else -> R.string.signal_not_configured
+        else -> R.string.signal_configured
     }
     AlertDialog(onDismissRequest = dismiss,
         title = { Text(stringResource(R.string.remote_address)) },

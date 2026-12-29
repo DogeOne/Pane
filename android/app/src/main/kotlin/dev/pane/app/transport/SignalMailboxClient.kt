@@ -116,10 +116,11 @@ internal fun isLoopbackSignalUrl(origin: String): Boolean {
 
 data class SignalReceipt(val seq: Long, val expiresAtUtc: Instant)
 data class SignalPollResult(val plaintexts: List<ByteArray>, val nextAfter: Long)
+data class SignalBoxBatch(val envelopes: List<SignalBoxEnvelope>, val nextAfter: Long)
 
 /**
  * Blind relay client for pane-signal. Never follows redirects, enforces 1 MiB response cap,
- * binds sockets to the verified physical WAN network when provided, and skips undecryptable boxes.
+ * bypasses system proxies on loopback and physically bound origins, and skips malformed boxes.
  */
 class SignalMailboxClient(
     origin: String,
@@ -135,8 +136,10 @@ class SignalMailboxClient(
         connectTimeout(5, TimeUnit.SECONDS)
         writeTimeout(6, TimeUnit.SECONDS)
         readTimeout(31, TimeUnit.SECONDS)
-        if (bindNetwork != null) {
+        if (bindNetwork != null || isLoopbackSignalUrl(baseUrl)) {
             proxy(Proxy.NO_PROXY)
+        }
+        if (bindNetwork != null) {
             socketFactory(object : SocketFactory() {
                 override fun createSocket(): Socket = object : Socket(Proxy.NO_PROXY) {
                     override fun connect(endpoint: SocketAddress, timeout: Int) {
@@ -190,13 +193,12 @@ class SignalMailboxClient(
         }
     }
 
-    fun poll(
+    fun pollBoxes(
         channelId: String,
-        pairingKey: ByteArray,
         after: Long = 0L,
         waitSeconds: Int = 0,
         call: MediaCall = MediaCall()
-    ): SignalPollResult {
+    ): SignalBoxBatch {
         require(SignalBox.isValidChannel(channelId))
         require(after >= 0L && waitSeconds in 0..25)
         val request = Request.Builder()
@@ -209,7 +211,7 @@ class SignalMailboxClient(
             val messagesEl = obj["messages"]
             require(messagesEl != null && messagesEl.isJsonArray)
             var cursor = after
-            val out = mutableListOf<ByteArray>()
+            val out = mutableListOf<SignalBoxEnvelope>()
             for (el in messagesEl.asJsonArray) {
                 require(el.isJsonObject)
                 val item = el.asJsonObject
@@ -219,18 +221,31 @@ class SignalMailboxClient(
                 item.utc("expiresAtUtc")
                 if (seq <= cursor) continue
                 cursor = seq
-                val plain = runCatching {
+                val envelope = runCatching {
                     val envEl = item["envelope"]
                     require(envEl != null && envEl.isJsonObject)
-                    val envelope = SignalBoxEnvelope.parse(envEl.asJsonObject)
-                    SignalBox.open(pairingKey, channelId, envelope)
+                    SignalBoxEnvelope.parse(envEl.asJsonObject)
                 }.getOrNull()
-                if (plain != null) out.add(plain)
+                if (envelope != null) out.add(envelope)
             }
-            SignalPollResult(out, cursor)
+            SignalBoxBatch(out, cursor)
         } catch (e: RuntimeException) {
             throw InvalidResponse("Invalid signal batch")
         }
+    }
+
+    fun poll(
+        channelId: String,
+        pairingKey: ByteArray,
+        after: Long = 0L,
+        waitSeconds: Int = 0,
+        call: MediaCall = MediaCall()
+    ): SignalPollResult {
+        val batch = pollBoxes(channelId, after, waitSeconds, call)
+        val out = batch.envelopes.mapNotNull { envelope ->
+            runCatching { SignalBox.open(pairingKey, channelId, envelope) }.getOrNull()
+        }
+        return SignalPollResult(out, batch.nextAfter)
     }
 
     private fun executeJson(

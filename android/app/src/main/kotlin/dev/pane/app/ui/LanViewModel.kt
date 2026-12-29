@@ -30,12 +30,17 @@ import dev.pane.app.protocol.Channels
 import dev.pane.app.protocol.RENDEZVOUS_EPOCH_SECONDS
 import dev.pane.app.protocol.Rendezvous
 import dev.pane.app.protocol.RendezvousMessage
+import dev.pane.app.protocol.SignalBox
+import dev.pane.app.protocol.SignalBoxEnvelope
+import dev.pane.app.protocol.Wire
 import dev.pane.app.protocol.hex
 import dev.pane.app.protocol.sha256
 import dev.pane.app.transport.*
 import dev.pane.app.transfer.PaneTransferService
 import dev.pane.app.transfer.TransferQueue
 import kotlinx.coroutines.*
+import kotlinx.coroutines.selects.select
+import java.io.Closeable
 import java.io.IOException
 import java.net.Inet6Address
 import java.time.Instant
@@ -155,7 +160,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 api != null || state.screen !in setOf(Screen.COMPUTERS, Screen.SHARES) || state.busy) return@launch
             val pc = state.computers.firstOrNull { it.id == (state.handoffHost ?: recentId) && !it.revoked } ?: return@launch
             if (state.handoffHost != null) scheduleHandoff(pc)
-            else if (remoteAddresses(pc.id).candidates.isNotEmpty() || saved[pc.id]?.endpoint?.let(permission::grant) != null)
+            else if (canUseRemote(pc.id, networks()) || saved[pc.id]?.endpoint?.let(permission::grant) != null)
                 connectInternal(pc, "", useSaved = true, remoteOnly = false, inPlace = null)
         }
     }
@@ -421,7 +426,7 @@ internal class LanViewModel @JvmOverloads constructor(
         // scoped LAN grant with its session and never reuse it during recovery.
         val remoteOnly = pickerLan
         val canRecover = wasConnected && pc != null &&
-            !(remoteOnly && remoteAddresses(pc.id).candidates.isEmpty()) &&
+            !(remoteOnly && !remoteAddresses(pc.id).hasRemotePath) &&
             !(!remoteOnly && route == DirectPathState.PAUSED_LAN_PERMISSION_MISSING)
         disconnect(Connection.from(route), UiMessage(route.diagnosticRes), recoverable = canRecover, remoteOnly = remoteOnly)
         if (!canRecover) return
@@ -620,113 +625,207 @@ internal class LanViewModel @JvmOverloads constructor(
         hostId: String,
         remoteInfo: RemoteAddresses,
         network: NetworkAvailability,
-        alreadyTried: Set<String>
+        alreadyTriedKeys: Set<Pair<String, Int>>
     ): RendezvousDiscoveryResult? {
         val signalUrl = remoteInfo.effectiveSignalUrl
         if (signalUrl.isEmpty() || (!network.wan && !network.overlay)) return null
-        val keyAndPin = withContext(Dispatchers.IO) {
-            val key = repository.pairingKey(hostId) ?: return@withContext null
-            val pin = repository.hostPin(hostId)
-            if (pin == null) {
-                key.fill(0)
-                return@withContext null
-            }
-            key to pin
-        } ?: return null
-        val (key, pin) = keyAndPin
+        val lease = withContext(Dispatchers.IO) { repository.openSignalLease(hostId) } ?: return null
         note(UiMessage(R.string.signaling_fetching))
         try {
-            val phone = repository.identity
-            val found = withTimeoutOrNull(5_500L) {
-                val now = epochClock()
-                val bucket = Math.floorDiv(now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
-                val offsetInBucket = Math.floorMod(now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
-                val window = Channels.window(key, hostId, phone.id, now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
-                val currentChannel = window.first { it.bucket == bucket }.channelId
-                val prevChannel = if (offsetInBucket < 30L && bucket > 0L) {
-                    window.firstOrNull { it.bucket == bucket - 1L }?.channelId
-                } else null
-
-                fun parseLatestAnnounce(plaintexts: List<ByteArray>): RendezvousMessage? {
-                    var best: RendezvousMessage? = null
-                    for (plain in plaintexts) {
-                        val msg = runCatching {
-                            Rendezvous.verifyAnnounce(
-                                wire = plain,
-                                expectedHostId = hostId,
-                                expectedHostPin = pin,
-                                phoneId = phone.id,
-                                replayCache = remoteStore.replayCache,
-                                now = epochClock()
-                            )
-                        }.getOrNull()
-                        if (msg != null) best = msg
-                    }
-                    return best
-                }
-
-                fun hasFreshCandidate(msg: RendezvousMessage?): Boolean {
-                    if (msg == null) return false
-                    val allowOv = remoteInfo.allowOverlay || network.overlay
-                    return msg.endpoints.orEmpty().any { ep ->
-                        val mode = TransportPathMode.fromWire(ep.mode) ?: return@any false
-                        val target = runCatching { RemoteTarget.parse(ep.address, mode) }.getOrNull() ?: return@any false
-                        val usable = if (target.mode == TransportPathMode.OVERLAY) allowOv && network.overlay else network.wan
-                        usable && target.authority() !in alreadyTried
-                    }
-                }
-
-                val client = signalClientFactory(signalUrl)
-                try {
-                    val firstPoll = runSignalCall {
-                        withCall { client.poll(currentChannel, key, after = 0L, waitSeconds = 0, call = it) }
-                    }
-                    var cursor = firstPoll?.nextAfter ?: 0L
-                    var announce = firstPoll?.let { parseLatestAnnounce(it.plaintexts) }
-
-                    if (announce == null && prevChannel != null) {
-                        val prevPoll = runSignalCall {
-                            withCall { client.poll(prevChannel, key, after = 0L, waitSeconds = 0, call = it) }
-                        }
-                        announce = prevPoll?.let { parseLatestAnnounce(it.plaintexts) }
-                    }
-
-                    if (!hasFreshCandidate(announce)) {
-                        val queryJson = Rendezvous.signQuery(phone, hostId, epochClock())
-                        val posted = runSignalCall {
-                            withCall { client.post(currentChannel, key, queryJson, call = it) }
-                        }
-                        if (posted != null && posted.seq > cursor + 1L) {
-                            val catchUp = runSignalCall {
-                                withCall { client.poll(currentChannel, key, after = cursor, waitSeconds = 0, call = it) }
+            val result = withContext(Dispatchers.IO) {
+                withTimeoutOrNull(5_500L) {
+                    val deadlineMs = clockMs() + 5_200L
+                    val now = epochClock()
+                    val bucket = Math.floorDiv(now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
+                    val offsetInBucket = Math.floorMod(now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
+                    val channels: List<String> = lease.withKey { key ->
+                        val window = Channels.window(key, hostId, lease.phone.id, now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
+                        buildList<String> {
+                            window.firstOrNull { it.bucket == bucket }?.channelId?.let(::add)
+                            if (offsetInBucket < 35L && bucket > 0L) {
+                                window.firstOrNull { it.bucket == bucket - 1L }?.channelId?.let(::add)
                             }
-                            catchUp?.let { parseLatestAnnounce(it.plaintexts) }?.let { announce = it }
-                        }
-                        if (posted != null && posted.seq > cursor) cursor = posted.seq
-                        if (!hasFreshCandidate(announce)) {
-                            val waitPoll = runSignalCall {
-                                withCall { client.poll(currentChannel, key, after = cursor, waitSeconds = 4, call = it) }
+                            if (offsetInBucket >= 265L) {
+                                window.firstOrNull { it.bucket == bucket + 1L }?.channelId?.let(::add)
                             }
-                            waitPoll?.let { parseLatestAnnounce(it.plaintexts) }?.let { announce = it }
+                        }
+                    } ?: return@withTimeoutOrNull null
+                    if (channels.isEmpty() || !lease.isAlive()) return@withTimeoutOrNull null
+
+                    val allowOverlayPermission = remoteInfo.allowOverlay
+                    var latestApplied: RendezvousMessage? = null
+                    var latestAppliedTargets: List<RemoteTarget> = emptyList()
+                    var newestAcceptedIssuedAt: Instant? = remoteStore.latestAnnouncedIssuedAt(hostId)
+
+                    fun eligibleUsableTargets(targets: List<RemoteTarget>): List<RemoteTarget> = targets.filter { target ->
+                        val permitted = allowOverlayPermission || target.mode != TransportPathMode.OVERLAY
+                        val usable = if (target.mode == TransportPathMode.OVERLAY) network.overlay else network.wan
+                        permitted && usable && target.canonicalKey() !in alreadyTriedKeys
+                    }
+
+                    fun hasFreshCandidate(): Boolean =
+                        latestApplied != null && eligibleUsableTargets(latestAppliedTargets).isNotEmpty()
+
+                    fun processBatch(channelId: String, envelopes: List<SignalBoxEnvelope>) {
+                        if (envelopes.isEmpty() || !lease.isAlive()) return
+                        val plaintexts = lease.withKey { key ->
+                            envelopes.mapNotNull { env ->
+                                runCatching { SignalBox.open(key, channelId, env) }.getOrNull()
+                            }
+                        } ?: return
+                        if (plaintexts.isEmpty() || !lease.isAlive()) return
+                        val verifyNow = epochClock()
+                        val verified = plaintexts.mapNotNull { wire ->
+                            runCatching {
+                                Rendezvous.verifyAnnounceSignatureAndContent(
+                                    wire = wire,
+                                    expectedHostId = hostId,
+                                    expectedHostPin = lease.hostPin,
+                                    phoneId = lease.phone.id,
+                                    now = verifyNow
+                                )
+                            }.getOrNull()
+                        }.sortedByDescending { it.issuedAt }
+                        if (verified.isEmpty()) return
+
+                        lease.commitIfAlive {
+                            val accepted = mutableListOf<RendezvousMessage>()
+                            for (msg in verified) {
+                                val fresh = runCatching {
+                                    Rendezvous.recordNonce(remoteStore.replayCache, msg, verifyNow)
+                                    true
+                                }.getOrDefault(false)
+                                if (fresh) accepted.add(msg)
+                            }
+                            val newest = accepted.maxByOrNull { it.issuedAt } ?: return@commitIfAlive
+                            val prev = newestAcceptedIssuedAt
+                            if (prev == null || newest.issuedAt.isAfter(prev)) {
+                                val applied = remoteStore.applyRendezvous(
+                                    id = hostId,
+                                    issuedAt = newest.issuedAt,
+                                    natType = newest.natType,
+                                    endpoints = newest.endpoints.orEmpty(),
+                                    allowOverlay = allowOverlayPermission,
+                                    signalOrigin = signalUrl
+                                )
+                                if (applied.applied) {
+                                    newestAcceptedIssuedAt = newest.issuedAt
+                                    latestApplied = newest
+                                    latestAppliedTargets = applied.targets
+                                }
+                            }
                         }
                     }
-                    announce
-                } finally {
-                    client.close()
+
+                    val client = signalClientFactory(signalUrl)
+                    val clientReg = try {
+                        lease.attach(client)
+                    } catch (_: IOException) {
+                        client.close()
+                        return@withTimeoutOrNull null
+                    }
+                    try {
+                        val cursors = mutableMapOf<String, Long>()
+                        for (ch in channels) {
+                            if (!lease.isAlive()) return@withTimeoutOrNull null
+                            val batch = runSignalCall {
+                                withCall { call ->
+                                    val reg = lease.attach(Closeable { call.cancel() })
+                                    try { client.pollBoxes(ch, after = 0L, waitSeconds = 0, call = call) }
+                                    finally { reg.close() }
+                                }
+                            } ?: continue
+                            cursors[ch] = batch.nextAfter
+                            processBatch(ch, batch.envelopes)
+                        }
+
+                        if (!hasFreshCandidate() && lease.isAlive()) {
+                            for (ch in channels) {
+                                if (!lease.isAlive()) return@withTimeoutOrNull null
+                                val box = lease.withKey { key ->
+                                    val query = Rendezvous.signQuery(lease.phone, hostId, epochClock())
+                                    SignalBox.seal(key, ch, Wire.canonical(query))
+                                } ?: return@withTimeoutOrNull null
+                                val prevCursor = cursors[ch] ?: 0L
+                                val receipt = runSignalCall {
+                                    withCall { call ->
+                                        val reg = lease.attach(Closeable { call.cancel() })
+                                        try { client.postBox(ch, box, call = call) }
+                                        finally { reg.close() }
+                                    }
+                                }
+                                if (!lease.isAlive()) return@withTimeoutOrNull null
+                                if (receipt != null && receipt.seq > prevCursor + 1L) {
+                                    val catchUp = runSignalCall {
+                                        withCall { call ->
+                                            val reg = lease.attach(Closeable { call.cancel() })
+                                            try { client.pollBoxes(ch, after = prevCursor, waitSeconds = 0, call = call) }
+                                            finally { reg.close() }
+                                        }
+                                    }
+                                    if (catchUp != null) processBatch(ch, catchUp.envelopes)
+                                }
+                                if (receipt != null && receipt.seq > prevCursor) {
+                                    cursors[ch] = receipt.seq
+                                }
+                            }
+
+                            if (!hasFreshCandidate() && lease.isAlive()) {
+                                val remainingSec = ((deadlineMs - clockMs()) / 1000L).toInt().coerceIn(1, 4)
+                                if (channels.size == 1) {
+                                    val ch = channels.single()
+                                    val waitBatch = runSignalCall {
+                                        withCall { call ->
+                                            val reg = lease.attach(Closeable { call.cancel() })
+                                            try { client.pollBoxes(ch, after = cursors[ch] ?: 0L, waitSeconds = remainingSec, call = call) }
+                                            finally { reg.close() }
+                                        }
+                                    }
+                                    if (waitBatch != null) processBatch(ch, waitBatch.envelopes)
+                                } else {
+                                    coroutineScope {
+                                        val jobs = channels.map { ch ->
+                                            async {
+                                                val waitBatch = runSignalCall {
+                                                    withCall { call ->
+                                                        val reg = lease.attach(Closeable { call.cancel() })
+                                                        try { client.pollBoxes(ch, after = cursors[ch] ?: 0L, waitSeconds = remainingSec, call = call) }
+                                                        finally { reg.close() }
+                                                    }
+                                                }
+                                                if (waitBatch != null) processBatch(ch, waitBatch.envelopes)
+                                                ch
+                                            }
+                                        }
+                                        val pending = jobs.toMutableList()
+                                        while (pending.isNotEmpty() && !hasFreshCandidate() && lease.isAlive()) {
+                                            val finished = select {
+                                                pending.forEach { d -> d.onAwait { d } }
+                                            }
+                                            pending.remove(finished)
+                                        }
+                                        pending.forEach { it.cancel() }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!lease.isAlive()) return@withTimeoutOrNull null
+                        val chosen = latestApplied ?: return@withTimeoutOrNull null
+                        RendezvousDiscoveryResult(eligibleUsableTargets(latestAppliedTargets), chosen.natType)
+                    } finally {
+                        clientReg.close()
+                        client.close()
+                    }
                 }
             }
             currentCoroutineContext().ensureActive()
-            if (found == null) return null
-            val allowOverlay = remoteInfo.allowOverlay || network.overlay
-            val persisted = remoteStore.applyRendezvous(hostId, found.natType, found.endpoints.orEmpty(), allowOverlay)
-            addresses = addresses + (hostId to remoteStore.read(hostId))
-            val freshTargets = persisted.filter { target ->
-                val usable = if (target.mode == TransportPathMode.OVERLAY) network.overlay else network.wan
-                usable && target.authority() !in alreadyTried
+            if (lease.isAlive()) {
+                addresses = addresses + (hostId to remoteStore.read(hostId))
             }
-            return RendezvousDiscoveryResult(freshTargets, found.natType)
+            return result
         } finally {
-            key.fill(0)
+            lease.close()
             if (currentCoroutineContext().isActive && state.message?.id == R.string.signaling_fetching) {
                 note(null)
             }
@@ -744,7 +843,7 @@ internal class LanViewModel @JvmOverloads constructor(
         run { repository ->
             var attempted = manual.trim()
             val tried = mutableListOf<TransportPathMode>()
-            val attemptedAuthorities = mutableSetOf<String>()
+            val attemptedKeys = mutableSetOf<Pair<String, Int>>()
             var rendezvousTried = false
             var symmetricNatDetected = false
             try {
@@ -762,7 +861,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 val plan = ArrayDeque(buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan, initialRemote))
                 if (plan.isEmpty() && initialRemote.effectiveSignalUrl.isNotEmpty() && (netSnapshot.wan || netSnapshot.overlay)) {
                     rendezvousTried = true
-                    discoverViaSignal(repository, computer.id, initialRemote, netSnapshot, attemptedAuthorities)?.let { res ->
+                    discoverViaSignal(repository, computer.id, initialRemote, netSnapshot, attemptedKeys)?.let { res ->
                         if (res.natType == "symmetric") symmetricNatDetected = true
                         plan.addAll(res.targets)
                     }
@@ -780,7 +879,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 while (plan.isNotEmpty()) {
                     val target = plan.removeFirst()
                     attempted = target.authority()
-                    attemptedAuthorities.add(attempted)
+                    attemptedKeys.add(target.canonicalKey())
                     tried += target.mode
                     try {
                         connectTarget(repository, computer.id, target)
@@ -810,7 +909,7 @@ internal class LanViewModel @JvmOverloads constructor(
                             val currentNet = networks()
                             val remoteInfo = remoteStore.read(computer.id)
                             if (remoteInfo.effectiveSignalUrl.isNotEmpty() && (currentNet.wan || currentNet.overlay)) {
-                                discoverViaSignal(repository, computer.id, remoteInfo, currentNet, attemptedAuthorities)?.let { res ->
+                                discoverViaSignal(repository, computer.id, remoteInfo, currentNet, attemptedKeys)?.let { res ->
                                     if (res.natType == "symmetric") symmetricNatDetected = true
                                     plan.addAll(res.targets)
                                 }
@@ -832,11 +931,14 @@ internal class LanViewModel @JvmOverloads constructor(
                 if (monitor != null) disconnect(Connection.OFFLINE, state.message, preserveResume = keepResume)
                 else resumeLocation = keepResume
                 val destination = if (inPlace != null && !terminal) Screen.SHARES else Screen.COMPUTERS
+                val showSymmetricHint = !terminal &&
+                    (symmetricNatDetected || (tried.any { it != TransportPathMode.LAN } &&
+                        remoteStore.read(computer.id).natType == "symmetric"))
                 state = state.copy(
                     screen = destination,
                     failedEndpoint = attempted.takeIf { it.isNotBlank() },
                     failedHost = computer.id,
-                    symmetricNatHint = !terminal && symmetricNatDetected,
+                    symmetricNatHint = showSymmetricHint,
                     tried = tried,
                     handoffHost = if (keepResume?.remoteOnly == true) keepResume.hostId else state.handoffHost,
                     handoffRemoteOnly = if (keepResume?.remoteOnly == true) true else state.handoffRemoteOnly

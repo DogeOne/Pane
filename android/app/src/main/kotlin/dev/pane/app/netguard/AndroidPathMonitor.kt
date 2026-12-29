@@ -242,29 +242,27 @@ class AndroidPathMonitor internal constructor(
         }
         if (snapshots.isEmpty()) return Evidence(online = false)
 
-        val activeSnapshot = active?.let { net -> snapshots.firstOrNull { it.first == net } }
-        val chosen = if (activeSnapshot != null && activeSnapshot.first !in captiveNetworks &&
-            activeSnapshot.second.supportsRemote(false)) {
-            activeSnapshot
-        } else {
-            val eligible = snapshots.filter { (net, caps) ->
-                net !in captiveNetworks && caps.supportsRemote(false)
-            }
-            val currentHandle = guard.activeHandle
-            eligible.firstOrNull { (net, _) -> net.networkHandle == currentHandle }
-                ?: eligible.maxWithOrNull(compareBy<Pair<Network, NetworkCapabilities>>(
-                    { (net, _) -> if (guard.mode == TransportPathMode.WAN_IPV6 && net.hasGlobalIpv6()) 1 else 0 },
-                    { (_, caps) -> if (caps.hasCapability(NET_CAPABILITY_VALIDATED)) 1 else 0 },
-                    { (_, caps) ->
-                        when {
-                            caps.hasTransport(TRANSPORT_ETHERNET) -> 3
-                            caps.hasTransport(TRANSPORT_WIFI) -> 2
-                            caps.hasTransport(TRANSPORT_CELLULAR) -> 1
-                            else -> 0
-                        }
-                    }
-                ))
+        val eligible = snapshots.filter { (net, caps) ->
+            net !in captiveNetworks && caps.supportsRemote(false)
         }
+        val currentHandle = guard.activeHandle
+        val wantIpv6 = guard.mode == TransportPathMode.WAN_IPV6
+        // Rank all eligible physical links together so IPv4-only default Wi-Fi does not shadow
+        // a validated global-IPv6 cellular link, while preserving a still-suitable active binding.
+        val chosen = eligible.maxWithOrNull(compareBy<Pair<Network, NetworkCapabilities>>(
+            { (net, _) -> if (wantIpv6 && net.hasGlobalIpv6()) 1 else 0 },
+            { (_, caps) -> if (caps.hasCapability(NET_CAPABILITY_VALIDATED)) 1 else 0 },
+            { (net, _) -> if (currentHandle != null && net.networkHandle == currentHandle) 1 else 0 },
+            { (net, _) -> if (active != null && net == active) 1 else 0 },
+            { (_, caps) ->
+                when {
+                    caps.hasTransport(TRANSPORT_ETHERNET) -> 3
+                    caps.hasTransport(TRANSPORT_WIFI) -> 2
+                    caps.hasTransport(TRANSPORT_CELLULAR) -> 1
+                    else -> 0
+                }
+            }
+        ))
 
         if (chosen != null) {
             val (net, caps) = chosen
@@ -281,6 +279,7 @@ class AndroidPathMonitor internal constructor(
             return remoteEvidence(captivePhysical.first, captivePhysical.second, bind = true, forceRedirect = true)
         }
 
+        val activeSnapshot = active?.let { net -> snapshots.firstOrNull { it.first == net } }
         val fallback = activeSnapshot ?: snapshots.firstOrNull { (_, caps) ->
             caps.hasCapability(NET_CAPABILITY_INTERNET) || caps.hasTransport(TRANSPORT_VPN)
         } ?: return Evidence(online = false)

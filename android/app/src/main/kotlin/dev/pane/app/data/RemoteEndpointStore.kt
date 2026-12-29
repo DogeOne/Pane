@@ -13,6 +13,7 @@ import dev.pane.app.protocol.Rendezvous
 import dev.pane.app.protocol.RendezvousEndpoint
 import dev.pane.app.transport.isValidSignalUrl
 import dev.pane.app.transport.normalizeSignalUrl
+import java.time.Instant
 
 /** The daemon may supply a bare address plus port or a complete custom authority. */
 internal fun AdvertisedRemoteEndpoint.target(): RemoteTarget? {
@@ -32,6 +33,7 @@ internal fun AdvertisedRemoteEndpoint.target(): RemoteTarget? {
 internal data class RemoteAddresses(
     val manual: String = "",
     val synced: List<AdvertisedRemoteEndpoint> = emptyList(),
+    val announced: List<AdvertisedRemoteEndpoint> = emptyList(),
     val last: String? = null,
     val lastMode: TransportPathMode? = null,
     val syncedSignalUrl: String = "",
@@ -42,6 +44,7 @@ internal data class RemoteAddresses(
     val allowOverlay: Boolean = false
 ) {
     val effectiveSignalUrl: String get() = manualSignalUrl.ifEmpty { syncedSignalUrl }
+    val hasRemotePath: Boolean get() = candidates.isNotEmpty() || effectiveSignalUrl.isNotEmpty()
 
     // Ordinary private IPs can only be stored after explicit mesh confirmation in the editor.
     val manualTarget = manual.takeIf { it.isNotEmpty() }?.let {
@@ -52,10 +55,18 @@ internal data class RemoteAddresses(
     }
     val candidates = buildList {
         manualTarget?.let { add(it) }
-        val learned = synced.mapNotNull { it.target() }
-        learned.firstOrNull { it.authority() == last }?.let { add(it) }
+        val learned = (synced + announced).mapNotNull { ep ->
+            ep.target()?.takeIf { allowOverlay || it.mode != TransportPathMode.OVERLAY }
+        }
+        val lastKey = last?.let { authority ->
+            runCatching { RemoteTarget.parse(authority, lastMode?.takeIf { it == TransportPathMode.OVERLAY }) }
+                .getOrNull()?.canonicalKey()
+        }
+        learned.firstOrNull {
+            it.authority() == last || (lastKey != null && it.canonicalKey() == lastKey)
+        }?.let { add(it) }
         addAll(learned.sortedBy { it.mode.ordinal })
-    }.distinctBy { (it.address?.hostAddress ?: it.host) to it.port }
+    }.distinctBy { it.canonicalKey() }
 }
 
 internal fun buildConnectPlan(lan: Endpoint?, hasLan: Boolean, remote: RemoteAddresses): List<RemoteTarget> =
@@ -64,12 +75,16 @@ internal fun buildConnectPlan(lan: Endpoint?, hasLan: Boolean, remote: RemoteAdd
         addAll(remote.candidates)
     }
 
+internal data class RendezvousApplyResult(val applied: Boolean, val targets: List<RemoteTarget>)
+
 /** All writes are per paired host. A disabled PC setting never erases the user's override. */
 internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
     private val gson = Gson()
     val replayCache = PrefsRendezvousReplayCache(prefs)
 
     private fun synced(id: String) = "synced_remote_endpoints_$id"
+    private fun announced(id: String) = "announced_remote_endpoints_$id"
+    private fun announcedIssuedAt(id: String) = "announced_issued_at_$id"
     private fun manual(id: String) = "manual_remote_endpoint_$id"
     private fun last(id: String) = "last_working_remote_$id"
     private fun mode(id: String) = "last_working_mode_$id"
@@ -77,14 +92,24 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
     private fun manualSignalUrl(id: String) = "manual_signal_url_$id"
     private fun stunServers(id: String) = "synced_stun_servers_$id"
     private fun natType(id: String) = "synced_nat_type_$id"
-    private fun signalConnected(id: String) = "synced_signal_connected_$id"
+    private fun signalConnectedOrigin(id: String) = "synced_signal_connected_origin_$id"
     private fun allowOverlay(id: String) = "synced_allow_overlay_$id"
 
+    private fun decodeEndpoints(raw: String?): List<AdvertisedRemoteEndpoint> = runCatching {
+        gson.fromJson(raw, Array<AdvertisedRemoteEndpoint>::class.java)?.filter { it.target() != null }
+    }.getOrNull().orEmpty()
+
+    private fun matchesKey(authority: String?, mode: TransportPathMode?, keys: Set<Pair<String, Int>>): Boolean {
+        if (authority == null) return false
+        val parsed = runCatching {
+            RemoteTarget.parse(authority, mode?.takeIf { it == TransportPathMode.OVERLAY })
+        }.getOrNull() ?: return false
+        return parsed.canonicalKey() in keys
+    }
+
     fun read(id: String): RemoteAddresses {
-        val endpoints = runCatching {
-            gson.fromJson(prefs.getString(synced(id), null), Array<AdvertisedRemoteEndpoint>::class.java)
-                ?.filter { it.target() != null }
-        }.getOrNull().orEmpty()
+        val syncedEndpoints = decodeEndpoints(prefs.getString(synced(id), null))
+        val announcedEndpoints = decodeEndpoints(prefs.getString(announced(id), null))
         val stuns = runCatching {
             gson.fromJson(prefs.getString(stunServers(id), null), Array<String>::class.java)?.toList()
         }.getOrNull().orEmpty()
@@ -92,20 +117,26 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
             .takeIf { isValidSignalUrl(it) }.orEmpty()
         val manualSignal = prefs.getString(manualSignalUrl(id), null).orEmpty()
             .takeIf { isValidSignalUrl(it) }.orEmpty()
+        val effectiveSignal = manualSignal.ifEmpty { syncedSignal }
+        val connectedOrigin = prefs.getString(signalConnectedOrigin(id), null).orEmpty()
         val nat = prefs.getString(natType(id), null)?.takeIf { Rendezvous.isValidNatType(it) } ?: "unknown"
         return RemoteAddresses(
             manual = prefs.getString(manual(id), null).orEmpty(),
-            synced = endpoints,
+            synced = syncedEndpoints,
+            announced = announcedEndpoints,
             last = prefs.getString(last(id), null),
             lastMode = TransportPathMode.fromWire(prefs.getString(mode(id), null)),
             syncedSignalUrl = syncedSignal,
             manualSignalUrl = manualSignal,
             stunServers = stuns,
             natType = nat,
-            signalConnected = prefs.getBoolean(signalConnected(id), false),
+            signalConnected = effectiveSignal.isNotEmpty() && connectedOrigin == effectiveSignal,
             allowOverlay = prefs.getBoolean(allowOverlay(id), false)
         )
     }
+
+    fun latestAnnouncedIssuedAt(id: String): Instant? =
+        prefs.getString(announcedIssuedAt(id), null)?.let { runCatching { Instant.parse(it) }.getOrNull() }
 
     fun setManual(id: String, value: String, overlay: Boolean = false) {
         val address = value.takeIf { it.isNotEmpty() }?.let {
@@ -114,8 +145,9 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
             target.authority()
         }
         prefs.edit {
+            val previousManual = prefs.getString(manual(id), null)
             if (address == null) remove(manual(id)) else putString(manual(id), address)
-            if (prefs.getString(last(id), null) == prefs.getString(manual(id), null)) {
+            if (prefs.getString(last(id), null) == previousManual && previousManual != null) {
                 remove(last(id))
                 remove(mode(id))
             }
@@ -124,9 +156,16 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
 
     fun setManualSignalUrl(id: String, url: String) {
         val normalized = normalizeSignalUrl(url)
+        val syncedSignal = prefs.getString(syncedSignalUrl(id), null).orEmpty()
+            .takeIf { isValidSignalUrl(it) }.orEmpty()
+        val nextEffective = normalized.ifEmpty { syncedSignal }
         prefs.edit {
             if (normalized.isEmpty()) remove(manualSignalUrl(id))
             else putString(manualSignalUrl(id), normalized)
+            val connectedOrigin = prefs.getString(signalConnectedOrigin(id), null).orEmpty()
+            if (nextEffective.isEmpty() || connectedOrigin != nextEffective) {
+                remove(signalConnectedOrigin(id))
+            }
         }
     }
 
@@ -138,38 +177,76 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
         }.filter {
             val target = it.target()
             target != null && (info.allowOverlay || target.mode != TransportPathMode.OVERLAY)
-        }.distinctBy { it.target()?.authority() }
+        }.distinctBy { it.target()?.canonicalKey() }
+
+        val existingAnnounced = if (!info.enabled) emptyList() else decodeEndpoints(prefs.getString(announced(id), null))
+            .filter { ep ->
+                val target = ep.target()
+                target != null && (info.allowOverlay || target.mode != TransportPathMode.OVERLAY)
+            }
         val signal = if (info.enabled && isValidSignalUrl(info.signalUrl)) normalizeSignalUrl(info.signalUrl) else ""
         val nat = if (info.enabled && Rendezvous.isValidNatType(info.natType)) info.natType else "unknown"
+        val manualSignal = prefs.getString(manualSignalUrl(id), null).orEmpty()
+            .takeIf { isValidSignalUrl(it) }.orEmpty()
+        val retainedKeys = (items + existingAnnounced).mapNotNull { it.target()?.canonicalKey() }.toSet()
+
         prefs.edit {
             if (items.isEmpty()) remove(synced(id)) else putString(synced(id), gson.toJson(items))
-            if (signal.isEmpty()) remove(syncedSignalUrl(id)) else putString(syncedSignalUrl(id), signal)
-            if (!info.enabled || info.stunServers.isEmpty()) remove(stunServers(id))
-            else putString(stunServers(id), gson.toJson(info.stunServers))
             if (!info.enabled) {
+                remove(announced(id))
+                remove(announcedIssuedAt(id))
+                remove(syncedSignalUrl(id))
+                remove(stunServers(id))
                 remove(natType(id))
-                remove(signalConnected(id))
                 remove(allowOverlay(id))
+                val connectedOrigin = prefs.getString(signalConnectedOrigin(id), null).orEmpty()
+                if (manualSignal.isEmpty() || connectedOrigin != manualSignal) {
+                    remove(signalConnectedOrigin(id))
+                }
             } else {
+                if (existingAnnounced.isEmpty()) remove(announced(id))
+                else putString(announced(id), gson.toJson(existingAnnounced))
+                if (signal.isEmpty()) remove(syncedSignalUrl(id)) else putString(syncedSignalUrl(id), signal)
+                if (info.stunServers.isEmpty()) remove(stunServers(id))
+                else putString(stunServers(id), gson.toJson(info.stunServers))
                 putString(natType(id), nat)
-                putBoolean(signalConnected(id), info.signalConnected)
                 putBoolean(allowOverlay(id), info.allowOverlay)
+                val connectedOrigin = prefs.getString(signalConnectedOrigin(id), null).orEmpty()
+                if (info.signalConnected && signal.isNotEmpty()) {
+                    if (manualSignal.isEmpty() || manualSignal == signal) {
+                        putString(signalConnectedOrigin(id), signal)
+                    }
+                } else if (connectedOrigin.isNotEmpty() && connectedOrigin != manualSignal) {
+                    remove(signalConnectedOrigin(id))
+                }
             }
             val previous = prefs.getString(last(id), null)
+            val previousMode = TransportPathMode.fromWire(prefs.getString(mode(id), null))
             if (previous != null && previous != prefs.getString(manual(id), null) &&
-                items.none { it.target()?.authority() == previous }) {
+                !matchesKey(previous, previousMode, retainedKeys)) {
                 remove(last(id))
                 remove(mode(id))
             }
         }
     }
 
+    /**
+     * Applies a verified signed endpoint_announce if its signed [issuedAt] is strictly newer than any
+     * previously applied announcement for [id]. Replaces the dynamic announced set (including empty
+     * withdrawal) without erasing diagnostic-synced endpoints.
+     */
     fun applyRendezvous(
         id: String,
+        issuedAt: Instant,
         natType: String,
         endpoints: List<RendezvousEndpoint>,
-        allowOverlay: Boolean
-    ): List<RemoteTarget> {
+        allowOverlay: Boolean,
+        signalOrigin: String = ""
+    ): RendezvousApplyResult {
+        val previousIssued = latestAnnouncedIssuedAt(id)
+        if (previousIssued != null && !issuedAt.isAfter(previousIssued)) {
+            return RendezvousApplyResult(applied = false, targets = emptyList())
+        }
         val parsed = endpoints.mapNotNull { ep ->
             val explicit = TransportPathMode.fromWire(ep.mode) ?: return@mapNotNull null
             if (explicit == TransportPathMode.LAN) return@mapNotNull null
@@ -177,26 +254,38 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
             val target = runCatching { RemoteTarget.parse(ep.address, explicit) }.getOrNull()
                 ?.takeIf { it.mode != TransportPathMode.LAN } ?: return@mapNotNull null
             AdvertisedRemoteEndpoint(target.authority(), target.mode.wire, target.port, "") to target
-        }.distinctBy { it.second.authority() }
+        }.distinctBy { it.second.canonicalKey() }
+
         val validNat = natType.takeIf { Rendezvous.isValidNatType(it) } ?: "unknown"
-        prefs.edit {
-            if (parsed.isNotEmpty()) {
-                putString(synced(id), gson.toJson(parsed.map { it.first }))
-                val previous = prefs.getString(last(id), null)
-                if (previous != null && previous != prefs.getString(manual(id), null) &&
-                    parsed.none { it.second.authority() == previous }) {
-                    remove(last(id))
-                    remove(mode(id))
-                }
-            }
+        val normalizedOrigin = signalOrigin.takeIf { it.isNotEmpty() && isValidSignalUrl(it) }
+            ?.let(::normalizeSignalUrl).orEmpty()
+        val syncedKeys = decodeEndpoints(prefs.getString(synced(id), null))
+            .mapNotNull { it.target()?.takeIf { t -> allowOverlay || t.mode != TransportPathMode.OVERLAY }?.canonicalKey() }
+        val retainedKeys = (syncedKeys + parsed.map { it.second.canonicalKey() }).toSet()
+
+        val previous = prefs.getString(last(id), null)
+        val previousMode = TransportPathMode.fromWire(prefs.getString(mode(id), null))
+        val dropLast = previous != null && previous != prefs.getString(manual(id), null) &&
+            !matchesKey(previous, previousMode, retainedKeys)
+        prefs.edit(commit = true) {
+            if (parsed.isEmpty()) remove(announced(id))
+            else putString(announced(id), gson.toJson(parsed.map { it.first }))
+            putString(announcedIssuedAt(id), issuedAt.toString())
             putString(natType(id), validNat)
-            putBoolean(signalConnected(id), true)
+            if (normalizedOrigin.isNotEmpty()) {
+                putString(signalConnectedOrigin(id), normalizedOrigin)
+            }
+            if (dropLast) {
+                remove(last(id))
+                remove(mode(id))
+            }
         }
-        return parsed.map { it.second }.sortedBy { it.mode.ordinal }
+        return RendezvousApplyResult(applied = true, targets = parsed.map { it.second }.sortedBy { it.mode.ordinal })
     }
 
     fun succeeded(id: String, target: RemoteTarget, verified: TransportPathMode) {
-        if (target.mode == TransportPathMode.LAN || read(id).candidates.none { it.authority() == target.authority() }) return
+        if (target.mode == TransportPathMode.LAN ||
+            read(id).candidates.none { it.canonicalKey() == target.canonicalKey() }) return
         prefs.edit {
             putString(last(id), target.authority())
             putString(mode(id), verified.wire)
@@ -206,8 +295,10 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
     /** Only removal or confirmed revocation invalidates the manual address. A route denial changes nothing. */
     fun forget(id: String) {
         replayCache.forget(id)
-        prefs.edit {
+        prefs.edit(commit = true) {
             remove(synced(id))
+            remove(announced(id))
+            remove(announcedIssuedAt(id))
             remove(manual(id))
             remove(last(id))
             remove(mode(id))
@@ -215,7 +306,7 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
             remove(manualSignalUrl(id))
             remove(stunServers(id))
             remove(natType(id))
-            remove(signalConnected(id))
+            remove(signalConnectedOrigin(id))
             remove(allowOverlay(id))
         }
     }

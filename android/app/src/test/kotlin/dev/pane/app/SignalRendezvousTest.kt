@@ -24,6 +24,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.security.KeyFactory
 import java.security.Signature
 import java.security.spec.PKCS8EncodedKeySpec
@@ -193,6 +198,88 @@ class SignalRendezvousTest {
         val reloaded = PrefsRendezvousReplayCache(prefs)
         assertThrows(RendezvousReplayException::class.java) {
             Rendezvous.verifyAnnounce(raw, "pc", host.pin, phone.id, reloaded, now)
+        }
+    }
+
+    @Test fun replayCacheEnforcesFractionalMsExpirySharedLockAcrossInstancesAndCapacityFailClosed() {
+        val host = DeviceIdentity.generate()
+        val phone = DeviceIdentity.generate()
+        val prefs = app.getSharedPreferences("rendezvous_replay_i1_test", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val cacheA = PrefsRendezvousReplayCache(prefs)
+        val cacheB = PrefsRendezvousReplayCache(prefs)
+
+        // I1: Fractional .900Z timestamp must NEVER be pruned before exact end of acceptance (expiry + 30s).
+        val issued = Instant.parse("2027-01-15T08:00:00.900Z")
+        val expires = issued.plusSeconds(90) // 08:01:30.900Z; acceptance ends at 08:02:00.900Z
+        val fractional = Rendezvous.signAnnounceForTest(
+            host = host,
+            hostId = "pc",
+            deviceId = phone.id,
+            natType = "cone",
+            endpoints = listOf(RendezvousEndpoint("[2408::1]:44771", "ipv6_direct")),
+            now = issued,
+            issuedAt = issued,
+            expiresAt = expires
+        )
+        val raw = Wire.canonical(fractional)
+        Rendezvous.verifyAnnounce(raw, "pc", host.pin, phone.id, cacheA, now = Instant.parse("2027-01-15T08:00:01.000Z"))
+        // 500 ms before end of acceptance window -> MUST still reject as replay!
+        assertThrows(RendezvousReplayException::class.java) {
+            Rendezvous.verifyAnnounce(raw, "pc", host.pin, phone.id, cacheA, now = Instant.parse("2027-01-15T08:02:00.400Z"))
+        }
+
+        // I1: Two overlapping cache instances over the same prefs reject A(n1) -> B(n2) -> A(n2).
+        val baseMs = 1_800_000_000_000L
+        assertTrue(cacheA.recordIfFresh("pc2", "n1", baseMs, baseMs + 60_000L))
+        assertTrue(cacheB.recordIfFresh("pc2", "n2", baseMs, baseMs + 60_000L))
+        assertFalse("Overlapping instance A must see n2 written by B", cacheA.recordIfFresh("pc2", "n2", baseMs, baseMs + 60_000L))
+
+        // I1: Capacity limit fails closed without evicting live unexpired nonces.
+        for (i in 0 until PrefsRendezvousReplayCache.MAX_NONCES_PER_HOST) {
+            assertTrue(cacheA.recordIfFresh("pc_cap", "nonce_$i", baseMs, baseMs + 60_000L))
+        }
+        assertThrows(RendezvousReplayCapacityException::class.java) {
+            cacheA.recordIfFresh("pc_cap", "nonce_overflow", baseMs, baseMs + 60_000L)
+        }
+        // Earliest live nonce was NOT evicted.
+        assertFalse(cacheA.recordIfFresh("pc_cap", "nonce_0", baseMs, baseMs + 60_000L))
+        // After expiry, pruning frees space and new nonces succeed.
+        assertTrue(cacheA.recordIfFresh("pc_cap", "nonce_after_expiry", baseMs + 60_000L, baseMs + 120_000L))
+
+        // forget() clears cleanly across instances.
+        cacheB.forget("pc2")
+        assertTrue(cacheA.recordIfFresh("pc2", "n1", baseMs, baseMs + 60_000L))
+    }
+
+    @Test fun loopbackSignalClientBypassesSystemProxyAndManifestConfigForbidsPublicCleartext() {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val previousSelector = ProxySelector.getDefault()
+        try {
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) =
+                    MockResponse.Builder().code(200).body("""{"messages":[]}""").build()
+            }
+            // Install a broken system proxy; loopback SignalMailboxClient MUST bypass it with Proxy.NO_PROXY.
+            ProxySelector.setDefault(object : ProxySelector() {
+                override fun select(uri: URI): List<Proxy> =
+                    listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 1)))
+                override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+            })
+            val key = ByteArray(32) { 5 }
+            val channel = Channels.window(key, "pc", "phone", 1_750_000_000L, RENDEZVOUS_EPOCH_SECONDS)[1].channelId
+            SignalMailboxClient("http://127.0.0.1:${server.port}").use { client ->
+                val result = client.poll(channel, key, after = 0L, waitSeconds = 0)
+                assertTrue(result.plaintexts.isEmpty())
+            }
+            val xml = java.io.File("src/main/res/xml/network_security_config.xml").readText()
+            assertTrue(xml.contains("""<base-config cleartextTrafficPermitted="false""""))
+            assertTrue(xml.contains("127.0.0.1"))
+            assertTrue(xml.contains("::1"))
+        } finally {
+            ProxySelector.setDefault(previousSelector)
+            server.close()
         }
     }
 

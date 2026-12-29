@@ -1,5 +1,6 @@
 package dev.pane.app.protocol
 
+import android.annotation.SuppressLint
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import com.google.gson.JsonArray
@@ -10,12 +11,14 @@ import dev.pane.app.security.DeviceIdentity
 import java.security.SecureRandom
 import java.time.Duration
 import java.time.Instant
+import java.util.WeakHashMap
 
 const val RENDEZVOUS_EPOCH_SECONDS = 300L
 const val RENDEZVOUS_KIND_QUERY = "endpoint_query"
 const val RENDEZVOUS_KIND_ANNOUNCE = "endpoint_announce"
 
 class RendezvousReplayException : IllegalStateException("Replayed rendezvous message")
+class RendezvousReplayCapacityException : IllegalStateException("Rendezvous replay cache full")
 
 data class RendezvousEndpoint(val address: String, val mode: String)
 
@@ -28,22 +31,37 @@ data class RendezvousMessage(
     val issuedAtUtc: String,
     val expiresAtUtc: String,
     val natType: String = "",
-    val endpoints: List<RendezvousEndpoint>? = null
+    val endpoints: List<RendezvousEndpoint>? = null,
+    val issuedAt: Instant = Instant.parse(issuedAtUtc),
+    val expiresAt: Instant = Instant.parse(expiresAtUtc)
 )
 
+internal fun Instant.toCeilingEpochMilli(): Long {
+    val base = toEpochMilli()
+    return if (nano % 1_000_000 != 0) Math.addExact(base, 1L) else base
+}
+
 interface RendezvousReplayCache {
-    /** Atomically records [nonce] for [hostId] until [expiresAtEpochSec]. Returns false if already seen. */
-    fun recordIfFresh(hostId: String, nonce: String, nowEpochSec: Long, expiresAtEpochSec: Long): Boolean
+    /**
+     * Atomically checks and durably records [nonce] for [hostId] until [expiresAtEpochMs] (exact ms ceiling).
+     * Returns false if [nonce] was already seen and unexpired; throws if live capacity is full or write fails.
+     */
+    fun recordIfFresh(hostId: String, nonce: String, nowEpochMs: Long, expiresAtEpochMs: Long): Boolean
     fun forget(hostId: String)
 }
 
-/** Persists per-host recent nonces with expiry pruning in SharedPreferences so replays fail across restarts. */
+/**
+ * Process-serialized, durable per-host replay ledger backed by SharedPreferences.
+ * Call off the main thread. Shares one lock per SharedPreferences instance so overlapping
+ * cache instances never accept a duplicate nonce, retains entries to exact ms ceiling,
+ * persists via synchronous commit() before acceptance, and fails closed at capacity.
+ */
 internal class PrefsRendezvousReplayCache(private val prefs: SharedPreferences) : RendezvousReplayCache {
-    private val cache = mutableMapOf<String, MutableMap<String, Long>>()
+    private val lock: Any = lockFor(prefs)
 
     private fun key(hostId: String) = "rendezvous_nonces_$hostId"
 
-    private fun loadLocked(hostId: String): MutableMap<String, Long> = cache.getOrPut(hostId) {
+    private fun loadLocked(hostId: String): MutableMap<String, Long> {
         val map = mutableMapOf<String, Long>()
         val raw = prefs.getString(key(hostId), null).orEmpty()
         if (raw.isNotEmpty()) {
@@ -51,56 +69,65 @@ internal class PrefsRendezvousReplayCache(private val prefs: SharedPreferences) 
                 val sep = line.indexOf('|')
                 if (sep <= 0) continue
                 val nonce = line.substring(0, sep)
-                val expiry = line.substring(sep + 1).toLongOrNull() ?: continue
-                map[nonce] = expiry
+                val expiryMs = line.substring(sep + 1).toLongOrNull() ?: continue
+                map[nonce] = expiryMs
             }
         }
-        map
+        return map
     }
 
-    @Synchronized override fun recordIfFresh(
+    override fun recordIfFresh(
         hostId: String,
         nonce: String,
-        nowEpochSec: Long,
-        expiresAtEpochSec: Long
-    ): Boolean {
+        nowEpochMs: Long,
+        expiresAtEpochMs: Long
+    ): Boolean = synchronized(lock) {
         val map = loadLocked(hostId)
         val beforeSize = map.size
-        map.entries.removeIf { it.value <= nowEpochSec }
+        // Prune only strictly expired entries (expiryMs <= nowMs where expiryMs is rounded UP to exact ms).
+        map.entries.removeIf { it.value <= nowEpochMs }
         if (nonce in map) {
             if (map.size != beforeSize) persistLocked(hostId, map)
-            return false
+            return@synchronized false
         }
-        map[nonce] = expiresAtEpochSec
-        if (map.size > MAX_NONCES_PER_HOST) {
-            val overflow = map.entries.sortedBy { it.value }.take(map.size - MAX_NONCES_PER_HOST)
-            overflow.forEach { map.remove(it.key) }
+        if (map.size >= MAX_NONCES_PER_HOST) {
+            if (map.size != beforeSize) persistLocked(hostId, map)
+            throw RendezvousReplayCapacityException()
         }
-        persistLocked(hostId, map)
-        return true
+        map[nonce] = expiresAtEpochMs
+        if (!persistLocked(hostId, map)) {
+            throw IllegalStateException("Failed to persist rendezvous replay nonce")
+        }
+        true
     }
 
-    @Synchronized override fun forget(hostId: String) {
-        cache.remove(hostId)
-        prefs.edit { remove(key(hostId)) }
+    override fun forget(hostId: String) {
+        synchronized(lock) {
+            prefs.edit(commit = true) { remove(key(hostId)) }
+        }
     }
 
-    private fun persistLocked(hostId: String, map: Map<String, Long>) {
-        prefs.edit {
-            if (map.isEmpty()) remove(key(hostId))
-            else putString(key(hostId), map.entries.joinToString("\n") { "${it.key}|${it.value}" })
-        }
+    @SuppressLint("ApplySharedPref", "UseKtx")
+    private fun persistLocked(hostId: String, map: Map<String, Long>): Boolean {
+        val editor = prefs.edit()
+        if (map.isEmpty()) editor.remove(key(hostId))
+        else editor.putString(key(hostId), map.entries.joinToString("\n") { "${it.key}|${it.value}" })
+        return editor.commit()
     }
 
     companion object {
-        private const val MAX_NONCES_PER_HOST = 256
+        const val MAX_NONCES_PER_HOST = 256
+        private val locks = WeakHashMap<SharedPreferences, Any>()
+        private fun lockFor(prefs: SharedPreferences): Any = synchronized(locks) {
+            locks.getOrPut(prefs) { Any() }
+        }
     }
 }
 
 object Rendezvous {
     private const val MAX_LIFETIME_SECONDS = 120L
     private const val DEFAULT_QUERY_TTL_SECONDS = 90L
-    private const val SKEW_SECONDS = 30L
+    internal const val SKEW_SECONDS = 30L
     private val validNatTypes = setOf("unknown", "cone", "symmetric", "ipv6_direct")
     private val validEndpointModes = setOf("ipv4_direct", "ipv6_direct", "overlay_direct")
     private val random = SecureRandom()
@@ -174,12 +201,31 @@ object Rendezvous {
         }
     }
 
+    /**
+     * Verifies structure, direction, host SPKI pin, Ed25519 signature, lifetime/skew, NAT type,
+     * and endpoints. When [replayCache] is provided, atomically records the nonce with exact
+     * millisecond retention until end of acceptance (expiresAt + 30s).
+     */
     fun verifyAnnounce(
         wire: ByteArray,
         expectedHostId: String,
         expectedHostPin: String,
         phoneId: String,
         replayCache: RendezvousReplayCache? = null,
+        now: Instant = Instant.now()
+    ): RendezvousMessage {
+        val msg = verifyAnnounceSignatureAndContent(wire, expectedHostId, expectedHostPin, phoneId, now)
+        if (replayCache != null) {
+            recordNonce(replayCache, msg, now)
+        }
+        return msg
+    }
+
+    internal fun verifyAnnounceSignatureAndContent(
+        wire: ByteArray,
+        expectedHostId: String,
+        expectedHostPin: String,
+        phoneId: String,
         now: Instant = Instant.now()
     ): RendezvousMessage {
         require(expectedHostId.matches(deviceIdFormat) && phoneId.matches(deviceIdFormat) && expectedHostId != phoneId)
@@ -239,16 +285,6 @@ object Rendezvous {
             RendezvousEndpoint(address, mode)
         }
 
-        if (replayCache != null) {
-            val fresh = replayCache.recordIfFresh(
-                hostId = expectedHostId,
-                nonce = nonce,
-                nowEpochSec = now.epochSecond,
-                expiresAtEpochSec = expires.plusSeconds(SKEW_SECONDS).epochSecond
-            )
-            if (!fresh) throw RendezvousReplayException()
-        }
-
         return RendezvousMessage(
             kind = RENDEZVOUS_KIND_ANNOUNCE,
             hostId = hostId,
@@ -258,7 +294,19 @@ object Rendezvous {
             issuedAtUtc = issuedStr,
             expiresAtUtc = expiresStr,
             natType = natType,
-            endpoints = endpoints
+            endpoints = endpoints,
+            issuedAt = issued,
+            expiresAt = expires
         )
+    }
+
+    internal fun recordNonce(replayCache: RendezvousReplayCache, msg: RendezvousMessage, now: Instant) {
+        val fresh = replayCache.recordIfFresh(
+            hostId = msg.hostId,
+            nonce = msg.nonce,
+            nowEpochMs = now.toEpochMilli(),
+            expiresAtEpochMs = msg.expiresAt.plusSeconds(SKEW_SECONDS).toCeilingEpochMilli()
+        )
+        if (!fresh) throw RendezvousReplayException()
     }
 }

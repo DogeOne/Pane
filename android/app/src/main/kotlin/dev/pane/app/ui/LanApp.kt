@@ -104,7 +104,7 @@ import java.util.Date
                 }
             }
             state.handoffHost?.let { id ->
-                if (vm.remoteAddresses(id).candidates.isNotEmpty()) {
+                if (vm.remoteAddresses(id).hasRemotePath) {
                     Button(vm::switchToRemote, enabled = !state.busy) { Text(stringResource(R.string.remote_switch)) }
                 }
             }
