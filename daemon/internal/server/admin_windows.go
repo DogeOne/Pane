@@ -31,7 +31,7 @@ func (s *Server) status(path any) (map[string]any, error) {
 	return map[string]any{
 		"hostDeviceId": s.db.LocalID(), "hostKeyFingerprint": s.db.Identity().Fingerprint(),
 		"pairPort": s.pairListener.Addr().(*net.TCPAddr).Port, "mtlsPort": s.businessListener.Addr().(*net.TCPAddr).Port,
-		"pairedDevices": len(devices), "activeShares": len(s.registry.Shares()), "mdns": s.mdns != nil,
+		"pairedDevices": len(devices), "activeShares": len(s.registry.Shares()), "mdns": s.mdns.Active(),
 		"netguard": path, "lifecycle": lifecycle.Probe(), "powerLeases": s.power.Active(),
 	}, nil
 }

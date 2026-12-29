@@ -39,6 +39,27 @@ func LANAddresses() []string {
 	return RankLAN(activeAdapters(false))
 }
 
+// LANAdapters retains interface identity for callers that must scope each
+// multicast membership and its advertised addresses to the same link.
+func LANAdapters() []LANAdapter {
+	return activeAdapters(false)
+}
+
+// MulticastAddresses excludes overlay ranges even on a hardware interface.
+func (a *LANAdapter) MulticastAddresses() []netip.Addr {
+	if !physicalLAN(&a.Row) || meshLabel(&a.Row) != "" {
+		return nil
+	}
+	var ips []netip.Addr
+	for _, ip := range a.Addresses {
+		ip = ip.Unmap()
+		if !meshIP(ip) && (ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+			ips = append(ips, ip)
+		}
+	}
+	return ips
+}
+
 func activeAdapters(forRemote bool) []LANAdapter {
 	const ipAdapterAddressTransient = 2
 	size := uint32(15000)

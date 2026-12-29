@@ -110,6 +110,9 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	name := className(cfg.DataDir)
 	mutex, e := acquireInstance(name)
 	if e == windows.ERROR_ALREADY_EXISTS {
+		if cfg.StartMinimized {
+			return nil
+		}
 		return activate(name)
 	}
 	if e != nil {

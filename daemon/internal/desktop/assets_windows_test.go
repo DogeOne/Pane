@@ -275,6 +275,8 @@ func TestNativeWebView(t *testing.T) {
 		t.Fatal("folder picker options")
 	}
 	cfg := loopback(t.TempDir())
+	runKey := new(fakeRunKey)
+	cfg.openRunKey = runKey.open
 	cfg.StartMinimized = true
 	cfg.orcaRunner = desktopOrca
 	seed := launch(t, cfg.DataDir)
@@ -290,8 +292,27 @@ func TestNativeWebView(t *testing.T) {
  const testTimer = setInterval(async () => {
    if (!document.querySelector('#ports').textContent.includes('/')) return;
    clearInterval(testTimer);
+   const find = selector => document.querySelector(selector);
+   const pause = () => new Promise(resolve => setTimeout(resolve, 100));
    document.querySelector('.langs button[lang="zh-CN"]').click();
    if (document.querySelector('#title').textContent !== '概览') return;
+   const toggle = find('#autostart');
+   if (toggle.disabled || toggle.checked || !toggle.getClientRects().length ||
+       find('.general h2').textContent !== '常规设置' ||
+       find('[data-t="autostart"]').textContent !== '随 Windows 登录静默托盘自启' ||
+       find('#autostartHelp').textContent !== '默认关闭；开启后开机直接后台常驻托盘，不弹出主窗口') return;
+   toggle.click();
+   while (toggle.disabled) await pause();
+   if (!toggle.checked) return;
+   find('.langs button[lang="en"]').click();
+   if (find('.general h2').textContent !== 'General' ||
+       find('[data-t="autostart"]').textContent !== 'Start minimized in tray on Windows sign-in' ||
+       find('#autostartHelp').textContent !== 'Off by default; runs quietly in the tray without opening a window' ||
+       !toggle.checked) return;
+   toggle.click();
+   while (toggle.disabled) await pause();
+   if (toggle.checked) return;
+   find('.langs button[lang="zh-CN"]').click();
    if (document.querySelector('#trashCount').textContent !== '0' || !document.querySelector('#trashBadge').hidden) return;
    const recycle = document.querySelector('#permissions input[name="recycle"]');
    if (recycle.disabled || recycle.checked || recycle.nextSibling.textContent !== '标记回收（桌面端复核）') return;
@@ -299,8 +320,6 @@ func TestNativeWebView(t *testing.T) {
    if (document.querySelector('#title').textContent !== '回收站') return;
    document.querySelector('.langs button[lang="en"]').click();
    if (document.querySelector('#title').textContent !== 'Trash' || recycle.nextSibling.textContent !== 'Tag for trash (PC review)') return;
-   const find = selector => document.querySelector(selector);
-   const pause = () => new Promise(resolve => setTimeout(resolve, 100));
    find('[data-tab="wan"]').click();
    while (find('#wanEnabled').disabled) await pause();
    if (find('#title').textContent !== 'Remote Access' || find('#wanEnabled').checked ||
@@ -377,6 +396,8 @@ func TestNativeWebView(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, cfg) }()
 	var scanned bool
+	visible := user32.NewProc("IsWindowVisible")
+	foreground := user32.NewProc("GetForegroundWindow")
 	for {
 		select {
 		case err := <-done:
@@ -384,12 +405,21 @@ func TestNativeWebView(t *testing.T) {
 			if !scanned || ctx.Err() == context.DeadlineExceeded {
 				t.Fatal("missing WebView2 round trip")
 			}
+			if runKey.creates != 1 || runKey.writes != 1 || runKey.deletes != 1 || runKey.value != "" {
+				t.Fatal("expected one explicit opt-in and opt-out")
+			}
 			// The browser process releases its profile after the controller closes.
 			time.Sleep(time.Second)
 			return
 		case <-time.After(5 * time.Millisecond):
 			windowMap.Range(func(_, value any) bool {
 				w := value.(*window)
+				shown, _, _ := visible.Call(w.hwnd)
+				active, _, _ := foreground.Call()
+				if shown != 0 || active == w.hwnd {
+					t.Error("minimized WebView shown or activated")
+					cancel()
+				}
 				state := w.c.PairingState().State
 				if state == "waiting_scan" {
 					scanned = true

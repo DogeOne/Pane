@@ -35,7 +35,8 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer, start f
 	f.StringVar(&cfg.PairAddr, "pair-addr", ":44772", "pairing IP:port")
 	f.BoolVar(&cfg.DisableMDNS, "disable-mdns", false, "disable local multicast announcements")
 	f.StringVar(&cfg.FFmpegDir, "ffmpeg-dir", "", "directory containing ffmpeg.exe and ffprobe.exe")
-	f.BoolVar(&cfg.StartMinimized, "start-minimized", false, "start in the notification area")
+	f.BoolVar(&cfg.StartMinimized, "minimized", false, "start in the notification area without opening a window")
+	f.BoolVar(&cfg.StartMinimized, "start-minimized", false, "alias for --minimized")
 	printVersion := f.Bool("version", false, "print the version and exit")
 	f.Usage = func() {}
 	err := f.Parse(args)
@@ -58,7 +59,11 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer, start f
 		cfg.DataDir = admin.DefaultDir()
 	}
 	if err := start(ctx, cfg); err != nil {
-		desktop.ShowError(err)
+		if cfg.StartMinimized {
+			fmt.Fprintln(diagnostics, "Pane could not start.")
+		} else {
+			desktop.ShowError(err)
+		}
 		return 1
 	}
 	return 0

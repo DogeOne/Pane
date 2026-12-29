@@ -32,6 +32,7 @@ type request struct {
 	ID          uint32             `json:"id"`
 	Method      string             `json:"method"`
 	Chinese     bool               `json:"chinese"`
+	Enabled     *bool              `json:"enabled"`
 	Hint        string             `json:"hint"`
 	Digest      string             `json:"digest"`
 	Target      string             `json:"target"`
@@ -73,6 +74,11 @@ func (c *Controller) handle(r request) (any, error) {
 		return c.DecideAgent(r.Target, strings.TrimPrefix(r.Method, "agents."))
 	case "status":
 		return c.Status()
+	case "setAutostart":
+		if r.Enabled == nil {
+			return nil, errAdmin
+		}
+		return c.SetAutostart(*r.Enabled)
 	case "wan.status":
 		return c.WANStatus()
 	case "wan.update":
