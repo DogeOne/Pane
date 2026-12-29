@@ -190,9 +190,13 @@ public static class PaneReleaseResources {
 
 function Test-WindowsBinary([string]$Exe, [string]$Name, [string]$Description, [string]$Original, [bool]$Gui) {
     if ($Gui) {
-        $bytes = [IO.File]::ReadAllBytes($Exe)
-        $pe = [BitConverter]::ToInt32($bytes, 0x3C)
-        if ([BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) { throw "Expected Windows GUI subsystem 2 in $Exe" }
+        $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Exe))
+        try {
+            $reader.BaseStream.Position = 0x3C
+            $pe = $reader.ReadInt32()
+            $reader.BaseStream.Position = $pe + 24 + 68
+            if ($reader.ReadUInt16() -ne 2) { throw "Expected Windows GUI subsystem 2 in $Exe" }
+        } finally { $reader.Dispose() }
     }
     [PaneReleaseResources]::Check($Exe)
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe)
@@ -208,22 +212,62 @@ function Test-WindowsBinary([string]$Exe, [string]$Name, [string]$Description, [
     Write-Host "PASS $identity PE resources, --version and --help"
 }
 
-function Test-SetupPayload {
+function Test-SetupPayload([string]$Exe, [string]$Bundle) {
     # TestReleaseInstall uses t.TempDir, a memory registry and a fake stopper.
     $saved = @{}
-    foreach ($key in 'TEMP','TMP','GOTMPDIR','PANE_TEST_SETUP','PANE_TEST_IDENTITY') {
+    foreach ($key in 'TEMP','TMP','GOTMPDIR','PANE_TEST_SETUP','PANE_TEST_IDENTITY','PANE_TEST_BUNDLE') {
         $saved[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
     }
     try {
         $env:TEMP = $env:TMP = $env:GOTMPDIR = $stage
-        $env:PANE_TEST_SETUP = "$stage\$setupName"
+        $env:PANE_TEST_SETUP = $Exe
+        $env:PANE_TEST_BUNDLE = $Bundle
         $env:PANE_TEST_IDENTITY = "pane-desktop $Version ($shortSha)"
         $log = Invoke-Checked "$go\go.exe" @('test','-mod=readonly','-count=1','-v','-run','^TestReleaseInstall$','./cmd/pane-setup')
         if (!($log -cmatch '^--- PASS: TestReleaseInstall ')) { throw 'Missing isolated setup test' }
-        Write-Host "PASS isolated silent installation and $env:PANE_TEST_IDENTITY"
+        Write-Host "PASS isolated $Bundle silent installation, lean uninstaller and $env:PANE_TEST_IDENTITY"
     } finally {
         foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') }
     }
+}
+
+function New-SetupInstaller([string]$Exe, [string]$Payload, [string]$Bundle) {
+    $output = [IO.File]::Open($Exe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    try {
+        foreach ($path in "$stage\pane-setup.exe",$Payload) {
+            $inputFile = [IO.File]::OpenRead($path)
+            try { $inputFile.CopyTo($output) } finally { $inputFile.Dispose() }
+        }
+    } finally { $output.Dispose() }
+    Test-WindowsBinary $Exe 'pane-setup' 'Pane Setup' 'Pane-Setup.exe' $true
+    Test-SetupPayload $Exe $Bundle
+}
+
+function Build-Installers {
+    Copy-Item -LiteralPath "$root\README.md","$root\README_EN.md","$root\docs\p6\SIGNALING-SELF-HOST.md" -Destination $windows
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($windows, "$stage\$zipName")
+    New-SetupInstaller "$stage\$setupName" "$stage\$zipName" 'slim'
+
+    # Give the ZIP entries explicit forward slashes on Windows PowerShell 5.1.
+    $fullZip = "$stage\full-payload.zip"
+    $archive = [IO.Compression.ZipFile]::Open($fullZip, [IO.Compression.ZipArchiveMode]::Create)
+    $bundle = 'full'
+    try {
+        foreach ($file in Get-ChildItem -LiteralPath $windows -File) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $file.Name) | Out-Null
+        }
+        foreach ($tool in 'ffmpeg.exe','ffprobe.exe') {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, "$media\$tool", "ffmpeg/bin/$tool") | Out-Null
+        }
+        $license = Join-Path (Split-Path -Parent $media) 'LICENSE'
+        if (Test-Path -LiteralPath $license -PathType Leaf) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $license, 'ffmpeg/LICENSE') | Out-Null
+            $bundle = 'full-license'
+        }
+    } finally { $archive.Dispose() }
+    New-SetupInstaller "$stage\$fullSetupName" $fullZip $bundle
 }
 
 function Build-Binaries {
@@ -252,22 +296,11 @@ function Build-Binaries {
             $ld = $flags
             $gui = $name -in 'pane-desktop','pane-setup'
             if ($gui) { $ld += ' -H=windowsgui' }
-            $argsForBuild = $buildArgs
-            if ($name -eq 'pane-setup') {
-                Copy-Item -LiteralPath "$root\README.md","$root\README_ZH.md","$root\docs\p6\SIGNALING-SELF-HOST.md" -Destination $windows
-                Add-Type -AssemblyName System.IO.Compression.FileSystem
-                [IO.Compression.ZipFile]::CreateFromDirectory($windows, "$stage\$zipName")
-                # Go resolves go:embed via the overlay. Nothing is ever written
-                # to cmd/pane-setup/payload.zip, even if compilation fails.
-                $overlay = @{ Replace = @{ "$root\daemon\cmd\pane-setup\payload.zip" = "$stage\$zipName" } }
-                [IO.File]::WriteAllText("$stage\overlay.json", ($overlay | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-                $argsForBuild += @('-tags','pane_release_setup',"-overlay=$stage\overlay.json")
-                $exe = "$stage\$setupName"
-            }
-            Invoke-Checked "$go\go.exe" ($argsForBuild + @("-ldflags=$ld",'-o',$exe,"./cmd/$name"))
+            if ($name -eq 'pane-setup') { $exe = "$stage\pane-setup.exe" }
+            Invoke-Checked "$go\go.exe" ($buildArgs + @("-ldflags=$ld",'-o',$exe,"./cmd/$name"))
             Test-WindowsBinary $exe $name $description $original $gui
         }
-        Test-SetupPayload
+        Build-Installers
         $env:GOOS = 'linux'
         Invoke-Checked "$go\go.exe" ($buildArgs + @("-ldflags=$flags",'-o',"$stage\$linuxName",'./cmd/pane-signal'))
     } finally {
@@ -331,6 +364,7 @@ foreach ($name in $signingVars + @('PATH','GOFLAGS','GOOS','GOARCH','CGO_ENABLED
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('pane-' + [Guid]::NewGuid().ToString('N'))
 $windows = "$stage\windows"
 $setupName = "Pane-Setup-v$Version-windows-amd64.exe"
+$fullSetupName = "Pane-Setup-v$Version-windows-amd64-full.exe"
 $zipName = "pane-windows-amd64-v$Version.zip"
 $linuxName = "pane-signal-linux-amd64-v$Version"
 New-Item -ItemType Directory -Path $stage | Out-Null
@@ -364,7 +398,7 @@ try {
     $apkName = "pane-v$Version-release$suffix.apk"
     Copy-Item -LiteralPath "$root\android\app\build\outputs\apk\release\app-release$suffix.apk" -Destination "$stage\$apkName"
     Test-ReleaseApk "$stage\$apkName" $signed
-    $artifacts = @($setupName,$zipName,$linuxName,$apkName)
+    $artifacts = @($fullSetupName,$setupName,$zipName,$apkName,$linuxName)
     Write-Checksums $artifacts
 
     [IO.Directory]::CreateDirectory($OutputDir) | Out-Null

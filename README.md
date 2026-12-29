@@ -1,11 +1,11 @@
 <p align="center">
-  <strong>English</strong> · <a href="README_ZH.md">简体中文</a> · <a href="docs/README.md">Docs</a> · <a href="https://github.com/DogeOne/Pane/releases">Download</a>
+  <strong>简体中文</strong> · <a href="README_EN.md">English</a> · <a href="docs/README.md">文档索引</a> · <a href="https://github.com/DogeOne/Pane/releases">下载发布包</a>
 </p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-en-dark.svg">
-    <img src="docs/assets/readme/hero-en-light.svg" alt="Pane · Watch films from a Windows PC on an Android phone over the local network" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-zh-dark.svg">
+    <img src="docs/assets/readme/hero-zh-light.svg" alt="Pane · 在同一局域网里用安卓手机看 Windows 电脑上的电影" width="100%">
   </picture>
 </p>
 
@@ -17,147 +17,151 @@
   <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
 </p>
 
-**Pane v1.1.0** lets you browse Windows shares, open documents, stream media and optionally control your Windows desktop from an Android phone. Pair once on your LAN. Files stay on the PC until you choose to transfer them.
+**Pane v1.1.0** 让你在安卓手机上浏览 Windows 共享目录、阅读文档、播放影音，并可按需低延迟远程控制本机桌面。在局域网内配对一次，即可直接访问电脑上的文件，无需先把整份文件传到手机。
 
-- **Explorer on Android.** Browse in Windows natural order, search, pin favorites and rename or move folders atomically. Multi-color file icons distinguish formats, including app icons extracted from compiled APKs. Long-press a breadcrumb to see the full path. Soft trash hides items until you restore them or confirm recycling on the PC.
-- **Open without a separate download.** Read TXT and Markdown (including GBK), PDF, DOCX and XLSX. Stream APKs into Android’s package installer, listen to original audio or queue background transfers with selective retries.
-- **Video.** Seek with a two-level adaptive filmstrip centered on the current frame. Long titles scroll in a marquee. Switch audio tracks, select WebVTT captions or use PGS subtitle burn-in.
-- **Stay connected.** Windows shares mDNS port 5353 with other responders and refreshes advertisements after DHCP changes. Android automatically recovers stale IPs via mDNS, lets you edit LAN settings on each computer card and reconnects when you return from the background. Windows tray autostart (`--minimized`) is off by default.
-- **Away from home.** Opt in to direct WAN over public IPv6, public IPv4 with DDNS, or a Tailscale/WireGuard overlay. LAN and direct WAN can coexist with proxies and VPNs when a physical route is available. Pairing stays LAN-only and both paths use pinned TLS 1.3 mutual authentication.
-- **Changing addresses.** The optional [self-hosted `pane-signal` mailbox](docs/p6/SIGNALING-SELF-HOST.md) enables A1 encrypted dynamic rendezvous. This zero-knowledge relay holds short-lived ciphertext and can see connection metadata. Files and media travel directly between paired devices.
-- **Native remote desktop (opt-in).** Enable remote control on the PC (strictly off by default, with separate input/clipboard toggles and one-click emergency stop in the desktop app, tray and `panectl remote-control`). Windows captures physical monitors via DXGI `ddagrab` (automatic `gdigrab` fallback) and streams low-latency H.264 (`h264_nvenc` / `libx264`) over pinned TLS 1.3 mTLS; Android decodes with hardware `MediaCodec` behind strong biometric confirmation, with Touch and Trackpad modes, pinch-to-zoom, sticky hotkeys, monitor/quality switching and two-way clipboard sync. The Moonlight shortcut for Sunshine hosts stays available right alongside it.
-- **Optional controls.** App Lock and Screenshot protection are separate Android settings, both off by default.
+- **手机上的资源管理器。** 按 Windows 自然顺序浏览，支持搜索、收藏、文件夹原子重命名与移动。多色图标区分文件类型，还能从已编译的 APK 中提取应用图标。长按面包屑弹出完整路径。移入软回收站后可恢复，只有在电脑上确认才会移入系统回收站。
+- **零下载直开。** 支持 TXT、Markdown（MD，含 GBK 编码）、PDF、DOCX 和 XLSX。可将 APK 流式送入安卓安装器，在线播放原始音频，也可在后台传输队列中单独重试失败任务。
+- **视频播放。** 两级自适应胶片条始终将当前帧居中，长标题以跑马灯滚动显示。支持切换多音轨、WebVTT 软字幕和 PGS 字幕烧录。
+- **自动恢复连接。** Windows 可与其他 mDNS 服务共用 5353 端口，DHCP 地址变化后自动刷新广播。安卓端通过 mDNS 自动修复失效的 IP，可在每张电脑卡片上编辑局域网地址，从后台返回时自动重连。Windows 登录后自动启动至托盘（`--minimized`）默认关闭。
+- **外网直连。** 可按需启用公网 IPv6、公网 IPv4 与 DDNS，或 Tailscale / WireGuard 私有组网。有可用物理直连路径时，局域网和公网直连均可与代理、VPN 共存。配对仅限局域网，两种连接均使用固定公钥的 TLS 1.3 双向认证。
+- **动态地址。** 可选的 [自托管 `pane-signal` 零知识信令服务](docs/p6/SIGNALING-SELF-HOST.md)通过 A1 加密动态会合，让已配对设备在公网地址变化后重新找到对方。服务端仅短暂保留密文，可见连接元数据。文件与音视频仍由两端直传。
+- **原生低延迟远程桌面（默认关闭）。** 在电脑端手动开启后（含独立的键鼠/剪贴板细粒度开关，以及桌面端、托盘和 `panectl remote-control` 一键急停），Windows 通过 DXGI `ddagrab`（自动回退 `gdigrab`）与 `h264_nvenc` / `libx264` 经双向 TLS 1.3 直推低延迟 H.264 画面；安卓端经强生物识别验证后以 `MediaCodec` 硬件解码，支持直点 / 触控板双模式、双指缩放平移、粘滞快捷键条、多显示器与画质切换及双向剪贴板同步，同时保留 Moonlight / Sunshine 快捷入口。
+- **独立安全选项。** 安卓端的应用锁（App Lock）和截屏保护可分别开启，默认均关闭。
 
-## Quick start
+## 快速开始
 
-### Download
+### 下载安装
 
-Choose your files on [GitHub Releases](https://github.com/DogeOne/Pane/releases).
+在 [GitHub Releases](https://github.com/DogeOne/Pane/releases) 选择所需文件。
 
-- **Windows installer** · Run `Pane-Setup-v1.1.0-windows-amd64.exe` for one-click setup with the Pane icon, optional desktop and Start Menu shortcuts, and removal from Windows Settings.
-- **Windows portable** · Extract `pane-windows-amd64-v1.1.0.zip` and open `Pane.exe`.
-- **Android** · Install `pane-v1.1.0-release.apk` on your phone.
-- **Linux relay** · Use `pane-signal-linux-amd64-v1.1.0` only if you [host signaling yourself](docs/p6/SIGNALING-SELF-HOST.md).
+- **Windows 完整版（推荐首次安装）** · 运行 `Pane-Setup-v1.1.0-windows-amd64-full.exe` 离线安装，已内置 FFmpeg 和 FFprobe。
+- **Windows 精简版** · 运行 `Pane-Setup-v1.1.0-windows-amd64.exe`，下载体积更小。如果缺少 FFmpeg，可勾选通过 winget 联网自动安装。
+- **Windows 便携版** · 解压 `pane-windows-amd64-v1.1.0.zip`，双击 `Pane.exe`。
+- **安卓客户端** · 在手机上安装 `pane-v1.1.0-release.apk`。
+- **Linux 信令服务** · 仅[自托管信令](docs/p6/SIGNALING-SELF-HOST.md)时需要 `pane-signal-linux-amd64-v1.1.0`。
 
-For media playback, run `winget install Gyan.FFmpeg` or put `ffmpeg.exe` and `ffprobe.exe` in `ffmpeg\bin` under the Pane folder. If you downloaded the apps, skip to step 2.
+两种安装版都可创建桌面和开始菜单快捷方式，支持升级和从 Windows 设置卸载。精简版或便携版用户如需视频转码与远程桌面，也可运行 `winget install Gyan.FFmpeg`，或将 `ffmpeg.exe` 和 `ffprobe.exe` 放入 Pane 目录下的 `ffmpeg\bin`。已下载安装的用户可直接跳到第 2 步。
 
-**1 · Build from source (optional)**
+静默安装默认跳过 winget。传入 `--install-ffmpeg` 可启用自动安装，传入 `--no-ffmpeg` 可明确跳过 winget。完整版始终包含这两个工具。
 
-Run Windows PowerShell 5.1 from the repository root. The reference setup uses Go 1.27.5, FFmpeg and FFprobe 9.1, JDK 17 and Android SDK 37 (Build Tools 36.0.0). For a first checkout, run the development checks with network access to populate the dependency caches.
+**1 · 从源码构建（可选）**
+
+在仓库根目录打开 Windows PowerShell 5.1。参考环境为 Go 1.27.5、FFmpeg 与 FFprobe 9.1、JDK 17 和 Android SDK 37（Build Tools 36.0.0）。首次构建请联网运行开发验证，缓存依赖。
 
 ```powershell
-# Development verification and debug builds
+# 开发验证与调试包
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 
-# Offline v1.1.0 release with a reusable local signing key
+# 离线打包 v1.1.0，生成或复用本地签名密钥
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
-The development script writes the Windows tools and `pane-debug.apk` to `build/`. The release script runs Go vet and tests, Android unit tests and lint, then packages the Windows installer, four versioned Windows programs, the Linux amd64 relay and an R8-minified APK. Find these outputs in `build/release/` or set `-OutputDir`.
+开发验证会在 `build/` 下生成 Windows 程序和 `pane-debug.apk`。发布脚本先执行 Go vet、Go 测试、Android 单元测试和 lint，再打包两种 Windows 安装程序、四个带版本信息的 Windows 程序、Linux amd64 信令服务和经 R8 精简的 APK。产物默认位于 `build/release/`，可用 `-OutputDir` 指定其他目录。
 
-| Release file | Use |
+| 发布文件 | 使用方式 |
 | --- | --- |
-| `Pane-Setup-v1.1.0-windows-amd64.exe` | Install for the current user with optional shortcuts, updates and uninstall. |
-| `pane-windows-amd64-v1.1.0.zip` | Extract to a permanent folder. Run `Pane.exe` there, or use the CLI. |
-| `pane-v1.1.0-release.apk` | Install on Android. Updates require the same signing key. |
-| `pane-signal-linux-amd64-v1.1.0` | Optional Linux relay. Follow the [self-hosting guide](docs/p6/SIGNALING-SELF-HOST.md). |
-| `SHA256SUMS.txt` | Check each file with `Get-FileHash`. The manifest includes sizes, tool versions and the Git commit. |
+| `Pane-Setup-v1.1.0-windows-amd64-full.exe` | 离线完整版，内置 FFmpeg 和 FFprobe，推荐首次安装。 |
+| `Pane-Setup-v1.1.0-windows-amd64.exe` | 精简版，可选通过 winget 自动安装 FFmpeg。 |
+| `pane-windows-amd64-v1.1.0.zip` | 解压到固定目录，运行 `Pane.exe` 或命令行工具。 |
+| `pane-v1.1.0-release.apk` | 安装到安卓手机。后续覆盖升级需使用同一签名密钥。 |
+| `pane-signal-linux-amd64-v1.1.0` | 可选的 Linux 信令服务，详见[自托管指南](docs/p6/SIGNALING-SELF-HOST.md)。 |
+| `SHA256SUMS.txt` | 用 `Get-FileHash` 逐项核对。清单还记录文件大小、工具版本和 Git 提交。 |
 
-**Signing.** The release builder prefers the complete set of `PANE_KEYSTORE_PATH`, `PANE_KEYSTORE_PASSWORD`, `PANE_KEY_ALIAS` and `PANE_KEY_PASSWORD`. Alternatively, set `storeFile`, `storePassword`, `keyAlias` and `keyPassword` in the ignored `android/keystore.properties`. Relative paths start at `android/`. Incomplete credentials fail the build.
+**发布签名。** 优先使用整组环境变量 `PANE_KEYSTORE_PATH`、`PANE_KEYSTORE_PASSWORD`、`PANE_KEY_ALIAS` 和 `PANE_KEY_PASSWORD`。也可在 Git 忽略的 `android/keystore.properties` 中设置 `storeFile`、`storePassword`、`keyAlias` 和 `keyPassword`。相对路径以 `android/` 为起点，配置不完整时构建会报错。
 
-Without either source, `-GenerateLocalKeystore` creates or reuses a PKCS12 key and plaintext password file in `build/release-signing/`. Back up both privately before cleaning `build/`. Never distribute them. Omitting the flag with no credentials yields `pane-v1.1.0-release-unsigned.apk`, which requires signing before installation.
+两种配置都没有时，`-GenerateLocalKeystore` 会在 `build/release-signing/` 生成或复用 PKCS12 密钥及明文密码文件。清理 `build/` 前请妥善备份两者，切勿随发布包分发。无签名配置且省略此参数时生成 `pane-v1.1.0-release-unsigned.apk`，需要签名后才能安装。
 
-The release builder accepts `PANE_GO_BIN`, `PANE_FFMPEG_BIN`, `JAVA_HOME` and `ANDROID_HOME` or `ANDROID_SDK_ROOT`. It also searches `PATH` and the reference tool locations. Use `-SkipTests` only after verification. The examples below use the development output paths. For a release, substitute your extracted Windows folder.
+发布脚本支持 `PANE_GO_BIN`、`PANE_FFMPEG_BIN`、`JAVA_HOME` 和 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`，也会查找 `PATH` 和参考环境的工具目录。仅在完成验证后使用 `-SkipTests`。下文示例采用开发构建路径，使用发布包时请换成解压目录。
 
-**2 · Option A: Double-click the Windows desktop app (recommended)**
+**2 · 方式 A：直接双击启动 Windows 桌面端（推荐）**
 
-Connect both devices to the same private LAN. You do not need to disable Clash / browser system proxies on Windows, nor everyday phone VPNs or Android Private DNS.
+让电脑和手机接入同一私有局域网，无需关闭电脑的 Clash / 浏览器系统代理或手机的日常代理与私人 DNS。
 
-1. Open Pane from Start or run the portable `Pane.exe`. For a development build, run `.\build\pane-desktop.exe`.
-2. In the bilingual desktop panel, click **Add share** to pick a folder with the native Windows dialog and select its permissions (for video playback, grant browse, stat and preview).
-3. Click **Generate pairing QR** (automatically filters out virtual/VPN adapters and embeds the physical LAN IP). On Android, open Pane → **Pair a computer** → **Scan QR code** → **Verify invitation**.
-4. Compare **all six digits** on both screens and click **Approve** on the PC only when they match. Closing the window minimizes Pane to the system tray without interrupting playback.
+1. 从开始菜单启动 Pane，或双击便携版的 `Pane.exe`。开发构建请运行 `.\build\pane-desktop.exe`。
+2. 在桌面窗口（自带中/英文切换）点击**「添加共享」**，用原生文件夹选择器选定视频目录并勾选权限（仅看片建议只勾浏览、信息、预览）。
+3. 点击**「生成配对二维码」**（自动排除虚拟/VPN 网卡并填入本机物理局域网 IP），手机打开 Pane（自动简体中文）→ **配对电脑** → **扫描二维码** → **验证邀请**。
+4. 逐位核对两端显示的 **6 位核对码**，完全一致后在电脑桌面弹窗点击**「确认配对」**。关闭主窗会最小化到系统托盘不断播，右键托盘可随时打开面板或彻底退出。
 
-**3 · Option B: Headless CLI (optional)**
+**3 · 方式 B：命令行启动与管理（可选）**
 
-If you prefer terminals, open two PowerShell windows under the same Windows account at the repository root:
+如果偏好纯命令行，可在仓库根目录分两个同用户 PowerShell 窗口运行：
 
 ```powershell
-# Window 1: start the daemon
+# 窗口 1：启动服务端
 .\build\paned.exe --ffmpeg-dir 'D:\Agent\Tools\ffmpeg\bin'
 
-# Window 2: share a folder and create a pairing invite (replace folder and IP)
+# 窗口 2：添加共享目录并发起配对（把示例目录与 IP 换成你自己的）
 .\build\panectl.exe share add movies 'D:\Movies' --browse --stat --preview
 .\build\panectl.exe pair --ttl 5m --lan-hint 192.168.1.10:44772
 ```
 
-Android also supports mDNS discovery (**Find computers**) and manual numeric IP entry (default ports: pairing `44772`, business `44771`). [Connection guide](android/README.md)
+手机端也可在**「查找电脑」**中通过 mDNS 自动发现，或在**「配对 IP 和端口」**手动填入电脑的局域网 IP（默认配对端口 `44772`，业务端口 `44771`）。[连接说明](android/README.md)
 
 > [!IMPORTANT]
-> **Security boundaries and proxy coexistence**<br>
-> Windows browser proxies / Clash (including TUN mode with LAN direct) and Android VPNs / Private DNS can remain enabled: Android binds LAN sockets directly to the physical Wi-Fi/Ethernet `Network`, while Windows verifies hardware interface status, on-link subnet routing, kernel Winsock 4-tuples, and pinned TLS 1.3 mTLS. On the LAN, traffic routed into a virtual/VPN interface, off-subnet hop or captive portal still fails closed.<br>
-> Discovery grants no access; keep invitations private and revoke devices anytime from Pane Desktop or `panectl revoke DEVICE_ID`. On Android 17 (API 37), general discovery and manual IP require `ACCESS_LOCAL_NETWORK`, while the system picker grants access only to the selected service.
+> **安全边界与代理共存**<br>
+> 电脑端可正常保持 Clash（系统代理或开启局域网直连的 TUN）运行，手机端也可保持日常代理与系统默认「私人 DNS」开启：手机端将局域网 Socket 直接绑定到物理 Wi-Fi/以太网网卡，电脑端继续核验物理硬件网卡、同网段直连路由、内核 Winsock 四元组以及双向 TLS 1.3 公钥指纹。局域网模式下若流量落入虚拟/VPN 网卡、跨网段或强制门户，仍会自动暂停保护。<br>
+> 局域网内默认不信任发现广播，请妥善保管配对邀请；可随时在桌面端或 `panectl revoke DEVICE_ID` 立即撤权。Android 17（API 37）上常规发现和手动 IP 需要 `ACCESS_LOCAL_NETWORK`，系统选择器只授权所选服务。
 
 > [!WARNING]
-> Overlapping shares use the strictest permissions. Moving an item to Trash from Android only writes a soft-trash tag without touching the file on disk; physical removal into the Windows Recycle Bin happens only after local confirmation in Pane (Trash tab) or `panectl trash`, with no permanent-delete fallback. Legacy `files/recycle` remains `recycle_unavailable`.
+> 共享目录重叠时按最严格的权限处理。手机端「移入回收站」只给目标打逻辑标签、不动原盘物理文件，需在电脑桌面端 Pane 的「回收站」页面或 `panectl trash` 确认后才移入 Windows 系统回收站（永不退回永久删除）。原协议 `files/recycle` 保持 `recycle_unavailable`。
 
 <br>
 
-<h3 align="center">Two screens, one six-digit code</h3>
+<h3 align="center">两块屏幕，同一个核对码</h3>
 
-<p align="center">Scan a single-use invite, compare both codes and confirm on the PC. Each pairing has its own secret, protected by Windows DPAPI and Android Keystore.</p>
+<p align="center">扫码读取一次性邀请，在两端核对六位数，再由电脑确认。每台设备有独立的配对密钥，两端分别用 DPAPI 和 Android Keystore 保护。</p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/f-security-en-dark.svg">
-    <img src="docs/assets/readme/f-security-en-light.svg" alt="Example SAS 530 003, pinned mTLS and the four access checks" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/f-security-zh-dark.svg">
+    <img src="docs/assets/readme/f-security-zh-light.svg" alt="示例核对码 530 003、双向 TLS 与四项访问约束" width="100%">
   </picture>
 </p>
 
 <br>
 
-<h3 align="center">Seek on the original timeline</h3>
+<h3 align="center">换画质，进度跟着走</h3>
 
-<p align="center">Media3 reads the bytes it needs, including the end of the file. The app and system controls use the same position, even when the PC starts a new transcode.</p>
+<p align="center">Media3 按需读取原片，索引在文件末尾也能单独取回。应用与系统播控共用原片时间轴，切换画质时从刚才的位置重新开始转码。</p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/f-playback-en-dark.svg">
-    <img src="docs/assets/readme/f-playback-en-light.svg" alt="Byte ranges, sequential fMP4 and ready-only HLS at the same source position" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/f-playback-zh-dark.svg">
+    <img src="docs/assets/readme/f-playback-zh-light.svg" alt="原画区间读取、顺序 fMP4 和只列就绪片段的 HLS 共用原片进度" width="100%">
   </picture>
 </p>
 
 <br>
 
-<h3 align="center">Keep the movie on the PC</h3>
+<h3 align="center">影片留在电脑上</h3>
 
-<p align="center">Find the PC by mDNS or enter its LAN address. The PC checks the share and streams directly to Pane over authenticated HTTP/2. The router can stay offline.</p>
+<p align="center">用 mDNS 找电脑，也可以手动填局域网地址。电脑核验共享权限后，通过双向认证的 HTTP/2 直接向手机发送数据。路由器可以断开外网。</p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/f-architecture-en-dark.svg">
-    <img src="docs/assets/readme/f-architecture-en-light.svg" alt="paned pairs on TCP 44772 and serves Pane on TCP 44771 by default" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/f-architecture-zh-dark.svg">
+    <img src="docs/assets/readme/f-architecture-zh-light.svg" alt="paned 与 Pane 默认通过 TCP 44772 配对、44771 访问业务接口" width="100%">
   </picture>
 </p>
 
-## Command reference
+## 常用入口
 
-Use `.\build\` for the packaged programs. Run the last command from `daemon/` with Go on PATH and `CGO_ENABLED=0`.
+打包后的程序从 `.\build\` 运行。最后一条命令在 `daemon/` 下执行，需将 Go 加入当前终端的 PATH，并设置 `CGO_ENABLED=0`。
 
-| Command | Purpose |
+| 命令 | 用途 |
 | --- | --- |
-| `pane-desktop` | Lightweight Windows tray + Edge WebView2 desktop console with native folder picker (coexists with `panectl`). |
-| `paned` | Run the headless daemon in the signed-in Windows session. Stop with Ctrl+C. |
-| `panectl` | Use `status`, `share list`, `pair`, `devices`, `revoke DEVICE_ID`, `wan` and `remote-control` locally. |
-| `scripts/verify-all.ps1` | Audit, test, build, verify the APK and write `build/SHA256SUMS.txt`. |
-| `scripts/build-android.ps1` | Run Android unit tests and assemble debug by default. Accepts Gradle task names. |
-| `scripts/check-env.ps1 -Json` | Inspect tool versions and availability without changing system settings. |
-| `pane-signal` | Optional encrypted signaling mailbox. All four programs accept `--version` and `--help`. |
-| `go run ./cmd/pane-bench -duration 5s` | Compare synthetic HTTP/2 and Pion DataChannel traffic on loopback. |
+| `pane-desktop` | 轻量 Windows 桌面端（系统托盘 + Edge WebView2 图形控制台 + 原生文件夹选择器），零黑框，支持与 `panectl` 共存。 |
+| `paned` | 纯命令行服务端，在当前登录用户的会话中启动服务，按 Ctrl+C 停止。 |
+| `panectl` | 本机管理。用 `status` 看状态、`share list` 看共享、`pair` 配对、`devices` 查设备、`revoke DEVICE_ID` 撤权、`wan` 配外网、`remote-control` 管远程桌面。 |
+| `scripts/verify-all.ps1` | 检查环境与协议，测试并打包两端，核验 APK，生成 `build/SHA256SUMS.txt`。 |
+| `scripts/build-android.ps1` | 默认跑单元测试并构建调试包，可追加 Gradle 任务名。 |
+| `scripts/check-env.ps1 -Json` | 输出脱敏的工具版本与可用性，不修改系统配置。 |
+| `pane-signal` | 可选加密信令服务。四个程序均支持 `--version` 和 `--help`。 |
+| `go run ./cmd/pane-bench -duration 5s` | 用本机回环模拟并发流量，对比 HTTP/2 与 Pion DataChannel。 |
 
-## Documentation
+## 文档导航
 
-| Topic | Guides |
+| 主题 | 指南 |
 | --- | --- |
-| Start here | [Index](docs/README.md) · [Windows](daemon/README.md) · [Android](android/README.md) |
-| Protocol | [Wire rules and schemas](shared/protocol/README.md) · [Go ↔ Kotlin vectors](shared/vectors/v1-interop.json) |
+| 上手 | [文档索引](docs/README.md) · [Windows 服务端](daemon/README.md) · [Android 客户端](android/README.md) |
+| 协议 | [传输规则与六份 Schema](shared/protocol/README.md) · [Go ↔ Kotlin 共用向量](shared/vectors/v1-interop.json) |

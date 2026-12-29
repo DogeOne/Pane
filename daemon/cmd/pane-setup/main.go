@@ -37,10 +37,12 @@ func runAs(self string, args []string, out, diag io.Writer, execute func(string,
 	dir := fs.String("dir", "", "installation folder")
 	noLinks := fs.Bool("no-shortcuts", false, "skip Desktop and Start Menu shortcuts")
 	noLaunch := fs.Bool("no-launch", false, "do not start Pane after installation")
+	installFFmpeg := fs.Bool("install-ffmpeg", false, "use winget if FFmpeg is missing (off by default in silent mode)")
+	noFFmpeg := fs.Bool("no-ffmpeg", false, "skip optional winget installation")
 	removeData := fs.Bool("remove-data", false, "also remove pairings and settings on uninstall")
 	isolated := fs.Bool("isolated", false, "verify extraction into a new temporary folder without shell, process or registry changes")
 	fs.Usage = func() {
-		fmt.Fprintln(out, "Usage: Pane-Setup [--install | --uninstall] [options]")
+		fmt.Fprintln(out, "Usage: Pane-Setup [--install | --uninstall] [--install-ffmpeg | --no-ffmpeg] [options]")
 		fs.SetOutput(out)
 		fs.PrintDefaults()
 	}
@@ -57,6 +59,10 @@ func runAs(self string, args []string, out, diag io.Writer, execute func(string,
 		fmt.Fprintln(diag, "--install and --uninstall cannot be combined")
 		return 2
 	}
+	if *installFFmpeg && *noFFmpeg {
+		fmt.Fprintln(diag, "--install-ffmpeg and --no-ffmpeg cannot be combined")
+		return 2
+	}
 	explicitDir := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "dir" {
@@ -69,6 +75,7 @@ func runAs(self string, args []string, out, diag io.Writer, execute func(string,
 	}
 
 	o := options{dir: *dir, uninstall: *remove, removeData: *removeData, desktop: !*noLinks, menu: !*noLinks, launch: !*noLaunch}
+	o.installFFmpeg, o.noFFmpeg = *installFFmpeg, *noFFmpeg
 	if !*install && strings.EqualFold(filepath.Base(self), uninstaller) {
 		o.uninstall = true
 		if o.dir == "" {
@@ -79,14 +86,18 @@ func runAs(self string, args []string, out, diag io.Writer, execute func(string,
 		fmt.Fprintln(diag, "--remove-data requires --uninstall or Pane-Uninstall.exe")
 		return 2
 	}
+	if o.uninstall && (*installFFmpeg || *noFFmpeg) {
+		fmt.Fprintln(diag, "--install-ffmpeg and --no-ffmpeg require installation")
+		return 2
+	}
 	if *showVersion {
 		fmt.Fprintln(out, version.Format("pane-setup"))
 		return 0
 	}
 	var err error
 	if *isolated {
-		if !*install || !*silent || !*noLinks || !*noLaunch || !inside(filepath.Clean(os.TempDir()), o.dir) {
-			fmt.Fprintln(diag, "isolated installs require a new temp folder, --install --silent --no-shortcuts --no-launch")
+		if !*install || !*silent || !*noLinks || !*noLaunch || *installFFmpeg || !inside(filepath.Clean(os.TempDir()), o.dir) {
+			fmt.Fprintln(diag, "isolated installs require a new temp folder, --install --silent --no-shortcuts --no-launch and no --install-ffmpeg")
 			return 2
 		}
 		if _, err = os.Lstat(o.dir); !os.IsNotExist(err) {
@@ -94,7 +105,7 @@ func runAs(self string, args []string, out, diag io.Writer, execute func(string,
 			return 2
 		}
 		s := setup{self: self, reg: &memoryRegistry{}, stop: func(string) error { return nil }}
-		err = s.apply(o)
+		err = s.run(o, true)
 	} else {
 		err = execute(self, o, *silent)
 	}
@@ -116,11 +127,7 @@ func runUserSetup(self string, o options, silent bool) error {
 	// Defer the short-lived helper until after the completion dialog.
 	var pending string
 	s.cleanup = func(dir string) error { pending = dir; return nil }
-	if silent {
-		err = s.apply(o)
-	} else {
-		err = inSTA(func() error { return s.dialog(o) })
-	}
+	err = s.run(o, silent)
 	if err == nil && pending != "" {
 		return cleanupOnExit(pending)
 	}
@@ -128,7 +135,7 @@ func runUserSetup(self string, o options, silent bool) error {
 }
 
 func userSetup(self string, o *options, silent bool) (setup, error) {
-	s := setup{self: self, reg: currentUser{}, stop: stopDesktop}
+	s := setup{self: self, reg: currentUser{}, stop: stopDesktop, searchPath: refreshedPath, installFFmpeg: runWinget}
 	if o.dir == "" {
 		// Prefer the registered folder for an in-place upgrade.
 		previous, err := s.reg.location()
