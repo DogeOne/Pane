@@ -121,9 +121,14 @@
     <label class="row setting-toggle"><span data-t="wanEnable"></span><input type="checkbox" role="switch" id="wanEnabled" disabled></label>
     <p data-t="wanSecurity"></p>
     <label class="row setting-toggle"><span data-t="wanMesh"></span><input type="checkbox" role="switch" id="wanOverlay" disabled></label>
-    <form class="row inputs" id="wanForm">
+    <form class="inputs" id="wanForm">
       <label><span data-t="wanCustom"></span><input id="wanEndpoint" class="mono" maxlength="259" placeholder="home.example.com:44771" spellcheck="false" autocomplete="off" disabled></label>
-      <button class="primary" id="wanSave" data-t="save" disabled></button>
+      <label><span data-t="wanSignal"></span><input id="wanSignalURL" class="mono" maxlength="512" spellcheck="false" autocomplete="off" disabled></label>
+      <label><span data-t="wanSTUN"></span><input id="wanSTUN" class="mono" maxlength="1100" placeholder="stun.example.com:3478" spellcheck="false" autocomplete="off" disabled></label>
+      <div class="row wan-firewall">
+        <span id="wanSignalStatus" class="badge off" role="status"></span>
+        <button class="primary" id="wanSave" data-t="save" disabled></button>
+      </div>
     </form>
     <p id="wanError" role="alert"></p>
   </article>

@@ -37,6 +37,8 @@ type SelectedPair struct {
 
 func candidate(s string) bool { return s == "host" || s == "srflx" || s == "prflx" }
 
+func (p SelectedPair) Direct() bool { return candidate(p.LocalType) && candidate(p.RemoteType) }
+
 type Connection struct {
 	Kind                string        `json:"kind"`
 	State               string        `json:"state"`
@@ -209,7 +211,7 @@ func evaluate(p Path, o Observation) Connection {
 			return c
 		}
 	case IPv4, IPv6:
-		if (p.State == IPv4) != target.Is4() || !p.PairVerified || !candidate(p.Pair.LocalType) || !candidate(p.Pair.RemoteType) {
+		if (p.State == IPv4) != target.Is4() || !p.PairVerified || !p.Pair.Direct() {
 			return c
 		}
 		c.SelectedPair = &p.Pair

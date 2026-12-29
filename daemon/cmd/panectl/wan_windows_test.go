@@ -26,12 +26,26 @@ func TestWANCommands(t *testing.T) {
 			t.Fatal(err)
 		}
 		var status admin.WANStatus
-		if err := json.Unmarshal(out.Bytes(), &status); err != nil || status.Settings != want || status.Port == 0 || status.Firewall.Port != status.Port {
+		if err := json.Unmarshal(out.Bytes(), &status); err != nil || !status.Settings.Equal(want) || status.Port == 0 || status.Firewall.Port != status.Port {
 			t.Fatal(flags, out.String(), err)
 		}
 	}
 	var w store.WANSettings
 	command(w, "status")
+	args[2] = "remote"
+	w.SignalURL = "https://relay.example"
+	w.STUNServers = []string{"stun:one.example:3478", "two.example:3478", "three.example:3478"}
+	command(w, "--signal-url", w.SignalURL, "--stun", w.STUNServers[0], "--stun", "two.example:3478,three.example:3478")
+	for _, flags := range [][]string{{"set", "--signal-url", "http://relay.example"}, {"--stun", "turn:abc:123"}, {"--signal-url", w.SignalURL, "--clear-signal-url"}} {
+		if err := run(t.Context(), append(args, flags...), nil, io.Discard); err == nil {
+			t.Fatal("accepted", flags)
+		}
+	}
+	command(w, "status")
+	w.SignalURL = ""
+	w.STUNServers = nil
+	command(w, "set", "--clear-signal-url", "--stun=")
+	args[2] = "wan"
 	w.Enabled, w.AllowOverlay, w.CustomEndpoint = true, true, "home.example.com:443"
 	command(w, "enable", "--overlay", "--endpoint", w.CustomEndpoint)
 	w.AllowOverlay = false

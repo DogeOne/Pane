@@ -62,8 +62,8 @@ func answer(id uint32, value any, err error) reply {
 	return reply{ID: id, Value: value}
 }
 
-// Explicit allowlist. Never forward arbitrary admin calls, accept a host
-// URL, or insert a result into executable script.
+// Explicit allowlist. The optional signal origin is a WAN setting only.
+// It never selects the admin host or a WebView navigation target.
 func (c *Controller) handle(r request) (any, error) {
 	switch r.Method {
 	case "status":
@@ -78,6 +78,9 @@ func (c *Controller) handle(r request) (any, error) {
 	case "wan.update":
 		if r.WAN == nil {
 			return nil, errAdmin
+		}
+		if len(r.WAN.STUNServers) > 4 || len(r.WAN.SignalURL) > 512 {
+			return nil, errSignalSettings
 		}
 		return c.UpdateWAN(*r.WAN)
 	case "shares":

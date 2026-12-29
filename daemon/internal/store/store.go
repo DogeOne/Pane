@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS wan_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL,
     allow_overlay INTEGER NOT NULL, custom_endpoint TEXT NOT NULL, updated_at TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS wan_signaling (
+    id INTEGER PRIMARY KEY CHECK (id = 1), signal_url TEXT NOT NULL, stun_servers TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS shares (
     share_id TEXT PRIMARY KEY, config BLOB NOT NULL, approval TEXT NOT NULL
 ) STRICT;

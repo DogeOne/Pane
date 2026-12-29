@@ -16,24 +16,28 @@ import (
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/netguard"
 	"pane/daemon/internal/remotedesktop"
+	"pane/daemon/internal/signalrelay"
 	"pane/daemon/internal/store"
 	"pane/daemon/internal/transport/mtls"
 )
 
 func TestWANDiagnostics(t *testing.T) {
+	relay := httptest.NewServer(signalrelay.New(signalrelay.Config{}))
+	defer relay.Close()
 	x := setupPhone(t, false)
+	defer x.s.Close()
 	status, err := x.a.WANStatus(t.Context())
 	must(t, err)
 	port := x.s.businessListener.Addr().(*net.TCPAddr).AddrPort().Port()
-	if status.Settings != (store.WANSettings{}) || status.Port != port || len(status.Endpoints) != 0 || status.Firewall.Port != port {
+	if !status.Settings.Equal(store.WANSettings{}) || status.Port != port || len(status.Endpoints) != 0 || status.Firewall.Port != port {
 		t.Fatal("default settings", status)
 	}
-	w := store.WANSettings{AllowOverlay: true, CustomEndpoint: "home.example.net:443"}
+	w := store.WANSettings{AllowOverlay: true, CustomEndpoint: "home.example.net:443", SignalURL: relay.URL, STUNServers: []string{localSTUN(t), localSTUN(t)}}
 	for _, enabled := range []bool{false, true, false} {
 		w.Enabled = enabled
 		status, err := x.a.UpdateWAN(t.Context(), w)
 		must(t, err)
-		if status.Settings != w || status.Port != port || status.Firewall.SuggestedCommand == "" {
+		if !status.Settings.Equal(w) || status.Port != port || status.Firewall.SuggestedCommand == "" {
 			t.Fatal(status)
 		}
 		b, _ := x.p.do("GET", "/v1/diagnostics", nil, nil, 200)
@@ -49,14 +53,31 @@ func TestWANDiagnostics(t *testing.T) {
 			t.Fatalf("diagnostic shape: %s", b)
 		}
 		if enabled {
-			if r.WANSettings != w || len(r.Endpoints) != 1 || r.Endpoints[0] != (netguard.RemoteEndpoint{Address: w.CustomEndpoint, Mode: netguard.IPv4, Port: port, Label: "Custom"}) {
+			if !r.WANSettings.Equal(w) || len(r.Endpoints) != 1 || r.Endpoints[0] != (netguard.RemoteEndpoint{Address: w.CustomEndpoint, Mode: netguard.IPv4, Port: port, Label: "Custom"}) {
 				t.Fatal("custom endpoint missing", r)
 			}
-		} else if r.WANSettings != (store.WANSettings{}) || len(r.Endpoints) != 0 || bytes.Contains(b, []byte(w.CustomEndpoint)) {
+			deadline := time.Now().Add(5 * time.Second)
+			for !r.SignalConnected || r.NATType != "cone" {
+				if time.Now().After(deadline) {
+					t.Fatal("signaling or NAT diagnostic missing", r)
+				}
+				time.Sleep(20 * time.Millisecond)
+				b, _ = x.p.do("GET", "/v1/diagnostics", nil, nil, 200)
+				must(t, json.Unmarshal(b, &diag))
+				r = diag.RemoteAccess
+			}
+			x.s.wanMu.Lock()
+			announcement := x.s.signals.snapshot()
+			x.s.wanMu.Unlock()
+			want := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.44"), port)
+			if len(announcement.Endpoints) != 2 || announcement.Endpoints[0].Address != want.String() {
+				t.Fatal(announcement)
+			}
+		} else if !r.WANSettings.Equal(store.WANSettings{}) || r.SignalConnected || r.NATType != "unknown" || bytes.Contains(b, []byte("signalUrl")) || bytes.Contains(b, []byte("stunServers")) || len(r.Endpoints) != 0 || bytes.Contains(b, []byte(w.CustomEndpoint)) {
 			t.Fatal("disabled diagnostics exposed addresses", r)
 		}
 	}
-	if _, err = x.a.UpdateWAN(t.Context(), store.WANSettings{Enabled: true, CustomEndpoint: "bad url"}); err == nil || x.s.wanSettings() != w {
+	if _, err = x.a.UpdateWAN(t.Context(), store.WANSettings{Enabled: true, CustomEndpoint: "bad url"}); err == nil || !x.s.wanSettings().Equal(w) {
 		t.Fatal("invalid update changed policy")
 	}
 	x.p.do("POST", "/wan/update", nil, nil, 404)
@@ -74,7 +95,7 @@ func TestWANOverlayDiagnostics(t *testing.T) {
 			must(t, err)
 			local, err := x.a.WANStatus(t.Context())
 			must(t, err)
-			if saved != w || status.Settings != w || local.Settings != w {
+			if !saved.Equal(w) || !status.Settings.Equal(w) || !local.Settings.Equal(w) {
 				t.Fatal("overlay gate changed saved settings", saved, status.Settings, local.Settings)
 			}
 			b, _ := x.p.do("GET", "/v1/diagnostics", nil, nil, 200)

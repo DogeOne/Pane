@@ -93,7 +93,8 @@ dd { font-weight:550; margin:0; text-align:right; font-size:13px; white-space:pr
 .setting-toggle input:checked { background:#00806b }
 .setting-toggle input:checked::before { transform:translateX(16px) }
 .setting-toggle:has(:disabled) { opacity:.6; cursor:default }
-#wanForm { margin-top:18px }
+#wanForm { display:grid; gap:12px; margin-top:18px }
+#wanForm input { width:100% }
 #wanError,#autostartError { color:var(--red) }
 #wanEndpoints { display:flex; flex-wrap:wrap; gap:8px; margin:13px 0 6px }
 #wanEndpoints .row { padding:5px 7px 5px 12px; border-radius:10px; background:var(--bg); min-width:0 }
