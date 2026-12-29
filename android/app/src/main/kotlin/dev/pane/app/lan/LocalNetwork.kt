@@ -38,6 +38,17 @@ data class Endpoint(val address: InetAddress, val port: Int) {
     }
 }
 
+/** Only user-entered business addresses may omit the port. Pairing and wire hints stay strict. */
+internal fun parseLanAddress(text: String): Endpoint? {
+    val input = text.trim()
+    val authority = when {
+        ':' !in input || input.endsWith(']') -> "$input:44771"
+        !input.startsWith('[') && input.count { it == ':' } > 1 -> "[$input]:44771"
+        else -> input
+    }
+    return runCatching { Endpoint.parse(authority) }.getOrNull()
+}
+
 // Tailscale reserves fd7a:115c:a1e0::/48 inside the otherwise LAN-eligible ULA range.
 private val tailscalePrefix = byteArrayOf(0xfd.toByte(), 0x7a, 0x11, 0x5c, 0xa1.toByte(), 0xe0.toByte())
 

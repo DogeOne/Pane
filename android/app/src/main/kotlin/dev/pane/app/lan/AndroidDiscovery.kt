@@ -10,6 +10,7 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
 import java.io.Closeable
 import java.net.InetAddress
 
@@ -35,6 +36,7 @@ class AndroidDiscovery(
     private val main = ContextCompat.getMainExecutor(context)
     private var stopRegistration: (() -> Unit)? = null
     private var stopWatch: (() -> Unit)? = null
+    private val ignoredManualHosts = mutableSetOf<String>()
     @Volatile private var generation = 0L
     private val observer = permission.observe {
         if (permission.state != LanPermission.SYSTEM_PICKER_GRANTED &&
@@ -53,12 +55,43 @@ class AndroidDiscovery(
         }
     }
 
-    @Suppress("DEPRECATION")
-    @SuppressLint("MissingPermission")
     fun discover() {
         stop()
         if (permission.grant() == null) return failed()
+        startDiscovery(found, matches = { it.id !in ignoredManualHosts })
+    }
+
+    /** An address saved during a manual scan supersedes that scan's pending resolutions for this PC. */
+    internal fun ignoreUntilNextScan(id: String) {
+        if (stopRegistration != null) ignoredManualHosts.add(id)
+    }
+
+    /** A scoped scan never selects a PC or publishes unverified hints to the manual list. */
+    internal suspend fun find(matches: (DiscoveryHint) -> Boolean): DiscoveryHint? {
+        if (permission.grant() == null) return null
+        stop()
         val ticket = generation
+        val result = CompletableDeferred<DiscoveryHint?>()
+        try {
+            startDiscovery({ result.complete(it) }, matches, onStop = { result.complete(null) })
+            return result.await()
+        } finally {
+            // A new manual scan or picker may have replaced this registration.
+            if (generation == ticket) stop()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    private fun startDiscovery(
+        onHint: (DiscoveryHint) -> Unit, matches: (DiscoveryHint) -> Boolean = { true }, onStop: (() -> Unit)? = null
+    ) {
+        val ticket = generation
+        fun scanFailed(revoke: Boolean = false) {
+            endRegistration(revoke)
+            if (onStop == null) failed()
+        }
+        val resolving = mutableSetOf<NsdManager.ResolveListener>()
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(type: String) = Unit
             override fun onDiscoveryStopped(type: String) = Unit
@@ -67,8 +100,8 @@ class AndroidDiscovery(
             override fun onStartDiscoveryFailed(type: String, code: Int) {
                 main.execute {
                     if (generation != ticket) return@execute
-                    if (code == NsdManager.FAILURE_PERMISSION_DENIED) failure(revoke = true)
-                    else failure()
+                    if (code == NsdManager.FAILURE_PERMISSION_DENIED) scanFailed(revoke = true)
+                    else scanFailed()
                 }
             }
 
@@ -76,27 +109,38 @@ class AndroidDiscovery(
                 main.execute {
                     if (generation != ticket || permission.grant() == null) return@execute
                     try {
-                        manager.resolveService(info, object : NsdManager.ResolveListener {
+                        val resolver = object : NsdManager.ResolveListener {
                             override fun onResolveFailed(service: NsdServiceInfo, code: Int) {
-                                if (code == NsdManager.FAILURE_PERMISSION_DENIED) main.execute {
-                                    if (ticket == generation) failure(revoke = true)
+                                main.execute {
+                                    resolving.remove(this)
+                                    if (ticket == generation && code == NsdManager.FAILURE_PERMISSION_DENIED)
+                                        scanFailed(revoke = true)
                                 }
                             }
                             override fun onServiceResolved(service: NsdServiceInfo) {
                                 main.execute {
-                                    if (generation == ticket && permission.grant() != null) service.hint()?.let(found)
+                                    resolving.remove(this)
+                                    if (generation == ticket && permission.grant() != null)
+                                        service.hint(matches = matches)?.let(onHint)
                                 }
                             }
-                        })
-                    } catch (_: SecurityException) { permission.revoked() }
-                    catch (_: RuntimeException) { failure() }
+                        }
+                        resolving.add(resolver)
+                        manager.resolveService(info, resolver)
+                    } catch (_: SecurityException) { scanFailed(revoke = true) }
+                    catch (_: RuntimeException) { scanFailed() }
                 }
             }
         }
-        stopRegistration = { manager.stopServiceDiscovery(listener) }
+        stopRegistration = {
+            runCatching { manager.stopServiceDiscovery(listener) }
+            if (Build.VERSION.SDK_INT >= 34) resolving.forEach { runCatching { manager.stopServiceResolution(it) } }
+            resolving.clear()
+            onStop?.invoke()
+        }
         try { manager.discoverServices(PANE_NSD, NsdManager.PROTOCOL_DNS_SD, listener) }
-        catch (_: SecurityException) { permission.revoked() }
-        catch (_: RuntimeException) { failure() }
+        catch (_: SecurityException) { scanFailed(revoke = true) }
+        catch (_: RuntimeException) { scanFailed() }
     }
 
     private fun failure(revoke: Boolean = false) {
@@ -105,11 +149,13 @@ class AndroidDiscovery(
     }
 
     @Suppress("DEPRECATION")
-    private fun NsdServiceInfo.hint(selected: InetAddress? = null): DiscoveryHint? {
+    private fun NsdServiceInfo.hint(
+        selected: InetAddress? = null, matches: (DiscoveryHint) -> Boolean = { true }
+    ): DiscoveryHint? {
         val addresses = if (Build.VERSION.SDK_INT >= 34) hostAddresses else listOfNotNull(host)
         return addresses.firstNotNullOfOrNull {
             if (selected != null && it != selected) return@firstNotNullOfOrNull null
-            runCatching { DiscoveryHint.parse(serviceType, it, port, attributes) }.getOrNull()
+            runCatching { DiscoveryHint.parse(serviceType, it, port, attributes) }.getOrNull()?.takeIf(matches)
         }
     }
 
@@ -199,6 +245,7 @@ class AndroidDiscovery(
 
     private fun endRegistration(revoke: Boolean = false) {
         generation++
+        ignoredManualHosts.clear()
         val unregister = stopRegistration
         val unwatch = stopWatch
         stopRegistration = null

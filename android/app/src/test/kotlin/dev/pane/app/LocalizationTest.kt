@@ -124,6 +124,20 @@ class LocalizationTest {
         assertEquals("Overlay Direct", localized(Locale.US).getString(DirectPathState.VERIFIED_OVERLAY.diagnosticRes))
     }
 
+    @Test fun lanRecoveryAndAddressEditingUseTheActiveLanguage() {
+        val en = localized(Locale.US)
+        assertEquals("Edit LAN address", en.getString(R.string.edit_lan_address))
+        assertEquals("Save & Connect", en.getString(R.string.save_and_connect))
+        for (tag in listOf("zh", "zh-CN")) {
+            val zh = localized(Locale.forLanguageTag(tag))
+            assertEquals("修改局域网地址", zh.getString(R.string.edit_lan_address))
+            assertEquals("保存并连接", zh.getString(R.string.save_and_connect))
+            assertEquals("仅保存", zh.getString(R.string.save_only))
+            assertTrue(zh.getString(R.string.lan_address_hint).contains("192.168.8.103:44771"))
+            assertTrue(zh.getString(R.string.locating_computer).contains("局域网"))
+        }
+    }
+
     @Test fun browserViewerAndPlayerUseTranslatedLabelsAndArguments() {
         val zh = localized(Locale.SIMPLIFIED_CHINESE)
         val en = localized(Locale.US)

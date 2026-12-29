@@ -3,6 +3,8 @@ package dev.pane.app
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkCapabilities.*
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.Looper
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -33,23 +35,60 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/** Drive the platform callbacks while exercising AndroidDiscovery and the real pinned client. */
+@Implements(NsdManager::class)
+internal class DiscoveryShadow {
+    var listener: NsdManager.DiscoveryListener? = null
+    var starts = 0
+    var pending: NsdManager.ResolveListener? = null
+    var delayResolution = false
+
+    @Implementation fun discoverServices(type: String, protocol: Int, callback: NsdManager.DiscoveryListener) {
+        assertEquals(PANE_NSD, type)
+        assertEquals(NsdManager.PROTOCOL_DNS_SD, protocol)
+        assertNull(listener)
+        starts++
+        listener = callback
+    }
+
+    @Implementation fun stopServiceDiscovery(callback: NsdManager.DiscoveryListener) {
+        assertSame(listener, callback)
+        listener = null
+    }
+
+    @Implementation fun resolveService(info: NsdServiceInfo, callback: NsdManager.ResolveListener) {
+        if (delayResolution) pending = callback else callback.onServiceResolved(info)
+    }
+
+    @Implementation fun stopServiceResolution(callback: NsdManager.ResolveListener) {
+        assertSame(pending, callback)
+        pending = null
+    }
+}
+
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], shadows = [ServerSocketShadow::class])
+@Config(sdk = [35], shadows = [ServerSocketShadow::class, DiscoveryShadow::class])
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class WanPathTest {
     private val app = RuntimeEnvironment.getApplication()
     private val main get() = shadowOf(Looper.getMainLooper())
     private val denied = LocalNetworkPermissionController(37) { false }.apply { refresh() }
     private val prefs = app.getSharedPreferences("browser", 0)
+    private val nsd get() = Shadow.extract<DiscoveryShadow>(app.getSystemService(NsdManager::class.java))
+    private val fresh = "192.168.8.103:44771"
 
     @Test fun activeCellularAndOverlayIgnoreSignalTicksAndSynchronouslyRevokeOnPortal() {
         val manager = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
@@ -161,9 +200,9 @@ class WanPathTest {
         assertTrue(order(false).isEmpty())
     }
 
-    private fun await(done: () -> Boolean) {
+    private fun await(advanceTime: Boolean = true, done: () -> Boolean) {
         repeat(1200) {
-            main.idleFor(Duration.ofMillis(50))
+            if (advanceTime) main.idleFor(Duration.ofMillis(50)) else main.idle()
             if (done()) return
             Thread.sleep(8)
         }
@@ -178,10 +217,11 @@ class WanPathTest {
         val repo = PaneRepository(db, testProtector())
         val store = ViewModelStore()
         val attempts = mutableListOf<String>()
-        val lan = "192.168.1.4:44771"
+        val lan = "192.168.8.106:44771"
         val ddns get() = "home.example.com:${server.port}"
         var network = NetworkAvailability(true, true, true, 1L)
         var lanReachable = true
+        var timedOut: String? = null
         lateinit var lanGuard: DirectPathGuard
         lateinit var vm: LanViewModel
         lateinit var report: (DirectPathState) -> Unit
@@ -228,6 +268,7 @@ class WanPathTest {
                         monitored(guard)
                     }) { endpoint, callback ->
                         attempts.add(endpoint.authority())
+                        if (endpoint.authority() == timedOut) throw SocketTimeoutException()
                         report = callback
                         lanGuard = loopbackGuard(server.port)
                         if (!lanReachable) lanGuard.changed { Evidence() }
@@ -243,6 +284,31 @@ class WanPathTest {
         fun connect() {
             vm.connect(pc, "")
             await { !vm.state.busy }
+        }
+
+        fun startRediscovery() {
+            val previous = nsd.starts
+            vm.connect(pc, "")
+            // Allow the live Room check to finish without consuming the discovery timeout.
+            await(advanceTime = false) { nsd.starts > previous }
+        }
+
+        fun announce(address: String = fresh, id: String = pc.id, prefix: String = host.pin.take(16),
+                     extra: String? = null): NsdServiceInfo {
+            val peer = Endpoint.parse(address)
+            val info = NsdServiceInfo().apply {
+                serviceType = PANE_NSD
+                hostAddresses = listOfNotNull(peer.address, extra?.let { Endpoint.parse(it).address })
+                port = peer.port
+                setAttribute("v", "1")
+                setAttribute("id", id)
+                setAttribute("fp", prefix)
+                setAttribute("pair", "44772")
+                setAttribute("mtls", port.toString())
+            }
+            checkNotNull(nsd.listener).onServiceFound(info)
+            main.idle()
+            return info
         }
 
         fun connectWithPicker(auto: Boolean) {
@@ -272,6 +338,303 @@ class WanPathTest {
             store.clear()
             server.close()
             db.close()
+        }
+    }
+
+    @Test fun staleLanRetriesOnlyFreshMatchingHintsWithPinnedMutualTlsAndRemembersTheNewAddress() = Fixture().use {
+        with(it) {
+            launch(LocalNetworkPermissionController(37) { true })
+            timedOut = lan
+            startRediscovery()
+            assertEquals(R.string.locating_computer, vm.state.message?.id)
+            announce(lan)
+            announce(id = "other")
+            announce(prefix = host.pin.take(15) + if (host.pin[15] == '0') "1" else "0")
+            assertEquals(listOf(lan), attempts)
+            assertTrue(vm.discovered.isEmpty())
+            announce()
+            // No timer advance between discovery and starting verification of the new address.
+            await(advanceTime = false) { attempts.size == 2 }
+            assertEquals(listOf(lan, fresh), attempts)
+            assertNull(nsd.listener)
+            assertEquals(lan, vm.lanAddress(pc.id))
+            await { !vm.state.busy }
+            assertEquals(LAN, vm.state.pathMode)
+            assertTrue(vm.state.available)
+            assertNull(vm.state.message)
+            val handshake = checkNotNull(server.takeRequest(1, TimeUnit.SECONDS)?.handshake)
+            assertEquals(TlsVersion.TLS_1_3, handshake.tlsVersion)
+            assertEquals(repo.identity.pin, handshake.peerCertificates.single().publicKey.encoded.sha256().hex())
+            assertEquals(fresh, repo.hosts().single().lanHint)
+            assertEquals(fresh, vm.lanAddress(pc.id))
+            launch()
+            assertEquals(fresh, vm.lanAddress(pc.id))
+        }
+    }
+
+    @Test fun staleManualDiscoveryCannotOverrideTheFreshAddressOnTheNextConnect() = Fixture().use {
+        with(it) {
+            launch()
+            vm.discovery.discover()
+            announce(lan)
+            assertEquals(lan, vm.discovered.single().business.authority())
+            timedOut = lan
+            startRediscovery()
+            announce(lan, extra = fresh)
+            await { !vm.state.busy }
+            assertTrue(vm.state.available)
+            connect()
+            assertEquals(listOf(lan, fresh, fresh), attempts)
+            assertNull(nsd.listener)
+        }
+    }
+
+    @Test fun lateManualResolutionCannotOverrideAnEditButOtherHostsAndNewScansStillWork() = Fixture().use {
+        with(it) {
+            launch()
+            vm.discovery.discover()
+            nsd.delayResolution = true
+            val old = announce(lan)
+            val late = checkNotNull(nsd.pending)
+            vm.saveLanAddress(pc.id, fresh)
+            await { !vm.state.busy }
+            assertEquals(fresh, vm.lanAddress(pc.id))
+            nsd.delayResolution = false
+            late.onServiceResolved(old)
+            main.idle()
+            announce(id = "other")
+            assertEquals("other", vm.discovered.single().id)
+            timedOut = lan
+            connect()
+            assertEquals(listOf(fresh), attempts)
+            assertTrue(vm.state.available)
+            assertEquals(1, nsd.starts)
+            vm.back()
+            vm.discovery.discover()
+            announce(lan)
+            assertEquals(lan, vm.discovered.single { it.id == pc.id }.business.authority())
+        }
+    }
+
+    @Test fun evenAMatchingHintMustPassTheFullPinBeforeReplacingTheSavedAddress() = Fixture().use {
+        with(it) {
+            launch()
+            vm.saveRemote(pc.id, ddns)
+            timedOut = lan
+            server.useHttps(serverTls(DeviceIdentity.generate(), repo.identity))
+            startRediscovery()
+            announce()
+            await { !vm.state.busy }
+            assertEquals(listOf(lan, fresh), attempts)
+            assertEquals(R.string.host_key_changed, vm.state.message?.id)
+            assertEquals(0, server.requestCount)
+            assertEquals(lan, vm.lanAddress(pc.id))
+            assertEquals(lan, repo.hosts().single().lanHint)
+            assertNull(nsd.listener)
+        }
+    }
+
+    @Test fun silentScanTimesOutBeforeSyncedWanAndCanOnlyRetryLanOnce() = Fixture().use {
+        with(it) {
+            launch()
+            connect() // Sync the remote address over mTLS.
+            timedOut = lan
+            mode = "ipv4_direct"
+            startRediscovery()
+            main.idleFor(Duration.ofMillis(2499))
+            assertNotNull(nsd.listener)
+            assertEquals(listOf(lan, lan), attempts)
+            main.idleFor(Duration.ofMillis(1))
+            assertNull(nsd.listener)
+            await(advanceTime = false) { attempts.size == 3 }
+            assertEquals(listOf(lan, lan, ddns), attempts)
+            await { !vm.state.busy }
+            assertEquals(WAN_IPV4, vm.state.pathMode)
+            assertEquals(lan, vm.lanAddress(pc.id))
+            startRediscovery()
+            timedOut = fresh
+            announce()
+            await { !vm.state.busy }
+            assertEquals(listOf(lan, fresh, ddns), attempts.takeLast(3))
+            assertEquals(WAN_IPV4, vm.state.pathMode)
+            assertEquals(lan, vm.lanAddress(pc.id))
+            assertEquals(2, nsd.starts)
+            assertNull(nsd.listener)
+        }
+    }
+
+    @Test fun discoveryStopsOnBackReplacementAndTimeoutAndIgnoresLateResolutions() = Fixture().use {
+        with(it) {
+            launch()
+            timedOut = lan
+            nsd.delayResolution = true
+            startRediscovery()
+            val info = announce()
+            val late = checkNotNull(nsd.pending)
+            vm.back()
+            main.idle()
+            assertNull(nsd.listener)
+            assertNull(nsd.pending)
+            assertFalse(vm.state.busy)
+            startRediscovery()
+            late.onServiceResolved(info)
+            main.idle()
+            assertEquals(listOf(lan, lan), attempts)
+            vm.connect(pc, lan) // Even the same address is an explicit override.
+            await { !vm.state.busy }
+            assertNull(nsd.listener)
+            assertEquals(2, nsd.starts)
+            assertEquals(pc.id, vm.state.failedHost)
+            connect()
+            assertEquals(3, nsd.starts)
+            assertNull(nsd.listener)
+            assertEquals(lan, vm.state.failedEndpoint)
+            assertEquals(pc.id, vm.state.failedHost)
+        }
+    }
+
+    @Test fun lanRefusalsMalformedDiagnosticsAndWrongPinsNeverRediscoverOrTryWan() = Fixture().use {
+        with(it) {
+            launch()
+            for (code in listOf(403, 401, 200)) {
+                vm.saveRemote(pc.id, ddns)
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest) = MockResponse.Builder().code(code).body("{}").build()
+                }
+                connect()
+                val expected = when (code) {
+                    403 -> R.string.route_refused
+                    401 -> R.string.pairing_rejected
+                    else -> R.string.operation_failed
+                }
+                assertEquals(expected, vm.state.message?.id)
+            }
+            server.useHttps(serverTls(DeviceIdentity.generate(), repo.identity))
+            connect()
+            assertEquals(R.string.host_key_changed, vm.state.message?.id)
+            assertEquals(List(4) { lan }, attempts)
+            assertEquals(0, nsd.starts)
+        }
+    }
+
+    private fun assertTerminalDiagnostics(response: MockResponse) = Fixture().use {
+        with(it) {
+            launch()
+            vm.saveRemote(pc.id, ddns)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = response
+            }
+            connect()
+            assertEquals(0, nsd.starts)
+            assertEquals(listOf(lan), attempts)
+            assertEquals(1, server.requestCount)
+            assertEquals(R.string.operation_failed, vm.state.message?.id)
+        }
+    }
+
+    @Test fun malformedEpochDoesNotTriggerDiscoveryOrWan() = assertTerminalDiagnostics(
+        MockResponse.Builder().code(200).addHeader("Pane-Media-Cache-Epoch", "invalid").body("{}").build())
+
+    @Test fun oversizedDiagnosticsDoesNotTriggerDiscoveryOrWan() = assertTerminalDiagnostics(
+        MockResponse.Builder().code(200).body(" ".repeat((2 shl 20) + 1)).build())
+
+    @Test fun revokingDuringDiagnosticsStopsBeforeDiscoveryAndWan() = Fixture().use {
+        with(it) {
+            launch()
+            vm.saveRemote(pc.id, ddns)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) =
+                    MockResponse.Builder().headersDelay(4, TimeUnit.SECONDS).body("{}").build()
+            }
+            vm.connect(pc, "")
+            await { server.requestCount == 1 }
+            repo.revoke(pc.id)
+            await { !vm.state.busy }
+            assertEquals(0, nsd.starts)
+            assertEquals(listOf(lan), attempts)
+            assertEquals(1, server.requestCount)
+            assertEquals(HostStatus.REVOKED, repo.hosts().single().status)
+            assertEquals(Connection.REVOKED, vm.state.connection)
+            assertTrue(vm.state.computers.single().revoked)
+        }
+    }
+
+    @Test fun revokingDuringDiscoveryStopsBeforeWan() = Fixture().use {
+        with(it) {
+            launch()
+            vm.saveRemote(pc.id, ddns)
+            timedOut = lan
+            startRediscovery()
+            repo.revoke(pc.id)
+            await { !vm.state.busy }
+            assertNull(nsd.listener)
+            assertEquals(listOf(lan), attempts)
+            assertEquals(Connection.REVOKED, vm.state.connection)
+            assertTrue(vm.state.computers.single().revoked)
+        }
+    }
+
+    @Test fun pickerGrantCannotStartASilentScanOrExpandToAnotherAddress() = Fixture().use {
+        with(it) {
+            connectWithPicker(auto = false)
+            timedOut = lan
+            mode = "ipv4_direct"
+            connect()
+            assertEquals(listOf(lan, lan, ddns), attempts)
+            assertEquals(0, nsd.starts)
+            assertEquals(WAN_IPV4, vm.state.pathMode)
+        }
+    }
+
+    @Test fun explicitLanEditValidatesAndPersistsBeforeTheConnectionWithoutRecordingSuccess() = Fixture().use {
+        with(it) {
+            launch()
+            for (bad in listOf("", "example.org", "example.org:443", "8.8.8.8", "127.0.0.1:44771",
+                "192.168.8.103:0", "192.168.8.103:65536", "::1", "[240e::1]:443", "fd7a:115c:a1e0::1")) {
+                vm.saveLanAddress(pc.id, bad, connectAfterSave = true)
+                assertFalse(vm.state.busy)
+                assertEquals(R.string.invalid_endpoint, vm.state.message?.id)
+                assertEquals(lan, vm.lanAddress(pc.id))
+            }
+            assertTrue(attempts.isEmpty())
+            for ((input, expected) in listOf("fd00::3" to "[fd00::3]:44771", "[fd00::4]:44772" to "[fd00::4]:44772",
+                " 192.168.8.103 " to fresh)) {
+                vm.saveLanAddress(pc.id, input)
+                await { !vm.state.busy }
+                val normalized = Endpoint.parse(expected).authority()
+                assertEquals(normalized, vm.lanAddress(pc.id))
+                assertEquals(normalized, repo.hosts().single().lanHint)
+                assertNull(repo.hosts().single().lastConnectedAtUtc)
+                assertTrue(prefs.getBoolean("verified_endpoint_pc", false))
+                launch()
+                assertEquals(normalized, vm.lanAddress(pc.id))
+            }
+            timedOut = lan
+            vm.saveLanAddress(pc.id, lan.substringBefore(':'), connectAfterSave = true)
+            await { !vm.state.busy }
+            assertEquals(listOf(lan), attempts)
+            assertEquals(lan, vm.lanAddress(pc.id))
+            assertEquals(lan, repo.hosts().single().lanHint)
+            assertNull(repo.hosts().single().lastConnectedAtUtc)
+            assertEquals(0, nsd.starts)
+        }
+    }
+
+    @Test fun manualKeyboardEntryUsesTheFailedComputerBeforeTheFirstPairedComputer() = Fixture().use {
+        with(it) {
+            repo.paired("primary", "A", host.pin, lan, ByteArray(32))
+            launch()
+            assertEquals("primary", vm.state.computers.first().id)
+            timedOut = lan
+            vm.connect(pc, lan)
+            await { !vm.state.busy }
+            assertEquals(pc.id, vm.state.failedHost)
+            vm.connectManual(fresh.substringBefore(':'))
+            await { !vm.state.busy }
+            assertTrue(vm.isConnected(pc.id))
+            assertEquals(listOf(lan, fresh), attempts)
+            assertEquals(fresh, vm.lanAddress(pc.id))
+            assertEquals(lan, vm.lanAddress("primary"))
         }
     }
 

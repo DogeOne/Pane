@@ -67,7 +67,12 @@
 
     <string name="browse_shares">浏览文件与影音</string>
     <string name="find_computers">查找电脑</string>
-    <string name="business_address">局域网 IP 和端口（选填）</string>
+    <string name="business_address">局域网 IP（端口选填）</string>
+    <string name="edit_lan_address">修改局域网地址</string>
+    <string name="lan_address_hint">例如 192.168.8.103 或 192.168.8.103:44771</string>
+    <string name="save_and_connect">保存并连接</string>
+    <string name="save_only">仅保存</string>
+    <string name="locating_computer">旧地址无响应，正在局域网查找新地址…</string>
     <string name="allow_network">允许访问局域网</string>
     <string name="choose_computer">选择一台电脑</string>
     <string name="open_settings">打开应用设置</string>
@@ -322,7 +327,7 @@
     <string name="install_failed">安装已停止或失败。</string>
     <string name="install_complete">应用安装成功。</string>
     <string name="audio_player">音频播放器</string>
-    <string name="invalid_endpoint">请输入有效的局域网 IP 地址和端口。</string>
+    <string name="invalid_endpoint">请输入有效的局域网 IP 地址。指定端口时，请用方括号括起 IPv6 地址。</string>
     <string name="endpoint_failed">无法连接到 %1$s</string>
     <string name="edit_address">修改地址</string>
     <string name="auto_connect">自动连接上次电脑</string>

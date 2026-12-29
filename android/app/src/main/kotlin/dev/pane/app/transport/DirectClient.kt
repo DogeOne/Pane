@@ -185,7 +185,7 @@ internal class DirectClient(
     @Synchronized private fun observeEpoch(connection: Connection, headers: Headers) {
         val current = epoch(headers) ?: return
         val prior = epochs[connection]
-        if (prior != null && current < prior) throw IOException("Stale media epoch")
+        if (prior != null && current < prior) throw InvalidResponse("Stale media epoch")
         if (prior != current) {
             // A replacement connection also has a new grant namespace, even at epoch zero.
             if (observedEpoch) mediaRevision++
@@ -199,7 +199,7 @@ internal class DirectClient(
         val entries = headers.values("Pane-Media-Cache-Epoch")
         if (entries.isEmpty()) return null
         return entries.singleOrNull()?.takeIf { it.matches(Regex("0|[1-9][0-9]{0,18}")) }?.toLongOrNull()
-            ?: throw IOException("Invalid media epoch")
+            ?: throw InvalidResponse("Invalid media epoch")
     }
 
     fun execute(method: String, path: String, body: JsonElement?, headers: Headers = Headers.EMPTY,
@@ -216,7 +216,7 @@ internal class DirectClient(
                 else -> 2L shl 20
             }
             val source = response.body.source()
-            if (response.body.contentLength() > limit || source.request(limit + 1)) throw IOException("Response too large")
+            if (response.body.contentLength() > limit || source.request(limit + 1)) throw InvalidResponse("Response too large")
             val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
                 try { Wire.parse(source.readByteArray()) }
                 catch (_: IllegalArgumentException) {
@@ -229,7 +229,7 @@ internal class DirectClient(
             val received = epoch(response.headers)
             // An HTTP/2 stream may finish after a newer epoch on another stream.
             synchronized(this) {
-                if (received != null && epochs[exchange.connection] != received) throw IOException("Stale media epoch")
+                if (received != null && epochs[exchange.connection] != received) throw InvalidResponse("Stale media epoch")
                 Reply(response.code, value, response.headers, received)
             }
         }

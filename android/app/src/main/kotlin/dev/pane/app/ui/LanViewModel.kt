@@ -71,7 +71,23 @@ internal class LanViewModel @JvmOverloads constructor(
     private var addresses by mutableStateOf(emptyMap<String, RemoteAddresses>())
     private var handoff: Job? = null
     fun remoteAddresses(id: String) = addresses[id] ?: RemoteAddresses()
-    fun lanAddress(id: String) = saved[id]?.authority()
+    fun lanAddress(id: String) = saved[id]?.endpoint?.authority()
+    fun saveLanAddress(id: String, address: String, connectAfterSave: Boolean = false) {
+        val pc = state.computers.firstOrNull { it.id == id && !it.revoked } ?: return
+        val remembered = saved[id] ?: return
+        val peer = parseLanAddress(address) ?: return note(UiMessage(R.string.invalid_endpoint))
+        run { repository ->
+            withContext(Dispatchers.IO) {
+                repository.saveLanAddress(id, peer)
+                prefs.edit { putBoolean(verifiedEndpointKey(id), true) }
+            }
+            saved = saved + (id to remembered.copy(endpoint = peer))
+            discovery.ignoreUntilNextScan(id)
+            discovered = discovered.filterNot { it.id == id }
+            if (selected?.id == id) selected = null
+            if (connectAfterSave && foreground) connect(pc, peer.authority())
+        }
+    }
     fun saveRemote(id: String, address: String, overlay: Boolean = false) {
         if (state.computers.none { it.id == id && !it.revoked }) return
         remoteStore.setManual(id, address, overlay)
@@ -99,7 +115,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 state.screen !in setOf(Screen.COMPUTERS, Screen.SHARES) || state.busy) return@launch
             val pc = state.computers.firstOrNull { it.id == (state.handoffHost ?: recentId) && !it.revoked } ?: return@launch
             if (state.handoffHost != null) scheduleHandoff(pc)
-            else if (remoteAddresses(pc.id).candidates.isNotEmpty() || saved[pc.id]?.let(permission::grant) != null)
+            else if (remoteAddresses(pc.id).candidates.isNotEmpty() || saved[pc.id]?.endpoint?.let(permission::grant) != null)
                 connect(pc, "", useSaved = true)
         }
     }
@@ -116,7 +132,8 @@ internal class LanViewModel @JvmOverloads constructor(
     private var lockDelayMs = 0L
     var sprite by mutableStateOf<Sprite?>(null)
         private set
-    private var saved by mutableStateOf(emptyMap<String, Endpoint>())
+    private data class RememberedLan(val fingerprint: String, val endpoint: Endpoint?)
+    private var saved by mutableStateOf(emptyMap<String, RememberedLan>())
     // Local startup belongs to the ViewModel. A permission prompt or a route change may
     // cancel an action waiting for it, but must never cancel opening Room or loading PCs.
     private val local = viewModelScope.async {
@@ -184,16 +201,14 @@ internal class LanViewModel @JvmOverloads constructor(
     private suspend fun reload(repository: PaneRepository) {
         val (rows, settings) = withContext(Dispatchers.IO) { repository.hosts() to repository.settings() }
         lockDelayMs = settings.autoLockSeconds * 1000L
-        saved = rows.mapNotNull { row ->
+        saved = rows.filter { it.status == HostStatus.PAIRED }.associate { row ->
             val address = row.lanHint?.let { runCatching { Endpoint.parse(it) }.getOrNull() }
             // Older clients recorded a sync time but kept the pairing listener in lanHint.
-            // Only a successful business connection can disambiguate a custom port 44772.
-            address?.let {
-                val legacy = it.port == 44772 && (row.lastConnectedAtUtc == null ||
-                    !prefs.getBoolean(verifiedEndpointKey(row.hostId), false))
-                row.hostId to if (legacy) Endpoint(it.address, 44771) else it
-            }
-        }.toMap()
+            // An explicit edit or a successful connection disambiguates a custom port 44772.
+            val business = if (address?.port == 44772 && !prefs.getBoolean(verifiedEndpointKey(row.hostId), false))
+                address.copy(port = 44771) else address
+            row.hostId to RememberedLan(row.hostSpkiSha256, business)
+        }
         recentId = rows.firstOrNull { it.status == HostStatus.PAIRED && it.lastConnectedAtUtc != null }?.hostId
         rows.filter { it.status == HostStatus.REVOKED }.forEach { remoteStore.forget(it.hostId) }
         addresses = rows.filter { it.status == HostStatus.PAIRED }.associate { it.hostId to remoteStore.read(it.hostId) }
@@ -327,7 +342,7 @@ internal class LanViewModel @JvmOverloads constructor(
         handoff = viewModelScope.launch {
             try {
                 awaitNetwork(app, networks) { network ->
-                    (!remoteOnly && network.lan && saved[pc.id]?.let(permission::grant) != null) ||
+                    (!remoteOnly && network.lan && saved[pc.id]?.endpoint?.let(permission::grant) != null) ||
                         canUseRemote(pc.id, network)
                 }
             } catch (_: RuntimeException) { return@launch }
@@ -406,6 +421,54 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
+    fun connectManual(address: String) {
+        if (state.busy || address.isBlank()) return
+        val preferred = state.failedHost ?: state.handoffHost ?: host
+        val pc = state.computers.firstOrNull { it.id == preferred && !it.revoked }
+            ?: state.computers.firstOrNull { !it.revoked } ?: return
+        connect(pc, address)
+    }
+
+    private fun DiscoveryHint.matches(id: String) =
+        this.id == id && saved[id]?.fingerprint?.startsWith(fingerprintPrefix) == true
+
+    private suspend fun rediscover(id: String, previous: Endpoint): Endpoint? {
+        // grant() without a peer excludes a picker-only grant. Recheck after the asynchronous scan.
+        if (permission.grant() == null || !networks().lan) return null
+        note(UiMessage(R.string.locating_computer))
+        val hint = withTimeoutOrNull(2500L) {
+            discovery.find { it.matches(id) && it.business != previous }
+        }
+        currentCoroutineContext().ensureActive()
+        note(null)
+        return hint?.business?.takeIf { permission.grant() != null && networks().lan }
+    }
+
+    private suspend fun pairingStillActive(repository: PaneRepository, id: String): Boolean {
+        if (withContext(Dispatchers.IO) { repository.isPaired(id) }) return true
+        reload(repository)
+        disconnect(Connection.REVOKED, UiMessage(R.string.pairing_revoked))
+        return false
+    }
+
+    private suspend fun connectTarget(repository: PaneRepository, id: String, target: RemoteTarget) {
+        host = id
+        var opened: PaneLanApi? = null
+        try {
+            val route = verify(target)
+            val client = withContext(Dispatchers.IO) {
+                PaneLanApi(BusinessClient.connect(repository, id, route.guard) {}).also { opened = it }
+            }
+            val summary = withContext(Dispatchers.IO) { client.diagnostics() }
+            client.requireActive()
+            api = client
+            loadShares(client, repository, target, summary)
+            selected = null
+        } finally {
+            if (api !== opened) opened?.close()
+        }
+    }
+
     fun connect(computer: Computer, manual: String, useSaved: Boolean = false, remoteOnly: Boolean = false) {
         if (computer.revoked) return
         disconnect(Connection.CHECKING, null)
@@ -416,44 +479,43 @@ internal class LanViewModel @JvmOverloads constructor(
             val tried = mutableListOf<TransportPathMode>()
             try {
                 val tryLan = !remoteOnly && networks().lan
+                val remembered = saved[computer.id]?.endpoint
                 val lan = when {
                     !tryLan -> null
-                    attempted.isNotBlank() -> Endpoint.parse(attempted).takeIf { permission.grant() != null }
-                    !useSaved && selected?.id == computer.id -> checkNotNull(selected).business
-                    !useSaved -> discovered.lastOrNull { it.id == computer.id }?.business ?: saved[computer.id]
-                    else -> saved[computer.id]
+                    attempted.isNotBlank() -> requireNotNull(parseLanAddress(attempted)).takeIf { permission.grant() != null }
+                    useSaved -> remembered
+                    else -> selected?.takeIf { it.matches(computer.id) }?.business
+                        ?: discovered.lastOrNull { it.matches(computer.id) }?.business ?: remembered
                 }
-                val plan = buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan,
-                    remoteStore.read(computer.id))
+                val plan = ArrayDeque(buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan,
+                    remoteStore.read(computer.id)))
                 if (plan.isEmpty()) {
                     disconnect(Connection.OFFLINE, UiMessage(R.string.path_unavailable))
                     state = state.copy(screen = Screen.COMPUTERS, failedHost = computer.id)
                     return@run
                 }
-                for ((index, target) in plan.withIndex()) {
+                while (plan.isNotEmpty()) {
+                    val target = plan.removeFirst()
                     attempted = target.authority()
                     tried += target.mode
-                    host = computer.id
-                    var opened: PaneLanApi? = null
                     try {
-                        val route = verify(target)
-                        val client = withContext(Dispatchers.IO) {
-                            PaneLanApi(BusinessClient.connect(repository, computer.id, route.guard) {}).also { opened = it }
-                        }
-                        val summary = withContext(Dispatchers.IO) { client.diagnostics() }
-                        client.requireActive()
-                        api = client
-                        loadShares(client, repository, target, summary)
-                        selected = null
+                        connectTarget(repository, computer.id, target)
                         return@run
                     } catch (e: IOException) {
                         currentCoroutineContext().ensureActive()
                         // Only reachability failures before authentication may try another route.
                         // Never replay a refusal, a protocol error or a TLS failure.
                         if (api != null || e is LanFailure || e is InvalidResponse || e is SSLException ||
-                            index == plan.lastIndex) throw e
-                    } finally {
-                        if (api !== opened) opened?.close()
+                            e is java.net.ProtocolException) throw e
+                        // Revocation also interrupts diagnostics with an IOException. Check the live
+                        // pairing before discovery, and again before retrying after a suspended scan.
+                        if (!pairingStillActive(repository, computer.id)) return@run
+                        if (tried.size == 1 && target.mode == TransportPathMode.LAN &&
+                            manual.isBlank() && target.endpoint() == remembered) {
+                            rediscover(computer.id, target.endpoint())?.let { plan.addFirst(RemoteTarget.lan(it)) }
+                            if (!pairingStillActive(repository, computer.id)) return@run
+                        }
+                        if (plan.isEmpty()) throw e
                     }
                 }
             } catch (e: Exception) {
@@ -489,6 +551,8 @@ internal class LanViewModel @JvmOverloads constructor(
         if (target != null) {
             remoteStore.succeeded(id, target, mode)
             reload(repository)
+            // A cached Find computers result must not override the newly verified endpoint.
+            if (peer != null) discovered = discovered.filterNot { it.id == id && it.business != peer }
         } else addresses = addresses + (id to remoteStore.read(id))
         val favorites = withContext(Dispatchers.IO) { repository.favorites(id) }
         client.requireActive()
@@ -1471,6 +1535,9 @@ internal class LanViewModel @JvmOverloads constructor(
         if (state.transfer != null && !state.collapsed) {
             state = state.copy(collapsed = true, busy = false)
             return
+        }
+        if (state.screen == Screen.COMPUTERS && state.busy && state.connection == Connection.CHECKING) {
+            return disconnect(Connection.OFFLINE, null)
         }
         if (state.busy && state.screen != Screen.PAIR) {
             action?.cancel()

@@ -119,13 +119,17 @@ class PaneRepository internal constructor(
     }
 
     fun hosts() = dao.hosts()
+    // Serialize with revoke(), which closes sockets before it updates Room.
+    @Synchronized internal fun isPaired(host: String) =
+        host !in blocked && dao.host(host)?.status == HostStatus.PAIRED
+
     @Synchronized fun channels(host: String, epochSeconds: Long = 60) = active(host) { _, key ->
         Channels.window(key, host, identity.id, now(), epochSeconds)
     }
 
     /** Always resolve against the live row, even if a caller retained an earlier channel ID. */
     @Synchronized fun acceptsChannel(host: String, id: String, epochSeconds: Long = 60): Boolean {
-        if (host in blocked || dao.host(host)?.status != HostStatus.PAIRED) return false
+        if (!isPaired(host)) return false
         return channels(host, epochSeconds).any { it.channelId == id }
     }
 
@@ -172,6 +176,10 @@ class PaneRepository internal constructor(
 
     @Synchronized fun connected(host: String, peer: Endpoint? = null) = active(host) { _, _ ->
         dao.connected(host, now(), peer?.authority())
+    }
+    // Editing a destination is not a successful connection. Preserve the last-used ordering.
+    @Synchronized internal fun saveLanAddress(host: String, peer: Endpoint) = active(host) { row, _ ->
+        dao.save(row.copy(lanHint = peer.authority()))
     }
     @Synchronized fun synced(host: String, peer: Endpoint? = null): Long = active(host) { _, _ ->
         val time = now()

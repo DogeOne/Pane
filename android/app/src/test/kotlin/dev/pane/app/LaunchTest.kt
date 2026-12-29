@@ -9,9 +9,11 @@ import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.AnnotatedString
 import androidx.core.view.allViews
 import androidx.lifecycle.ViewModelProvider
 import androidx.room.Room
@@ -19,6 +21,7 @@ import dev.pane.app.auth.AuthGate
 import dev.pane.app.auth.Prompt
 import dev.pane.app.auth.PromptSlot
 import dev.pane.app.data.*
+import dev.pane.app.ui.LanViewModel
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -112,6 +115,53 @@ class LaunchTest {
             controller.restart().start().resume()
             assertTrue(activity.unlocked)
             assertNull(activity.pendingPrompt)
+        }
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+    // Keep the dialog and menu's manually advanced frame clock in their own sandbox.
+    @Config(instrumentedPackages = ["dev.pane.app.ui", "dev.pane.app.lan"])
+    @Test fun computerMenuEditsTheDisplayedLanAddressWithoutAConnection() {
+        val repo = PaneRepository.open(context)
+        repo.paired("pc", "Desktop", "a".repeat(64), "192.168.8.106:44771", ByteArray(32))
+        Robolectric.buildActivity(MainActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            val vm = ViewModelProvider(activity)[LanViewModel::class.java]
+            fun nodes(merge: Boolean = true): List<SemanticsNode> {
+                Snapshot.sendApplyNotifications()
+                repeat(12) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(32)) }
+                return WindowInspector.getGlobalWindowViews().flatMap { it.allViews.toList() }
+                    .filterIsInstance<RootForTest>()
+                    .flatMap { it.semanticsOwner.getAllSemanticsNodes(mergingEnabled = merge) }
+            }
+            fun button(id: Int) = nodes().single { node ->
+                val label = activity.getString(id)
+                label in node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() ||
+                    node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
+            }.config
+            fun tap(id: Int) = assertTrue(button(id)[SemanticsActions.OnClick].action!!.invoke())
+            fun field() = nodes().single { SemanticsActions.SetText in it.config }.config
+            fun expectAddress(text: String) {
+                // Room opens and writes on IO. Wait for the result before driving Compose frames.
+                for (attempt in 1..500) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    if (vm.lanAddress("pc") == text) break
+                    Thread.sleep(10)
+                }
+                assertEquals(text, vm.lanAddress("pc"))
+                val labels = nodes(merge = false).flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
+                assertTrue("Missing address $text in $labels", labels.any { it.text == text })
+            }
+            expectAddress("192.168.8.106:44771")
+            tap(R.string.computer_options)
+            tap(R.string.edit_lan_address)
+            assertEquals("192.168.8.106:44771", field()[SemanticsProperties.EditableText].text)
+            assertTrue(field()[SemanticsActions.SetText].action!!.invoke(AnnotatedString("example.org")))
+            assertTrue(SemanticsProperties.Disabled in button(R.string.save_and_connect))
+            assertTrue(field()[SemanticsActions.SetText].action!!.invoke(AnnotatedString("192.168.8.103")))
+            tap(R.string.save_only)
+            expectAddress("192.168.8.103:44771")
+            assertNull(repo.hosts().single().lastConnectedAtUtc)
         }
     }
 

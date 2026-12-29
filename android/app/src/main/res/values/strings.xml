@@ -74,7 +74,12 @@
 
     <string name="browse_shares">Browse files</string>
     <string name="find_computers">Find computers</string>
-    <string name="business_address">LAN IP and port (optional)</string>
+    <string name="business_address">LAN IP (port optional)</string>
+    <string name="edit_lan_address">Edit LAN address</string>
+    <string name="lan_address_hint">For example, 192.168.8.103 or 192.168.8.103:44771</string>
+    <string name="save_and_connect">Save &amp; Connect</string>
+    <string name="save_only">Save only</string>
+    <string name="locating_computer">Previous address unreachable. Looking for this computer on the LAN…</string>
     <string name="allow_network">Allow local network access</string>
     <string name="choose_computer">Choose one computer</string>
     <string name="open_settings">Open app settings</string>
@@ -331,7 +336,7 @@
     <string name="install_failed">Installation stopped or failed.</string>
     <string name="install_complete">App installed.</string>
     <string name="audio_player">Audio player</string>
-    <string name="invalid_endpoint">Enter a valid LAN IP address and port.</string>
+    <string name="invalid_endpoint">Enter a local IP address. Use brackets for IPv6 with a port.</string>
     <string name="endpoint_failed">Couldn’t connect to %1$s</string>
     <string name="edit_address">Edit address</string>
     <string name="auto_connect">Auto-connect to last computer</string>
