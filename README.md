@@ -34,12 +34,15 @@
 
 Choose your files on [GitHub Releases](https://github.com/DogeOne/Pane/releases).
 
-- **Windows installer** · Run `Pane-Setup-v1.1.0-windows-amd64.exe` for one-click setup with the Pane icon, optional desktop and Start Menu shortcuts, and removal from Windows Settings.
+- **Windows Full (recommended for new installs)** · Run `Pane-Setup-v1.1.0-windows-amd64-full.exe` for an offline installation with FFmpeg and FFprobe included.
+- **Windows Slim** · Run `Pane-Setup-v1.1.0-windows-amd64.exe` for a smaller download. If FFmpeg is missing, setup can install it through winget with an internet connection.
 - **Windows portable** · Extract `pane-windows-amd64-v1.1.0.zip` and open `Pane.exe`.
 - **Android** · Install `pane-v1.1.0-release.apk` on your phone.
 - **Linux relay** · Use `pane-signal-linux-amd64-v1.1.0` only if you [host signaling yourself](docs/p6/SIGNALING-SELF-HOST.md).
 
-For media playback, run `winget install Gyan.FFmpeg` or put `ffmpeg.exe` and `ffprobe.exe` in `ffmpeg\bin` under the Pane folder. If you downloaded the apps, skip to step 2.
+Both installers support optional Desktop and Start Menu shortcuts, upgrades and removal from Windows Settings. For video transcoding and remote desktop on Slim or portable installations, you can also run `winget install Gyan.FFmpeg` or put `ffmpeg.exe` and `ffprobe.exe` in `ffmpeg\bin` under the Pane folder. If you downloaded the apps, skip to step 2.
+
+Silent setup skips winget by default. Use `--install-ffmpeg` to opt in or `--no-ffmpeg` to skip winget explicitly. Full always includes both tools.
 
 **1 · Build from source (optional)**
 
@@ -53,11 +56,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
-The development script writes the Windows tools and `pane-debug.apk` to `build/`. The release script runs Go vet and tests, Android unit tests and lint, then packages the Windows installer, four versioned Windows programs, the Linux amd64 relay and an R8-minified APK. Find these outputs in `build/release/` or set `-OutputDir`.
+The development script writes the Windows tools and `pane-debug.apk` to `build/`. The release script runs Go vet and tests, Android unit tests and lint, then packages both Windows installers, four versioned Windows programs, the Linux amd64 relay and an R8-minified APK. Find these outputs in `build/release/` or set `-OutputDir`.
 
 | Release file | Use |
 | --- | --- |
-| `Pane-Setup-v1.1.0-windows-amd64.exe` | Install for the current user with optional shortcuts, updates and uninstall. |
+| `Pane-Setup-v1.1.0-windows-amd64-full.exe` | Full offline installer with FFmpeg and FFprobe. Recommended for new installs. |
+| `Pane-Setup-v1.1.0-windows-amd64.exe` | Lightweight Slim installer with optional automatic FFmpeg installation via winget. |
 | `pane-windows-amd64-v1.1.0.zip` | Extract to a permanent folder. Run `Pane.exe` there, or use the CLI. |
 | `pane-v1.1.0-release.apk` | Install on Android. Updates require the same signing key. |
 | `pane-signal-linux-amd64-v1.1.0` | Optional Linux relay. Follow the [self-hosting guide](docs/p6/SIGNALING-SELF-HOST.md). |

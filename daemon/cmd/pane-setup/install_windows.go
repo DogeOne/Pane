@@ -1,13 +1,11 @@
 package main
 
 import (
-	"archive/zip"
-	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,18 +15,21 @@ import (
 
 const uninstaller = "Pane-Uninstall.exe"
 
-var payloadNames = []string{"Pane.exe", "paned.exe", "panectl.exe", "pane-signal.exe", "README.md", "README_ZH.md", "SIGNALING-SELF-HOST.md"}
-
 type setup struct {
 	self, desktop, programs, data string
 	reg                           registryStore
 	stop                          func(string) error
 	cleanup                       func(string) error
+	payload                       *setupPayload
+	searchPath                    func() string
+	installFFmpeg                 func(context.Context, string) error
+	onFFmpeg                      func()
 }
 
 type options struct {
 	dir                                          string
 	uninstall, removeData, desktop, menu, launch bool
+	installFFmpeg, noFFmpeg                      bool
 }
 
 func containsPath(dir, path string) bool {
@@ -173,29 +174,6 @@ func validateFolder(dir string, data ...string) error {
 	return nil
 }
 
-func archive(payload []byte) ([]*zip.File, error) {
-	if len(payload) == 0 {
-		return nil, errors.New("missing release payload")
-	}
-	reader, err := zip.NewReader(bytes.NewReader(payload), int64(len(payload)))
-	if err != nil {
-		return nil, err
-	}
-	seen := map[string]bool{}
-	for _, f := range reader.File {
-		// An exact flat allowlist also rejects ADS, devices, traversal, duplicate
-		// or case-aliased names, drive prefixes and both kinds of separator.
-		if !slices.Contains(payloadNames, f.Name) || seen[f.Name] || !f.Mode().IsRegular() || f.UncompressedSize64 == 0 || f.UncompressedSize64 > 512<<20 {
-			return nil, fmt.Errorf("invalid payload entry %q", f.Name)
-		}
-		seen[f.Name] = true
-	}
-	if len(seen) != len(payloadNames) {
-		return nil, errors.New("incomplete release payload")
-	}
-	return reader.File, nil
-}
-
 func writeFile(path string, src io.ReadCloser) (int64, error) {
 	defer src.Close()
 	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
@@ -206,15 +184,11 @@ func writeFile(path string, src io.ReadCloser) (int64, error) {
 	return n, errors.Join(err, dst.Close())
 }
 
-func (s *setup) install(o options, payload []byte) error {
+func (s *setup) install(o options) (err error) {
 	if err := validateDir(o.dir, s.data); err != nil {
 		return err
 	}
 	dir := filepath.Clean(o.dir)
-	files, err := archive(payload)
-	if err != nil {
-		return err
-	}
 	// A first install must not overwrite a user's README or stop a
 	// development build merely because its parent was picked by mistake.
 	location, err := s.reg.location()
@@ -222,9 +196,17 @@ func (s *setup) install(o options, payload []byte) error {
 		return err
 	}
 	upgrade := strings.EqualFold(filepath.Clean(location), dir)
-	names := append(slices.Clone(payloadNames), uninstaller)
+	names := []string{uninstaller}
+	for _, f := range s.payload.files {
+		names = append(names, f.Name)
+	}
 	for _, name := range names {
 		path := filepath.Join(dir, name)
+		// Check parents even when the destination does not exist yet. In
+		// particular, ffmpeg or bin could be a junction to another tree.
+		if !inside(dir, path) {
+			return fmt.Errorf("%w (%s)", errDir, name)
+		}
 		info, e := os.Lstat(path)
 		if os.IsNotExist(e) {
 			continue
@@ -232,7 +214,7 @@ func (s *setup) install(o options, payload []byte) error {
 		if e != nil {
 			return e
 		}
-		if !upgrade || !info.Mode().IsRegular() || !directChild(dir, path) {
+		if !upgrade || !info.Mode().IsRegular() {
 			return fmt.Errorf("%w (%s)", errDir, name)
 		}
 	}
@@ -244,8 +226,14 @@ func (s *setup) install(o options, payload []byte) error {
 		return err
 	}
 	defer os.RemoveAll(stage)
+	bundled := hasBundledFFmpeg(s.payload.files)
+	if bundled {
+		if err = os.MkdirAll(filepath.Join(stage, "ffmpeg", "bin"), 0755); err != nil {
+			return err
+		}
+	}
 	var total int64
-	for _, f := range files {
+	for _, f := range s.payload.files {
 		r, err := f.Open()
 		if err != nil {
 			return err
@@ -256,17 +244,49 @@ func (s *setup) install(o options, payload []byte) error {
 		}
 		total += n
 	}
-	self, err := os.Open(s.self)
+	// A retry from the dialog may already have copied the PE once.
+	if _, err = s.payload.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	prefix := io.LimitReader(s.payload.File, s.payload.peEnd)
+	n, err := writeFile(filepath.Join(stage, uninstaller), io.NopCloser(prefix))
 	if err != nil {
 		return err
 	}
-	n, err := writeFile(filepath.Join(stage, uninstaller), self)
-	if err != nil {
-		return err
+	if n != s.payload.peEnd {
+		return io.ErrUnexpectedEOF
 	}
 	total += n
 
 	// All CRC checks and the self-copy finish before an upgrade stops the app.
+	if bundled {
+		for _, name := range []string{"ffmpeg", "ffmpeg/bin"} {
+			path := filepath.Join(dir, name)
+			if !inside(dir, path) {
+				return errDir
+			}
+			if e := os.Mkdir(path, 0755); e == nil {
+				// Only clean up directories created here on rollback.
+				defer func() {
+					if err != nil {
+						_ = removeEmpty(path)
+					}
+				}()
+			} else if !os.IsExist(e) {
+				return e
+			}
+			// Keep a directory handle open across stop and replacement so
+			// Windows cannot rename a parent out from under the nested files.
+			parent, e := os.OpenRoot(path)
+			if e != nil {
+				return e
+			}
+			defer parent.Close()
+			if !inside(dir, path) {
+				return errDir
+			}
+		}
+	}
 	if upgrade {
 		if err = s.stop(dir); err != nil {
 			return err
@@ -340,10 +360,24 @@ func (s *setup) uninstall(o options) error {
 	if err = s.shortcuts(dir, true, true, true); err != nil {
 		return err
 	}
-	for _, name := range payloadNames {
+	for _, name := range slices.Concat(payloadNames, ffmpegNames) {
 		path := filepath.Join(dir, name)
+		if !inside(dir, path) {
+			continue
+		}
+		if info, e := os.Lstat(path); e == nil && !info.Mode().IsRegular() {
+			continue
+		}
 		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
+		}
+	}
+	for _, name := range []string{"ffmpeg/bin", "ffmpeg"} {
+		path := filepath.Join(dir, name)
+		if info, e := os.Lstat(path); e == nil && info.IsDir() && inside(dir, path) {
+			if err = removeEmpty(path); err != nil {
+				return err
+			}
 		}
 	}
 	if err = s.unregister(dir); err != nil {
@@ -366,38 +400,33 @@ func (s *setup) uninstall(o options) error {
 	return removeEmpty(dir)
 }
 
-func hasFFmpeg(dir, path string) bool {
-	dirs := append([]string{dir, filepath.Join(dir, "ffmpeg", "bin")}, filepath.SplitList(path)...)
-	for _, d := range dirs {
-		if !filepath.IsAbs(d) {
-			continue
+func (s setup) run(o options, silent bool) error {
+	if !o.uninstall {
+		p, err := openPayload(s.self)
+		if err != nil {
+			return err
 		}
-		ffmpeg, err := os.Stat(filepath.Join(d, "ffmpeg.exe"))
-		if err != nil || !ffmpeg.Mode().IsRegular() {
-			continue
-		}
-		probe, err := os.Stat(filepath.Join(d, "ffprobe.exe"))
-		if err == nil && probe.Mode().IsRegular() {
-			return true
-		}
+		defer p.Close()
+		s.payload = p
 	}
-	return false
+	if silent {
+		return s.apply(context.Background(), o)
+	}
+	return inSTA(func() error { return s.dialog(o) })
 }
 
-func (s *setup) apply(o options) error {
+func (s *setup) apply(ctx context.Context, o options) error {
 	if o.uninstall {
 		return s.uninstall(o)
 	}
-	if err := s.install(o, embeddedPayload); err != nil {
+	if err := s.install(o); err != nil {
 		return err
 	}
-	if !o.launch {
-		return nil
+	if o.installFFmpeg && !o.noFFmpeg && !hasBundledFFmpeg(s.payload.files) {
+		s.tryFFmpeg(ctx, o.dir)
 	}
-	cmd := exec.Command(filepath.Join(o.dir, "Pane.exe"))
-	cmd.Dir = o.dir
-	if err := cmd.Start(); err != nil {
-		return err
+	if o.launch && ctx.Err() == nil {
+		return launchDesktop(o.dir, s.searchPath())
 	}
-	return cmd.Process.Release()
+	return nil
 }

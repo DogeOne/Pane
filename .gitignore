@@ -61,6 +61,5 @@ secrets/
 keystore.properties
 signing.properties
 
-# Local planning and temporary setup payload
+# Local planning
 /TASKS[.]md
-/daemon/cmd/pane-setup/payload.zip

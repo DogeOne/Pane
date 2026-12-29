@@ -34,12 +34,15 @@
 
 在 [GitHub Releases](https://github.com/DogeOne/Pane/releases) 选择所需文件。
 
-- **Windows 安装版** · 运行 `Pane-Setup-v1.1.0-windows-amd64.exe` 一键安装，带 Pane 图标，可创建桌面和开始菜单快捷方式，支持从 Windows 设置卸载。
+- **Windows 完整版（推荐首次安装）** · 运行 `Pane-Setup-v1.1.0-windows-amd64-full.exe` 离线安装，已内置 FFmpeg 和 FFprobe。
+- **Windows 精简版** · 运行 `Pane-Setup-v1.1.0-windows-amd64.exe`，下载体积更小。如果缺少 FFmpeg，可勾选通过 winget 联网自动安装。
 - **Windows 便携版** · 解压 `pane-windows-amd64-v1.1.0.zip`，双击 `Pane.exe`。
 - **安卓客户端** · 在手机上安装 `pane-v1.1.0-release.apk`。
 - **Linux 信令服务** · 仅[自托管信令](docs/p6/SIGNALING-SELF-HOST.md)时需要 `pane-signal-linux-amd64-v1.1.0`。
 
-如需播放媒体，请运行 `winget install Gyan.FFmpeg`，或将 `ffmpeg.exe` 和 `ffprobe.exe` 放入 Pane 安装目录下的 `ffmpeg\bin`。已下载安装的用户可直接跳到第 2 步。
+两种安装版都可创建桌面和开始菜单快捷方式，支持升级和从 Windows 设置卸载。精简版或便携版用户如需视频转码与远程桌面，也可运行 `winget install Gyan.FFmpeg`，或将 `ffmpeg.exe` 和 `ffprobe.exe` 放入 Pane 目录下的 `ffmpeg\bin`。已下载安装的用户可直接跳到第 2 步。
+
+静默安装默认跳过 winget。传入 `--install-ffmpeg` 可启用自动安装，传入 `--no-ffmpeg` 可明确跳过 winget。完整版始终包含这两个工具。
 
 **1 · 从源码构建（可选）**
 
@@ -53,11 +56,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
-开发验证会在 `build/` 下生成 Windows 程序和 `pane-debug.apk`。发布脚本先执行 Go vet、Go 测试、Android 单元测试和 lint，再打包 Windows 安装程序、四个带版本信息的 Windows 程序、Linux amd64 信令服务和经 R8 精简的 APK。产物默认位于 `build/release/`，可用 `-OutputDir` 指定其他目录。
+开发验证会在 `build/` 下生成 Windows 程序和 `pane-debug.apk`。发布脚本先执行 Go vet、Go 测试、Android 单元测试和 lint，再打包两种 Windows 安装程序、四个带版本信息的 Windows 程序、Linux amd64 信令服务和经 R8 精简的 APK。产物默认位于 `build/release/`，可用 `-OutputDir` 指定其他目录。
 
 | 发布文件 | 使用方式 |
 | --- | --- |
-| `Pane-Setup-v1.1.0-windows-amd64.exe` | 当前用户安装程序，可选快捷方式，支持升级与卸载。 |
+| `Pane-Setup-v1.1.0-windows-amd64-full.exe` | 离线完整版，内置 FFmpeg 和 FFprobe，推荐首次安装。 |
+| `Pane-Setup-v1.1.0-windows-amd64.exe` | 精简版，可选通过 winget 自动安装 FFmpeg。 |
 | `pane-windows-amd64-v1.1.0.zip` | 解压到固定目录，运行 `Pane.exe` 或命令行工具。 |
 | `pane-v1.1.0-release.apk` | 安装到安卓手机。后续覆盖升级需使用同一签名密钥。 |
 | `pane-signal-linux-amd64-v1.1.0` | 可选的 Linux 信令服务，详见[自托管指南](docs/p6/SIGNALING-SELF-HOST.md)。 |
