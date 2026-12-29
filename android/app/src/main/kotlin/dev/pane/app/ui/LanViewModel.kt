@@ -37,12 +37,16 @@ import dev.pane.app.protocol.Wire
 import dev.pane.app.protocol.hex
 import dev.pane.app.protocol.sha256
 import dev.pane.app.remote.RemoteController
+import dev.pane.app.remote.RemoteAudioDecoder
+import dev.pane.app.remote.RemoteAudioSink
 import dev.pane.app.remote.RemoteFrameSink
 import dev.pane.app.remote.RemoteInput
 import dev.pane.app.transport.*
 import dev.pane.app.transfer.PaneTransferService
 import dev.pane.app.transfer.TransferQueue
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -266,6 +270,9 @@ internal class LanViewModel @JvmOverloads constructor(
     private var remoteDesktopJob: Job? = null
     private var remoteController: RemoteController? = null
     private var remoteJob: Job? = null
+    internal var audioFactory: (() -> Unit) -> RemoteAudioSink = ::RemoteAudioDecoder
+    var remoteMuted by mutableStateOf(false)
+        private set
     private var remoteOrigin: Screen? = null
     var previewGeneration by mutableLongStateOf(0)
         private set
@@ -1213,6 +1220,31 @@ internal class LanViewModel @JvmOverloads constructor(
         folders.save(state)
     }
 
+    fun continueWatching(id: String) = flow {
+        local.await()?.let { emitAll(it.continueWatching(id)) }
+    }
+
+    fun resumeMovie(item: PlaybackProgressEntity) {
+        val client = api ?: return
+        if (!foreground || !state.available || state.screen != Screen.SHARES || state.tab != HostTab.SHARES ||
+            host != item.hostId) return
+        val share = state.shares.firstOrNull { it.canResume(item) } ?: return
+        run { repository ->
+            val entry = try {
+                request { client.stat(share.id, item.relativePath, it) }.also {
+                    if (!it.isVideo || it.name != item.relativePath.substringAfterLast('/') ||
+                        it.version.canonical != item.fileVersionJson) throw MediaVersionMismatchException()
+                }
+            } catch (e: Exception) {
+                // Missing paths may be deliberately reported as an authenticated file denial.
+                if (e !is MediaVersionMismatchException && !(e is LanFailure && (e.status == 404 || e.denied))) throw e
+                withContext(Dispatchers.IO) { repository.discardProgress(item) }
+                return@run note(UiMessage(if (e is LanFailure && e.denied) R.string.share_denied else R.string.source_changed))
+            }
+            play(repository, share, item.relativePath, entry, state.copy(busy = false))
+        }
+    }
+
     fun showShares() {
         resumeLocation = null
         val snapshot = folders.visit(FolderKey(null))
@@ -1321,7 +1353,7 @@ internal class LanViewModel @JvmOverloads constructor(
             (desktop.monitors.isNotEmpty() && desktop.monitors.none { it.index == monitorIndex })) return
 
         val displayId = desktop.monitors.firstOrNull { it.index == monitorIndex }?.displayId
-        val target = client.remoteTarget(monitorIndex, quality, displayId, desktop.holdLeaseSupported)
+        val target = client.remoteTarget(monitorIndex, quality, displayId, desktop.holdLeaseSupported, desktop.enableAudio)
         authorize(gate, client, target) { token ->
             if (state.remoteDesktop !== desktop || state.remoteDesktopLoading || state.remoteSession !== current) return@authorize
             if (token == null) {
@@ -1331,9 +1363,12 @@ internal class LanViewModel @JvmOverloads constructor(
             }
             val previous = remoteJob
             previous?.cancel()
+            remoteController?.closeAudio()
             if (current == null) remoteOrigin = state.screen
             clearPreviews()
-            val controller = RemoteController(client)
+            if (current == null) remoteMuted = false
+            val controller = RemoteController(client, audioFactory)
+            controller.setMuted(remoteMuted)
             remoteController = controller
             state = state.copy(screen = Screen.REMOTE_DESKTOP, remoteSession = null, remoteQuality = quality,
                 remoteDesktopError = null, message = null)
@@ -1341,7 +1376,8 @@ internal class LanViewModel @JvmOverloads constructor(
                 // A PC allows only one live session. Finish the old stop before creating its replacement.
                 if (previous != null) withContext(NonCancellable) { previous.join() }
                 ensureActive()
-                controller.run(monitorIndex, quality, gate, token, displayId, desktop.holdLeaseSupported, onSession = { session ->
+                controller.run(monitorIndex, quality, gate, token, displayId,
+                    desktop.holdLeaseSupported, desktop.enableAudio, onSession = { session ->
                     if (remoteController === controller) state = state.copy(
                         remoteSession = session,
                         remoteDesktop = state.remoteDesktop?.copy(allowInput = session.allowInput, allowClipboard = session.allowClipboard)
@@ -1370,6 +1406,12 @@ internal class LanViewModel @JvmOverloads constructor(
 
     fun remoteCounters() = remoteController?.let { it.decoded to it.bytes }
 
+    fun toggleRemoteMute() {
+        if (!foreground || state.remoteSession?.allowAudio != true) return
+        remoteMuted = !remoteMuted
+        remoteController?.setMuted(remoteMuted)
+    }
+
     fun remoteInput(event: RemoteInput) {
         if (!foreground || state.remoteSession?.allowInput != true) return
         if (remoteController?.offer(event) == false) leaveRemoteControl(UiMessage(R.string.remote_ended))
@@ -1384,6 +1426,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private fun leaveRemoteControl(message: UiMessage? = null) {
         val origin = remoteOrigin ?: return
         remoteOrigin = null
+        remoteController?.closeAudio()
         remoteController = null
         remoteJob?.cancel()
         state = state.copy(screen = origin, remoteSession = null, message = message)
@@ -2270,6 +2313,7 @@ internal class LanViewModel @JvmOverloads constructor(
         val guard = checkNotNull(monitor).guard
         val generation = checkNotNull(hostGeneration)
         val route = routeGeneration
+        val queue = if (entry.kind == FileKind.AUDIO && origin == null) state.audioQueue(computer) else emptyList()
         val request = withContext(Dispatchers.IO) {
             fun connect(onEpoch: (Long) -> Unit) =
                 PaneLanApi(BusinessClient.connect(repository, computer, guard, generation, invalidateCache = onEpoch))
@@ -2289,7 +2333,7 @@ internal class LanViewModel @JvmOverloads constructor(
             PlaybackRequest(movie, if (movie.audioOnly) 0 else withCall { progress.load(it) }, progress, ::connect, {
                 api === client && routeGeneration == route && monitor?.guard === guard && guard.state.isVerified &&
                     repository.isGenerationLive(computer, generation)
-            }) { reason ->
+            }, audioQueue = queue) { reason ->
                 if (api === client) playbackClosed(reason)
             }
         }

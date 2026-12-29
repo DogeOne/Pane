@@ -402,6 +402,11 @@ class PaneRepository internal constructor(
         dao.save(value)
     }
     fun progress(host: String, share: String, path: String) = dao.progress(host, share, path)
+    fun continueWatching(host: String, limit: Int = 20) = dao.continueWatching(host, limit)
+    @Synchronized fun discardProgress(value: PlaybackProgressEntity) {
+        // A delayed stat must not erase a more recent checkpoint at the same path.
+        if (progress(value.hostId, value.shareId, value.relativePath) == value) dao.removeProgress(value)
+    }
     @Synchronized fun save(value: SyncCursorEntity) = active(value.hostId) { _, _ ->
         require(value.lastAckSeq >= (dao.cursor(value.hostId)?.lastAckSeq ?: 0))
         dao.save(value)

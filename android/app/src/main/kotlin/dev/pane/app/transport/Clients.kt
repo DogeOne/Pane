@@ -183,6 +183,9 @@ class BusinessClient internal constructor(
     internal fun remoteStream(id: String, call: MediaCall, read: (java.io.InputStream) -> Unit) =
         client.stream("/v1/remote-desktop/stream", mapOf("sessionId" to id), call, read)
 
+    internal fun remoteAudio(id: String, call: MediaCall, read: (java.io.InputStream) -> Unit) =
+        client.stream("/v1/remote-desktop/audio", mapOf("sessionId" to id), call, read)
+
     internal fun remoteClipboard(id: String, call: MediaCall) =
         client.execute("GET", "/v1/remote-desktop/clipboard", null, query = mapOf("sessionId" to id), mediaCall = call)
 
@@ -217,7 +220,8 @@ class BusinessClient internal constructor(
             "files/upload/start", "files/upload/chunk", "files/upload/commit", "files/upload/status", "files/download/chunk",
             "files/download/finish", "media/original-range", "media/tail-read", "media/start", "media/fmp4-get",
             "media/hls-get", "media/position", "media/cancel", "media/probe", "media/hls-playlist", "media/stop",
-            "media/thumbnail", "media/filmstrip", "media/subtitle", "trash/tag", "trash/restore"))
+            "media/thumbnail", "media/filmstrip", "media/subtitle", "media/sidecars", "media/sidecar-vtt",
+            "trash/tag", "trash/restore"))
         if (route == "trash/tag") {
             val snapshot = value.deepCopy()
             check(gate != null && token != null && gate.consume(token, trashTarget(snapshot)))

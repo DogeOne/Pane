@@ -397,6 +397,36 @@ class TransportTest {
         }
     }
 
+    @Test fun sidecarDiscoveryAndRawWebVttUsePlainPostWithVersionAndNoQuery() {
+        start()
+        val video = fileVersion()
+        val sub = fileVersion(123)
+        val vtt = "WEBVTT\n\n00:00.000 --> 00:04.000\n外部字幕\n"
+        val metadata = """{"fileId":"sub","fileVersion":${sub.canonical},"name":"Movie.zh.srt","format":"srt","language":"zh"}"""
+        enqueue("1", """{"sidecars":[$metadata]}""")
+        server.enqueue(MockResponse.Builder().addHeader("Content-Type", "text/vtt; charset=utf-8").body(vtt).build())
+        server.enqueue(MockResponse.Builder().code(404).body("not found").build())
+        server.enqueue(MockResponse.Builder().addHeader("Content-Type", "text/html").body(vtt).build())
+        api().use { client ->
+            fun checkPost(path: String, id: String, version: FileVersion) {
+                val request = server.takeRequest()
+                assertEquals("POST", request.method)
+                assertEquals("/v1/media/$path", request.target)
+                val fields = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                fields.exactly("fileId", "fileVersion")
+                assertEquals(id, fields.string("fileId"))
+                assertEquals(version.json(), fields["fileVersion"])
+            }
+            val sidecar = client.sidecars("video", video).single()
+            assertEquals(Sidecar("sub", sub, "Movie.zh.srt", "zh", "srt"), sidecar)
+            checkPost("sidecars", "video", video)
+            assertEquals(vtt, client.sidecarVtt(sidecar))
+            checkPost("sidecar-vtt", "sub", sub)
+            assertTrue(client.sidecars("video", video).isEmpty())
+            assertThrows(InvalidResponse::class.java) { client.sidecarVtt(sidecar) }
+        }
+    }
+
     @Test fun probeAndSubtitleUsePlainBoundResponsesAndStrictBase64Url() {
         start()
         val version = fileVersion()

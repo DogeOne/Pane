@@ -12,6 +12,10 @@ import dev.pane.app.transport.BusinessClient
 import dev.pane.app.protocol.*
 import dev.pane.app.player.Movie
 import dev.pane.app.player.ResumeProgress
+import dev.pane.app.ui.canResume
+import dev.pane.app.api.Share
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -90,6 +94,30 @@ class RoomTest {
         assertEquals("10.1.1.2:51123", repo.hosts().first().lanHint)
         repo.revoke("pc")
         assertNull(repo.hosts().first().lanHint)
+    }
+
+    @Test fun continueWatchingFiltersBoundariesHostAndPermissionsAndProtectsNewerWrites() = runBlocking {
+        repo.paired("other", "Laptop", pin, null, secret)
+        fun save(name: String, at: Long, age: Long, host: String = "pc") =
+            PlaybackProgressEntity(host, "videos", name, fileVersion().canonical, at, 120_000, now - age)
+                .also(repo::save)
+        val first = save("first.mp4", 10_000, 1)
+        val second = save("second.mp4", 89_999, 3)
+        val third = save("third.mp4", 50_000, 4)
+        save("early.mp4", 9_999, 0)
+        save("late.mp4", 90_000, 0)
+        save("other.mp4", 30_000, 0, "other")
+        repo.save(first.copy(relativePath = "empty.mp4", durationMs = 0, positionMs = 0))
+        assertEquals(listOf(first, second), repo.continueWatching("pc", 2).first())
+        assertEquals(listOf(first, second, third), repo.continueWatching("pc").first())
+        val allowed = Share("videos", browse = true, stat = true, preview = true)
+        assertTrue(allowed.canResume(first))
+        for (share in listOf(allowed.copy(id = "other"), allowed.copy(browse = false),
+            allowed.copy(stat = false), allowed.copy(preview = false))) assertFalse(share.canResume(first))
+        val latest = save("first.mp4", 20_000, 0)
+        repo.discardProgress(first)
+        repo.discardProgress(second)
+        assertEquals(listOf(latest, third), repo.continueWatching("pc").first())
     }
 
     @Test fun offlineRestartKeepsSyncAndProgress() {

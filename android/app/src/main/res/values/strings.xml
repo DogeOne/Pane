@@ -193,6 +193,15 @@
     <string name="lock_controls">Lock controls</string>
     <string name="unlock_controls">Unlock controls</string>
     <string name="mute">Mute</string>
+    <string name="remote_unmute">Unmute</string>
+    <string name="continue_watching">Continue watching</string>
+    <string name="minutes_left">%1$dm left</string>
+    <string name="previous_track">Previous</string>
+    <string name="next_track">Next</string>
+    <string name="sleep_timer">Sleep timer</string>
+    <string name="sleep_off">Off</string>
+    <string name="sleep_minutes">%1$d min</string>
+    <string name="end_of_item">End of item</string>
     <string name="unmute">Unmute</string>
     <string name="speed_boost">2× speed</string>
     <string name="quality_choice">Quality, %1$s</string>

@@ -58,10 +58,40 @@ private val picture = byteArrayOf(0, 0, 0, 1, 0x65, 0x21)
 private fun packet(flags: Int, pts: Long, payload: ByteArray = picture) =
     Buffer().writeInt(payload.size).writeByte(flags).writeLong(pts).write(payload).readByteArray()
 
+private fun audioPacket(flags: Int, pts: Long, payload: ByteArray = byteArrayOf()) =
+    Buffer().writeByte(flags).writeLongLe(pts).writeIntLe(payload.size).write(payload).readByteArray()
+
+private val audioPackets = audioPacket(FLAG_AUDIO_CONFIG, 0, byteArrayOf(0x11, 0x90.toByte())) +
+    audioPacket(FLAG_AUDIO_HEARTBEAT, 42) + audioPacket(FLAG_AUDIO_FRAME, 0x102030405060708L, byteArrayOf(3, 2, 1))
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], shadows = [ServerSocketShadow::class])
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class RemoteControlTest {
+    @Test fun audioUsesLittleEndianHeaderWithBoundedPayloadAndDistinctHeartbeats() {
+        val input = audioPackets.inputStream()
+        val config = RemoteAudioReader.readFrame(input)!!
+        assertEquals(1, config.flags)
+        assertArrayEquals(byteArrayOf(0x11, 0x90.toByte()), config.payload)
+        val beat = RemoteAudioReader.readFrame(input)!!
+        assertEquals(4, beat.flags)
+        assertTrue(beat.payload.isEmpty())
+        val frame = RemoteAudioReader.readFrame(input)!!
+        assertEquals(2, frame.flags)
+        assertEquals(0x102030405060708L, frame.ptsUs)
+        assertArrayEquals(byteArrayOf(3, 2, 1), frame.payload)
+        assertNull(RemoteAudioReader.readFrame(input))
+        val large = audioPacket(FLAG_AUDIO_FRAME, 0, ByteArray(65536))
+        assertEquals(65536, RemoteAudioReader.readFrame(large.inputStream())!!.payload.size)
+        assertThrows(EOFException::class.java) { RemoteAudioReader.readFrame(large.copyOf(30).inputStream()) }
+        for (invalid in listOf(audioPacket(FLAG_AUDIO_CONFIG, 0, byteArrayOf(0, 0)),
+            audioPacket(FLAG_AUDIO_HEARTBEAT, 0, byteArrayOf(1)), audioPacket(FLAG_AUDIO_FRAME, 0),
+            Buffer().writeByte(2).writeLongLe(0).writeIntLe(65537).readByteArray(),
+            Buffer().writeByte(2).writeLongLe(0).writeIntLe(-1).readByteArray())) {
+            assertThrows(InvalidResponse::class.java) { RemoteAudioReader.readFrame(invalid.inputStream()) }
+        }
+    }
+
     @Test fun annexBFramingPreservesFlagsTimestampAndHeartbeats() {
         val pts = 0x0102030405060708L
         val input = (packet(FLAG_KEYFRAME or FLAG_CONFIG, pts) + packet(0, pts + 1) +
@@ -298,6 +328,19 @@ class RemoteControlTest {
         override fun close() { closed.incrementAndGet() }
     }
 
+    private class AudioSink : RemoteAudioSink {
+        val received = CopyOnWriteArrayList<RemoteFrame>()
+        val closed = AtomicInteger()
+        var gain = 1f
+        var fail = false
+        override fun submit(frame: RemoteFrame) {
+            check(!fail)
+            received.add(frame)
+        }
+        override fun setMuted(muted: Boolean) { gain = if (muted) 0f else 1f }
+        override fun close() { closed.incrementAndGet() }
+    }
+
     private inner class Fixture : Closeable {
         val app = RuntimeEnvironment.getApplication()
         private val db = Room.inMemoryDatabaseBuilder(app, PaneDatabase::class.java).allowMainThreadQueries().build()
@@ -319,6 +362,13 @@ class RemoteControlTest {
             result(approve)
         }, { 10L }, openPolicy = Policy.STRONG_OR_CREDENTIAL, requireUnlock = false)
         @Volatile var status = DESKTOP
+        val audio = AudioSink()
+        lateinit var outputFailed: () -> Unit
+        @Volatile var grantAudio = false
+        fun enableAudio(supported: Boolean = true, allowed: Boolean = true) {
+            status = DESKTOP.dropLast(1) + ""","audioSupported":$supported,"allowAudio":$allowed}"""
+            grantAudio = true
+        }
         @Volatile var leaseMs: Int? = null
         @Volatile var viewOnly = false
         @Volatile var denial: Pair<String, MockResponse>? = null
@@ -345,10 +395,18 @@ class RemoteControlTest {
                         "/session" -> {
                             val index = request.json().number("monitorIndex")
                             val lease = leaseMs?.let { ""","holdLeaseMs":$it""" }.orEmpty()
+                            val audio = if (grantAudio) ""","allowAudio":true""" else ""
                             response.body("""{"sessionId":"sid-$index","monitorIndex":$index,"sourceWidth":1920,
                                 "sourceHeight":1080,"streamWidth":1280,"streamHeight":720,"fps":30,
-                                "encoder":"libx264","allowInput":${!viewOnly},"allowClipboard":${!viewOnly}$lease}""").build()
+                                "encoder":"libx264","allowInput":${!viewOnly},"allowClipboard":${!viewOnly}$lease$audio}""").build()
                         }
+                        "/audio" -> response.body(object : MockResponseBody {
+                            override val contentLength = -1L
+                            override fun writeTo(sink: BufferedSink) {
+                                sink.write(audioPackets).flush()
+                                unblock.await(15, TimeUnit.SECONDS)
+                            }
+                        }).build()
                         "/stream" -> response.body(object : MockResponseBody {
                             private val first = packet(FLAG_KEYFRAME, 1234)
                             override val contentLength = if (replacementFrames) -1L else first.size.toLong() + 13
@@ -390,6 +448,7 @@ class RemoteControlTest {
                 }
             }
             vm = ViewModelProvider.create(store, factory)[LanViewModel::class]
+            vm.audioFactory = { outputFailed = it; audio }
             await { vm.state.computers.isNotEmpty() }
             vm.connect(pc, "")
             await { vm.state.available && !vm.state.busy }
@@ -542,6 +601,96 @@ class RemoteControlTest {
         assertFalse(info.activeSession)
         assertEquals(0, info.defaultMonitor)
         assertEquals(RemoteMonitor(1, "Side", 1280, 720, -1280, -10), info.monitors.last())
+    }
+
+    @Test fun audioRequiresBothStatusFlagsAndAnExplicitSessionGrant() {
+        for ((supported, allowed) in listOf(false to true, true to false, true to true)) Fixture().use { f ->
+            f.enableAudio(supported, allowed)
+            f.grantAudio = false
+            f.connect()
+            f.start()
+            val body = f.requests.single { it.target == "$REMOTE/session" }.json()
+            if (supported && allowed) assertTrue(body["enableAudio"].asBoolean)
+            else assertFalse(body.has("enableAudio"))
+            assertFalse(f.vm.state.remoteSession!!.allowAudio)
+            assertEquals(0, f.count("/audio"))
+            f.vm.back()
+            await { f.count("/stop") == 1 }
+        }
+    }
+
+    @Test fun muteNeverReattachesAndLeavingSynchronouslyClosesAudioWhileReadIsBlocked() {
+        for (background in listOf(false, true)) Fixture().use { f ->
+            f.enableAudio()
+            f.connect()
+            f.start()
+            val video = f.display()
+            await { f.audio.received.size == 2 }
+            assertEquals(listOf(FLAG_AUDIO_CONFIG, FLAG_AUDIO_FRAME), f.audio.received.map { it.flags })
+            assertEquals("GET", f.requests.single { it.target == "$REMOTE/audio?sessionId=sid-0" }.method)
+            f.vm.toggleRemoteMute()
+            assertEquals(0f, f.audio.gain)
+            f.vm.toggleRemoteMute()
+            assertEquals(1f, f.audio.gain)
+            assertEquals(1, f.count("/audio"))
+            assertEquals(0, video.closed.get())
+            if (background) f.vm.background() else f.vm.back()
+            assertEquals(1, f.audio.closed.get())
+            await { f.count("/stop") == 1 && video.closed.get() == 1 }
+            assertEquals(1, f.audio.closed.get())
+        }
+    }
+
+    @Test fun asynchronousOutputFailureDuringSilenceDowngradesTheLiveSession() = Fixture().use { f ->
+        f.enableAudio()
+        f.connect()
+        f.start()
+        val video = f.display()
+        await { f.audio.received.size == 2 }
+        f.outputFailed()
+        await { f.vm.state.remoteSession?.allowAudio == false }
+        assertEquals(1, f.audio.closed.get())
+        assertEquals(0, video.closed.get())
+        assertEquals(1, f.count("/stream"))
+        assertEquals(0, f.count("/stop"))
+        f.vm.back()
+        await { f.count("/stop") == 1 }
+    }
+
+    @Test fun bareAudioDenialRejectsTheRouteAndClosesTheRemoteSession() = Fixture().use { f ->
+        f.enableAudio()
+        f.denial = "/audio" to MockResponse.Builder().code(403).build()
+        f.connect()
+        // The refusal can arrive before the UI has observed the initial session.
+        f.vm.startRemoteControl(f.gate, 0, RemoteQuality.BALANCED)
+        await { f.vm.state.connection == Connection.UNVERIFIED && f.count("/stop") == 1 }
+        assertEquals("GET", f.requests.single { it.target == "$REMOTE/audio?sessionId=sid-0" }.method)
+        assertEquals(R.string.route_refused, f.vm.state.message?.id)
+        assertNull(f.vm.state.remoteSession)
+        assertEquals(1, f.audio.closed.get())
+    }
+
+    @Test fun optionalAudioFailuresNeverStopVideoInputOrThePairedRoute() {
+        for ((status, code) in listOf(403 to """{"code":"remote_audio_disabled"}""",
+            403 to "remote_audio_disabled", 404 to "", 409 to "audio_attached",
+            503 to "audio_unavailable", 200 to "", 200 to "codec")) Fixture().use { f ->
+            f.enableAudio()
+            if (code == "codec") f.audio.fail = true
+            else f.denial = "/audio" to MockResponse.Builder().code(status).body(code).build()
+            f.connect()
+            f.start()
+            val video = f.display()
+            await { f.vm.state.remoteSession?.allowAudio == false }
+            assertEquals(1, f.count("/audio"))
+            assertEquals(1, f.audio.closed.get())
+            assertEquals(0, video.closed.get())
+            assertEquals(0, f.count("/stop"))
+            assertTrue(f.vm.state.remoteSession!!.allowInput)
+            assertEquals(Connection.VERIFIED, f.vm.state.connection)
+            assertEquals("from PC 你好", f.clipboard(null))
+            f.vm.back()
+            await { f.count("/stop") == 1 }
+        }
     }
 
     @Test fun authorizationIsStrongSingleUseAndBoundToTheRequestedMonitorAndPreset() = Fixture().use { f ->
@@ -966,12 +1115,15 @@ class RemoteControlTest {
     }
 
     @Test fun unauthorizedControlRequestRetiresPairingAndStream() = Fixture().use { f ->
+        f.enableAudio()
         f.connect()
         f.start()
         val sink = f.display()
+        await { f.audio.received.size == 2 }
         f.denial = "/input" to MockResponse.Builder().code(401).build()
         f.vm.remoteInput(RemoteInput.Key(27))
         await { sink.closed.get() == 1 && f.vm.state.connection == Connection.REVOKED }
+        assertEquals(1, f.audio.closed.get())
         assertNull(f.vm.state.remoteSession)
         assertEquals(Screen.COMPUTERS, f.vm.state.screen)
     }

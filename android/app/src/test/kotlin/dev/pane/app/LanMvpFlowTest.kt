@@ -36,6 +36,7 @@ import dev.pane.app.auth.Policy
 import dev.pane.app.auth.Prompt
 import dev.pane.app.data.PaneDatabase
 import dev.pane.app.data.PaneRepository
+import dev.pane.app.data.PlaybackProgressEntity
 import dev.pane.app.lan.*
 import dev.pane.app.netguard.DirectPathState
 import dev.pane.app.netguard.MonitoredPath
@@ -1098,6 +1099,46 @@ class LanMvpFlowTest {
         assertSame(player, vm.playback?.player)
         assertEquals(1f, player.volume, 0f)
         vm.back()
+    }
+
+    @Test fun shelfChecksLiveVersionResumesAndReturnsToSharesAndDropsMissingItems() {
+        val service = Robolectric.buildService(PanePlaybackService::class.java).create()
+        try {
+            Fixture().use { f ->
+                with(f) {
+                    shadowOf(app).setComponentNameAndServiceForBindService(
+                        ComponentName(app, PanePlaybackService::class.java),
+                        service.get().onBind(Intent(PanePlaybackService.LOCAL)))
+                    server.serveMovie()
+                    val normal = server.dispatcher
+                    server.dispatcher = object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            if (request.target == "/v1/media/probe") return MockResponse.Builder().body(
+                                """{"durationMs":120000,"bitrate":321,"container":"mov","tracks":[]}""").build()
+                            if (request.target == "/v1/files/stat" && request.body!!.utf8().contains("missing.mp4"))
+                                return MockResponse.Builder().code(404).build()
+                            return normal.dispatch(request)
+                        }
+                    }
+                    val item = PlaybackProgressEntity(saved.id, "videos", "film.mp4", fileVersion().canonical,
+                        25_000, 120_000, 123)
+                    val stale = item.copy(relativePath = "missing.mp4")
+                    repo.save(item)
+                    repo.save(stale)
+                    connectHost()
+                    vm.resumeMovie(stale)
+                    await { !vm.state.busy }
+                    assertNull(repo.progress(saved.id, "videos", stale.relativePath))
+                    assertTrue(vm.state.available)
+                    vm.resumeMovie(item)
+                    await { vm.state.screen == Screen.PLAYER || vm.state.message != null }
+                    assertEquals(25_000L, vm.playback?.player?.currentPosition)
+                    vm.back()
+                    assertEquals(Screen.SHARES, vm.state.screen)
+                    assertTrue(vm.state.available)
+                }
+            }
+        } finally { service.destroy() }
     }
 
     @Test fun audioChoosesOriginalWithoutVideoProbeOrTranscode() {

@@ -35,8 +35,10 @@ data class RemoteDesktop(
     val nativeSupported: Boolean = false, val nativeEnabled: Boolean = false, val desktopOperable: Boolean = false,
     val allowInput: Boolean = false, val allowClipboard: Boolean = false, val activeSession: Boolean = false,
     val monitors: List<RemoteMonitor> = emptyList(),
-    val holdLeaseSupported: Boolean = false
+    val holdLeaseSupported: Boolean = false,
+    val allowAudio: Boolean = false, val audioSupported: Boolean = false
 ) {
+    val enableAudio get() = audioSupported && allowAudio
     val nativeReady get() = nativeSupported && nativeEnabled && desktopOperable
     val defaultMonitor get() = (monitors.firstOrNull { it.primary } ?: monitors.firstOrNull())?.index ?: 0
 
@@ -54,7 +56,7 @@ enum class RemoteQuality(val maxWidth: Int, val fps: Int, val bitrateKbps: Int) 
 data class RemoteControlSession(
     val sessionId: String, val monitorIndex: Int, val sourceWidth: Int, val sourceHeight: Int,
     val streamWidth: Int, val streamHeight: Int, val fps: Int, val encoder: String,
-    val allowInput: Boolean, val allowClipboard: Boolean, val holdLeaseMs: Int = 0
+    val allowInput: Boolean, val allowClipboard: Boolean, val holdLeaseMs: Int = 0, val allowAudio: Boolean = false
 )
 
 data class Share(val id: String, val browse: Boolean, val stat: Boolean, val preview: Boolean,
@@ -98,9 +100,10 @@ data class Filmstrip(val durationMs: Long, val frameWidth: Int, val frameHeight:
                      val rows: Int, val timestampsMs: List<Long>, val bytes: ByteArray)
 
 data class Probe(val durationMs: Long, val container: String, val bitrate: Long, val tracks: List<Track>)
+data class Sidecar(val fileId: String, val version: FileVersion, val name: String, val language: String?, val format: String)
 data class Track(val index: Long, val type: String, val codec: String,
-                 val language: String? = null, val subtitleKind: String? = null) {
-    val id get() = index.toString()
+                 val language: String? = null, val subtitleKind: String? = null, val sidecar: Sidecar? = null) {
+    val id get() = sidecar?.let { "sidecar:${it.fileId}" } ?: index.toString()
 }
 data class SavedProgress(val version: FileVersion, val positionMs: Long, val durationMs: Long, val updatedAt: Instant)
 data class Timeline(val duration: Long, val position: Long, val start: Long, val end: Long, val segmentStart: Long) {

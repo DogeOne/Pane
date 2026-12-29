@@ -10,6 +10,7 @@ import dev.pane.app.data.IdempotencyLedgerEntity
 import dev.pane.app.data.LedgerState
 import dev.pane.app.protocol.*
 import dev.pane.app.remote.RemoteFrame
+import dev.pane.app.remote.RemoteAudioReader
 import dev.pane.app.remote.RemoteInput
 import dev.pane.app.remote.RemoteStreamReader
 import dev.pane.app.transport.BusinessClient
@@ -159,11 +160,12 @@ private fun JsonObject.coordinate(field: String): Int {
 }
 
 private fun remoteOptions(monitorIndex: Int, quality: RemoteQuality, displayId: String?,
-                          holdLeaseSupported: Boolean) = JsonObject().apply {
+                          holdLeaseSupported: Boolean, enableAudio: Boolean) = JsonObject().apply {
     require(monitorIndex >= 0)
     addProperty("monitorIndex", monitorIndex)
     if (!displayId.isNullOrBlank()) addProperty("displayId", displayId)
     if (holdLeaseSupported) addProperty("holdLeaseMs", 4000)
+    if (enableAudio) addProperty("enableAudio", true)
     addProperty("maxWidth", quality.maxWidth)
     addProperty("fps", quality.fps)
     addProperty("bitrateKbps", quality.bitrateKbps)
@@ -174,9 +176,9 @@ private fun Reply.remoteChecked(expected: Int = 200): JsonElement? {
     val obj = body as? JsonObject
     val code = ((obj?.get("code") ?: obj?.get("error") ?: body) as? JsonPrimitive)?.takeIf { it.isString }?.asString
     val recognized = when (code) {
-        "remote_control_disabled", "remote_input_disabled", "remote_clipboard_disabled" -> status == 403
-        "desktop_unavailable", "clipboard_no_text", "monitor_changed" -> status == 409
-        "ffmpeg_unavailable" -> status == 503
+        "remote_control_disabled", "remote_input_disabled", "remote_clipboard_disabled", "remote_audio_disabled" -> status == 403
+        "desktop_unavailable", "clipboard_no_text", "monitor_changed", "audio_attached" -> status == 409
+        "ffmpeg_unavailable", "audio_unavailable" -> status == 503
         else -> false
     }
     if (recognized) throw LanFailure(status, code)
@@ -242,6 +244,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
                     desktopOperable = optionalFlag("desktopOperable"),
                     allowInput = optionalFlag("allowInput"),
                     allowClipboard = optionalFlag("allowClipboard"),
+                    allowAudio = optionalFlag("allowAudio"),
+                    audioSupported = optionalFlag("audioSupported"),
                     holdLeaseSupported = optionalFlag("holdLeaseSupported"),
                     activeSession = optionalFlag("activeSession"),
                     monitors = get("monitors")?.takeUnless { it.isJsonNull }?.asJsonArray?.map { el ->
@@ -257,20 +261,22 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     }
 
     fun remoteTarget(monitorIndex: Int, quality: RemoteQuality, displayId: String? = null,
-                     holdLeaseSupported: Boolean = false) =
-        client.remoteTarget(remoteOptions(monitorIndex, quality, displayId, holdLeaseSupported))
+                     holdLeaseSupported: Boolean = false, enableAudio: Boolean = false) =
+        client.remoteTarget(remoteOptions(monitorIndex, quality, displayId, holdLeaseSupported, enableAudio))
 
     fun startRemoteControl(monitorIndex: Int, quality: RemoteQuality, gate: AuthGate, token: OperationAuthToken,
                            call: MediaCall = MediaCall(), displayId: String? = null,
-                           holdLeaseSupported: Boolean = false): RemoteControlSession {
-        val reply = client.startRemote(remoteOptions(monitorIndex, quality, displayId, holdLeaseSupported), gate, token, call)
+                           holdLeaseSupported: Boolean = false, enableAudio: Boolean = false): RemoteControlSession {
+        val options = remoteOptions(monitorIndex, quality, displayId, holdLeaseSupported, enableAudio)
+        val reply = client.startRemote(options, gate, token, call)
         return decode {
             with(reply.remoteChecked()!!.asJsonObject) {
                 RemoteControlSession(id("sessionId"), Math.toIntExact(number("monitorIndex")),
                     positiveInt("sourceWidth"), positiveInt("sourceHeight"), positiveInt("streamWidth"),
                     positiveInt("streamHeight"), positiveInt("fps"), string("encoder"),
                     flag("allowInput"), flag("allowClipboard"),
-                    if (holdLeaseSupported && has("holdLeaseMs")) Math.toIntExact(number("holdLeaseMs")) else 0)
+                    if (holdLeaseSupported && has("holdLeaseMs")) Math.toIntExact(number("holdLeaseMs")) else 0,
+                    enableAudio && optionalFlag("allowAudio"))
             }
         }
     }
@@ -279,6 +285,15 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         client.remoteStream(sessionId, call) { input ->
             while (!call.isCancelled) {
                 val next = RemoteStreamReader.readFrame(input) ?: break
+                if (!call.isCancelled) frame(next)
+            }
+        }.remoteChecked()
+    }
+
+    fun streamRemoteAudio(sessionId: String, call: MediaCall, frame: (RemoteFrame) -> Unit) {
+        client.remoteAudio(sessionId, call) { input ->
+            while (!call.isCancelled) {
+                val next = RemoteAudioReader.readFrame(input) ?: break
                 if (!call.isCancelled) frame(next)
             }
         }.remoteChecked()
@@ -733,6 +748,21 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
                     }
                 })
         }
+    }
+
+    fun sidecars(fileId: String, version: FileVersion, call: MediaCall = MediaCall()): List<Sidecar> = decode {
+        val reply = client.post("media/sidecars", source(fileId, version), call)
+        if (reply.status == 404) return@decode emptyList()
+        reply.checked()!!.asJsonObject.getAsJsonArray("sidecars").map {
+            with(it.asJsonObject) {
+                Sidecar(id("fileId"), version(), string("name").also { name -> require(validName(name)) },
+                    if (has("language")) string("language") else null, string("format"))
+            }
+        }
+    }
+
+    fun sidecarVtt(sidecar: Sidecar, call: MediaCall = MediaCall()): String = decode {
+        client.post("media/sidecar-vtt", source(sidecar.fileId, sidecar.version), call).checked()!!.asString
     }
 
     fun subtitle(fileId: String, version: FileVersion, trackId: String, call: MediaCall = MediaCall()): String = decode {

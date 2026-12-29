@@ -5,6 +5,7 @@ package dev.pane.app.player
 import android.content.Context
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.AudioAttributes
@@ -33,8 +34,13 @@ internal data class PlaybackRequest(
     val movie: Movie, val resume: Long, val progress: ResumeProgress,
     val connect: ((Long) -> Unit) -> PaneLanApi,
     val routeValid: () -> Boolean = { true },
+    val audioQueue: List<Movie> = emptyList(),
     val finished: (PlaybackCloseReason) -> Unit
 )
+
+internal enum class SleepTimer(val minutes: Int = 0) {
+    OFF, FIFTEEN(15), THIRTY(30), SIXTY(60), END_OF_ITEM
+}
 
 // Container track numbers in Format.id are not ffprobe stream indices. Progressive
 // extractors expose streams in file order, but can omit unsupported streams.
@@ -85,8 +91,16 @@ internal class PlaybackController(context: Context) : Player.Listener {
             .setBackBuffer(10_000, true).build())
         .build()
     val player = UnifiedTimelinePlayer(exo, ::seek) { finish() }
-    private var current: PlaybackRequest? = null
+    private var current by mutableStateOf<PlaybackRequest?>(null)
     val movie get() = current?.movie
+    val queueSize get() = current?.audioQueue?.size ?: 0
+    val queueIndex get() = current?.let { it.audioQueue.indexOf(it.movie) } ?: -1
+    var sleepTimer by mutableStateOf(SleepTimer.OFF)
+        private set
+    var sleepRemainingMs by mutableLongStateOf(0L)
+        private set
+    private var sleepDeadline = 0L
+    private var sleepJob: Job? = null
     private var opening: Job? = null
     private var starting: Pair<PaneLanApi, MediaCall>? = null
     private var loads: MediaLoads? = null
@@ -101,6 +115,9 @@ internal class PlaybackController(context: Context) : Player.Listener {
     var subtitleUnavailable by mutableStateOf(false)
         private set
     private var subtitleLoad: Job? = null
+    private var discovery: Job? = null
+    private var externalTracks by mutableStateOf<List<Track>?>(null)
+    val subtitleTracks get() = movie?.subtitleTracks.orEmpty() + externalTracks.orEmpty()
     private var restoreOriginal = false
     private val bitmapId get() = movie?.subtitleTracks?.firstOrNull {
         it.id == selectedSubtitleTrackId && it.subtitleKind == "bitmap"
@@ -143,14 +160,48 @@ internal class PlaybackController(context: Context) : Player.Listener {
 
     fun play(request: PlaybackRequest) {
         finish()
+        // The service reuses ExoPlayer across media. A muted video must not silence a new song.
+        if (request.movie.audioOnly) exo.volume = 1f
+        playItem(request)
+    }
+
+    private fun playItem(request: PlaybackRequest) {
         current = request
         val time = if (request.movie.audioOnly) PlaybackTimelineCoordinator.streamingAudio()
             else PlaybackTimelineCoordinator(request.movie.duration)
         player.clock = time
-        // The service reuses ExoPlayer across media. A muted video must not silence a new song.
-        if (request.movie.audioOnly) exo.volume = 1f
         exo.playWhenReady = true
         start(time.restart(request.resume, Quality.ORIGINAL))
+    }
+
+    fun moveAudio(delta: Int) {
+        val request = current ?: return
+        val index = queueIndex
+        if (!request.movie.audioOnly || index < 0 || (delta != -1 && delta != 1)) return
+        val next = request.audioQueue.getOrNull(index + delta) ?: return
+        // Reuse only the route and service binding. acquire() verifies this sibling's path and version.
+        playItem(request.copy(movie = next, resume = 0))
+    }
+
+    fun setTimer(timer: SleepTimer) {
+        sleepJob?.cancel()
+        sleepJob = null
+        sleepTimer = timer
+        sleepRemainingMs = timer.minutes * 60_000L
+        if (timer.minutes == 0) return
+        sleepDeadline = SystemClock.elapsedRealtime() + sleepRemainingMs
+        sleepJob = main.launch {
+            while (sleepRemainingMs > 0) {
+                delay(minOf(1_000L, sleepRemainingMs))
+                sleepRemainingMs = (sleepDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+            }
+            pauseForSleep()
+        }
+    }
+
+    private fun pauseForSleep() {
+        setTimer(SleepTimer.OFF)
+        exo.pause()
     }
 
     fun checkpoint(completed: Boolean = player.playbackState == Player.STATE_ENDED) {
@@ -212,7 +263,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
         val request = current ?: return
         val time = player.clock ?: return
         if (trackId == selectedSubtitleTrackId) return
-        val track = request.movie.subtitleTracks.find { it.id == trackId }
+        val track = subtitleTracks.find { it.id == trackId }
         if (trackId != "none" && track == null) return
         val burning = bitmapId != null
         clearSubtitles()
@@ -226,7 +277,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
             restartTracks(time, if (restoreOriginal) Quality.ORIGINAL else time.quality)
             restoreOriginal = false
         }
-        if (track != null) loadSubtitles(request, trackId)
+        if (track != null) loadSubtitles(request, track)
     }
 
     private fun clearSubtitles() {
@@ -237,7 +288,30 @@ internal class PlaybackController(context: Context) : Player.Listener {
         subtitleUnavailable = false
     }
 
-    private fun loadSubtitles(request: PlaybackRequest, trackId: String) {
+    private fun Exception.rejectsPlaybackRoute() = this is HostKeyChangedException ||
+        this is LanFailure && (status == 401 || status == 403 && !denied)
+
+    private fun discoverSidecars(media: MediaLoads, entry: Entry) {
+        if (movie?.audioOnly != false || externalTracks != null) return
+        discovery = main.launch {
+            externalTracks = try {
+                withCall { media.api.sidecars(entry.fileId, entry.version, it) }.map {
+                    Track(-1, "subtitle", it.format, it.language, "text", it)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isActive || loads !== media) return@launch
+                if (e.rejectsPlaybackRoute()) {
+                    failed(e)
+                    return@launch
+                }
+                emptyList()
+            }
+        }
+    }
+
+    private fun loadSubtitles(request: PlaybackRequest, track: Track) {
         subtitleLoad = main.launch {
             try {
                 // A separate short-lived grant survives playback restarts. withCall
@@ -245,7 +319,17 @@ internal class PlaybackController(context: Context) : Player.Listener {
                 val vtt = withContext(Dispatchers.IO) {
                     request.connect {}.use { client ->
                         val entry = client.playbackEntry(request.movie)
-                        val text = withCall { client.subtitle(entry.fileId, entry.version, trackId, it) }
+                        val sidecar = track.sidecar
+                        val text = if (sidecar == null) {
+                            withCall { client.subtitle(entry.fileId, entry.version, track.id, it) }
+                        } else {
+                            // File IDs expire and belong to their granting connection. Re-resolve by
+                            // name and version before loading on this independent subtitle connection.
+                            val fresh = withCall { client.sidecars(entry.fileId, entry.version, it) }.single {
+                                it.name == sidecar.name && it.version == sidecar.version
+                            }
+                            withCall { client.sidecarVtt(fresh, it) }
+                        }
                         if (client.mediaRevision != 0L) throw MediaVersionMismatchException()
                         text
                     }
@@ -255,7 +339,8 @@ internal class PlaybackController(context: Context) : Player.Listener {
                 throw e
             } catch (e: Exception) {
                 if (!isActive || current !== request) return@launch
-                if (e is HostKeyChangedException || e is MediaVersionMismatchException || e is LanFailure && e.unauthorized()) {
+                if (e.rejectsPlaybackRoute() ||
+                    track.sidecar == null && (e is MediaVersionMismatchException || e is LanFailure && e.denied)) {
                     failed(e)
                 } else {
                     selectedSubtitleTrackId = "none"
@@ -283,6 +368,8 @@ internal class PlaybackController(context: Context) : Player.Listener {
     }
 
     private fun retire(session: String?) {
+        discovery?.cancel()
+        discovery = null
         warming?.cancel()
         warming = null
         heartbeat?.cancel()
@@ -413,6 +500,7 @@ internal class PlaybackController(context: Context) : Player.Listener {
                 }
                 loads = media
                 installed = true
+                discoverSidecars(media, entry)
                 val session = time.sessionId
                 val update: (Timeline) -> Unit = { window ->
                     main.launch {
@@ -481,7 +569,15 @@ internal class PlaybackController(context: Context) : Player.Listener {
     }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
-        if (playbackState == Player.STATE_ENDED) checkpoint(completed = true)
+        if (playbackState != Player.STATE_ENDED || current == null) return
+        checkpoint(completed = true)
+        if (sleepTimer == SleepTimer.END_OF_ITEM ||
+            sleepTimer.minutes > 0 && SystemClock.elapsedRealtime() >= sleepDeadline) {
+            pauseForSleep()
+        } else if (movie?.audioOnly == true && exo.playWhenReady) {
+            if (queueIndex >= 0 && queueIndex + 1 < queueSize) moveAudio(1)
+            else exo.pause()
+        }
     }
 
     private fun LanFailure.unauthorized() = denied || status == 401 || status == 403
@@ -503,6 +599,8 @@ internal class PlaybackController(context: Context) : Player.Listener {
         val request = current ?: return
         if (save) checkpoint()
         current = null
+        setTimer(SleepTimer.OFF)
+        externalTracks = null
         clearSubtitles()
         restoreOriginal = false
         selectedAudioTrackId = "default"

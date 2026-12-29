@@ -10,6 +10,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -34,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import dev.pane.app.R
 import dev.pane.app.api.*
 import dev.pane.app.auth.AuthGate
+import dev.pane.app.data.PlaybackProgressEntity
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.abs
@@ -78,6 +81,11 @@ private val SortBy.labelRes get() = when (this) {
             return
         }
     }
+    val shelf = if (state.share == null && state.activeHostId != null) key(state.activeHostId) {
+        val records by remember(vm) { vm.continueWatching(state.activeHostId) }.collectAsState(emptyList())
+        records.filter { item -> state.shares.any { it.canResume(item) } }
+    } else emptyList()
+    val headerCount = if (shelf.isEmpty()) 0 else 1
     val search = state.share?.search == true && (state.searchOpen || state.query != null)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (state.share != null && state.query == null) SortMenu(state, vm)
@@ -117,10 +125,11 @@ private val SortBy.labelRes get() = when (this) {
                 }
                 LazyVerticalGrid(GridCells.Fixed(cols), Modifier.fillMaxSize(), state = layout, contentPadding = padding,
                     horizontalArrangement = spacing, verticalArrangement = spacing) {
-                    items(count) { Tile(vm, state, it, true, it in visible) }
+                    if (shelf.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { ContinueWatching(vm, shelf) }
+                    items(count) { Tile(vm, state, it, true, it + headerCount in visible) }
                     if (state.nextCursor != null) item(span = { GridItemSpan(maxLineSpan) }) { More(vm, state) }
                 }
-                FastScrollbar(count, { layout.firstVisibleItemIndex }) { layout.requestScrollToItem(it) }
+                FastScrollbar(count + headerCount, { layout.firstVisibleItemIndex }) { layout.requestScrollToItem(it) }
             } else {
                 val layout = remember { LazyListState(initial.firstVisibleItemIndex, initial.firstVisibleItemScrollOffset) }
                 val visible by remember { derivedStateOf { layout.layoutInfo.visibleItemsInfo.map { it.index }.toSet() } }
@@ -129,10 +138,32 @@ private val SortBy.labelRes get() = when (this) {
                 }
                 LazyColumn(Modifier.fillMaxSize(), state = layout, contentPadding = padding,
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(count) { Tile(vm, state, it, false, it in visible) }
+                    if (shelf.isNotEmpty()) item { ContinueWatching(vm, shelf) }
+                    items(count) { Tile(vm, state, it, false, it + headerCount in visible) }
                     if (state.nextCursor != null) item { More(vm, state) }
                 }
-                FastScrollbar(count, { layout.firstVisibleItemIndex }) { layout.requestScrollToItem(it) }
+                FastScrollbar(count + headerCount, { layout.firstVisibleItemIndex }) { layout.requestScrollToItem(it) }
+            }
+        }
+    }
+}
+
+@Composable private fun ContinueWatching(vm: LanViewModel, records: List<PlaybackProgressEntity>) {
+    Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.continue_watching), style = MaterialTheme.typography.titleSmall)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(records) { item ->
+                FilledTonalButton(onClick = { vm.resumeMovie(item) }, enabled = !vm.state.busy,
+                    modifier = Modifier.width(188.dp), shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(14.dp, 10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(item.relativePath.substringAfterLast('/'), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        LinearProgressIndicator(progress = { item.positionMs.toFloat() / item.durationMs },
+                            modifier = Modifier.fillMaxWidth())
+                        Text(stringResource(R.string.minutes_left, (item.durationMs - item.positionMs + 59_999) / 60_000),
+                            style = MaterialTheme.typography.labelSmall)
+                    }
+                }
             }
         }
     }
