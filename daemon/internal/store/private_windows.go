@@ -20,12 +20,7 @@ func OpenLedgerDB(path string) (*sql.DB, func() error, error) {
 	if _, err = prepareAnchor(abs); err != nil {
 		return nil, nil, err
 	}
-	name, err := windows.UTF16PtrFromString(abs + ".lock")
-	if err != nil {
-		return nil, nil, err
-	}
-	h, err := windows.CreateFile(name, windows.GENERIC_READ, 0, nil, windows.OPEN_ALWAYS,
-		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	h, err := lockLedger(abs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -43,4 +38,15 @@ func OpenLedgerDB(path string) (*sql.DB, func() error, error) {
 		return nil, nil, errors.New("ledger WAL unavailable")
 	}
 	return db, closeDB, nil
+}
+
+// Offline repair must hold exactly the same no-share handle as the daemon,
+// without opening the operations database or running its recovery code.
+func lockLedger(abs string) (windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(abs + ".lock")
+	if err != nil {
+		return 0, err
+	}
+	return windows.CreateFile(name, windows.GENERIC_READ, 0, nil, windows.OPEN_ALWAYS,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 }

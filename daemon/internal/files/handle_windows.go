@@ -194,6 +194,9 @@ func (r *route) root(path string) (*node, error) {
 	h, err := windows.CreateFile(drive, windows.FILE_READ_ATTRIBUTES|list, shareRW, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || err == windows.ERROR_NOT_READY || err == windows.ERROR_INVALID_DRIVE || err == windows.ERROR_DEVICE_NOT_CONNECTED {
+			return nil, os.ErrNotExist
+		}
 		return nil, AccessDenied
 	}
 	root, err := checked(os.NewFile(uintptr(h), "volume"))
@@ -269,7 +272,7 @@ func (d *node) openWithACL(name string, access, share, disposition, options uint
 		if err == windows.STATUS_REPARSE_POINT_ENCOUNTERED {
 			return nil, ReparsePoint
 		}
-		if err == windows.STATUS_OBJECT_NAME_NOT_FOUND {
+		if err == windows.STATUS_OBJECT_NAME_NOT_FOUND || err == windows.STATUS_OBJECT_PATH_NOT_FOUND {
 			return nil, os.ErrNotExist
 		}
 		return nil, AccessDenied

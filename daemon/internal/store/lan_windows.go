@@ -115,7 +115,13 @@ func (s *Store) UpdateSharePermissions(id string, perms files.Permissions) (Shar
 }
 
 func (s *Store) Shares() ([]Share, error) {
-	rows, err := s.db.Query("SELECT share_id,config,approval FROM shares ORDER BY share_id")
+	return s.shares(s.db)
+}
+
+func (s *Store) shares(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}) ([]Share, error) {
+	rows, err := q.Query("SELECT share_id,config,approval FROM shares ORDER BY share_id")
 	if err != nil {
 		return nil, err
 	}

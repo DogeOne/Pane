@@ -82,6 +82,8 @@ type Server struct {
 	thumb, filmstrip chan struct{}
 }
 
+type ShareStartupError = store.ShareStartupError
+
 func Start(c Config) (*Server, error) {
 	if c.DataDir == "" {
 		return nil, errors.New("private data directory required")
@@ -140,20 +142,10 @@ func Start(c Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	shares, err := s.db.Shares()
-	if err != nil {
+	// Even one missing restrictive child must block the entire host before
+	// enrollment, discovery, admin, or any remote listener can start.
+	if err = s.db.RestoreShares(s.registry); err != nil {
 		return nil, err
-	}
-	for _, share := range shares {
-		err = s.registry.AddGranted(share.ID, share.Path, share.Permissions, share.Grant, func(root files.FileVersion) error {
-			if root.VolumeSerial != share.Root.VolumeSerial || root.FileID != share.Root.FileID {
-				return files.VersionMismatch
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
 	}
 	s.engine = media.New(s.registry, media.Config{TempRoot: dir, FFmpegDir: c.FFmpegDir, BeginPlayback: func() (func(), error) {
 		lease, err := s.power.Acquire(lifecycle.Transcode)

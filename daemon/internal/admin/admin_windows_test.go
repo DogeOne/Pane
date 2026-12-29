@@ -61,6 +61,65 @@ func TestPrivateBootstrapAndRotation(t *testing.T) {
 	}
 }
 
+func TestLocalAdminHostBearerAndBodyLimit(t *testing.T) {
+	dir := t.TempDir()
+	var accepted atomic.Int32
+	s, err := Listen(dir, "127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		accepted.Add(1)
+		_, err := Read[struct{}](r)
+		Reply(w, struct{}{}, err)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	go s.Serve()
+	c, err := Dial(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	token := "Bearer " + c.ep.Token
+	boundary := "{}" + strings.Repeat(" ", (64<<10)-2)
+	for _, tc := range []struct {
+		name, host, auth, body string
+		status                 int
+	}{
+		{"wrong host", "localhost", token, "{}", http.StatusForbidden},
+		{"no token", c.ep.Address, "", "{}", http.StatusForbidden},
+		{"wrong token", c.ep.Address, "Bearer " + crypto.Nonce(), "{}", http.StatusForbidden},
+		{"oversized", c.ep.Address, token, boundary + " ", http.StatusRequestEntityTooLarge},
+		{"chunked oversized", c.ep.Address, token, boundary + " ", http.StatusRequestEntityTooLarge},
+		{"exact limit", c.ep.Address, token, boundary, http.StatusOK},
+		{"chunked exact limit", c.ep.Address, token, boundary, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+c.ep.Address+"/devices", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = tc.host
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			if strings.HasPrefix(tc.name, "chunked ") {
+				req.ContentLength = -1
+			}
+			res, err := c.http.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != tc.status {
+				t.Fatal(res.Status)
+			}
+		})
+	}
+	if accepted.Load() != 2 {
+		t.Fatal("unauthorized or oversized admin body accepted")
+	}
+}
+
 func TestSASDecisionsAreTranscriptBound(t *testing.T) {
 	db, err := store.OpenHost(t.TempDir() + "/auth.db")
 	if err != nil {

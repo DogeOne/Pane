@@ -82,7 +82,7 @@ func (a trustAnchor) private(h windows.Handle, directory bool) (bool, error) {
 		ace.Mask == fileAllAccess && a.user.Equals((*windows.SID)(unsafe.Pointer(&ace.SidStart))), nil
 }
 
-func (a trustAnchor) prepareDirectory() error {
+func (a trustAnchor) prepareDirectory(create bool) error {
 	dir := filepath.Dir(a.path)
 	path, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
@@ -92,8 +92,10 @@ func (a trustAnchor) prepareDirectory() error {
 	if err != nil {
 		return err
 	}
-	if err := windows.CreateDirectory(path, sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-		return err
+	if create {
+		if err := windows.CreateDirectory(path, sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return err
+		}
 	}
 	h, err := windows.CreateFile(path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.FILE_LIST_DIRECTORY,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
@@ -105,6 +107,9 @@ func (a trustAnchor) prepareDirectory() error {
 	defer d.Close()
 	if ok, err := a.private(h, true); err != nil || ok {
 		return err
+	}
+	if !create {
+		return errPrivateStore
 	}
 	// Only take ownership of the ACL of an empty, already user-owned
 	// directory. Never propagate permissions into unrelated existing files.
@@ -130,7 +135,7 @@ func prepareAnchor(db string) (trustAnchor, error) {
 	if err != nil {
 		return trustAnchor{}, err
 	}
-	return a, a.prepareDirectory()
+	return a, a.prepareDirectory(true)
 }
 
 func userAnchor(db string) (trustAnchor, error) {
@@ -173,23 +178,64 @@ func (a trustAnchor) file(create bool) (*os.File, error) {
 	return os.NewFile(uintptr(h), a.path), nil
 }
 
-func (a trustAnchor) create(id string, public []byte) error {
-	sealed, err := crypto.Seal("anchor/"+id, public)
-	if err != nil {
-		return err
-	}
-	f, err := a.file(true)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := f.Write(sealed); err != nil {
-		return err
-	}
-	return f.Sync()
+func (a trustAnchor) staged() trustAnchor {
+	a.path += ".pending"
+	return a
 }
 
-func (a trustAnchor) load(id string, public, sealedPrivate []byte) (*crypto.Identity, error) {
+func (a trustAnchor) exists() (bool, error) {
+	_, err := os.Lstat(a.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Only an empty database under an immediate transaction can discard an
+// interrupted write. Never remove the final pin, a link or an untrusted file.
+func (a trustAnchor) stage(id string, public []byte) (string, error) {
+	if exists, err := a.exists(); err != nil || exists {
+		return "", errPrivateStore
+	}
+	tmp := a.staged()
+	if old, err := tmp.file(false); err == nil {
+		if err = old.Close(); err != nil {
+			return "", err
+		}
+		if err = os.Remove(tmp.path); err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	sealed, err := crypto.Seal("anchor/"+id, public)
+	if err != nil {
+		return "", err
+	}
+	f, err := tmp.file(true)
+	if err != nil {
+		return "", err
+	}
+	if _, err = f.Write(sealed); err == nil {
+		err = f.Sync()
+	}
+	return crypto.SHA256(sealed), errors.Join(err, f.Close())
+}
+
+func (a trustAnchor) publish() error {
+	src, err := windows.UTF16PtrFromString(a.staged().path)
+	if err != nil {
+		return err
+	}
+	dst, err := windows.UTF16PtrFromString(a.path)
+	if err != nil {
+		return err
+	}
+	// Same directory, no MOVEFILE_REPLACE_EXISTING or cross-volume copy.
+	return windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH)
+}
+
+func (a trustAnchor) load(id string, public, sealedPrivate []byte, digest string) (*crypto.Identity, error) {
 	f, err := a.file(false)
 	if err != nil {
 		return nil, err
@@ -198,6 +244,9 @@ func (a trustAnchor) load(id string, public, sealedPrivate []byte) (*crypto.Iden
 	sealed, err := io.ReadAll(io.LimitReader(f, (64<<10)+1))
 	if err != nil {
 		return nil, err
+	}
+	if digest != "" && crypto.SHA256(sealed) != digest {
+		return nil, crypto.ErrProtection
 	}
 	trusted, err := crypto.Unseal("anchor/"+id, sealed)
 	if err != nil {

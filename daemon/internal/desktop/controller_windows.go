@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pane/daemon/internal/admin"
@@ -58,6 +59,11 @@ var (
 
 type Controller struct {
 	autostart              autostart
+	cfg                    server.Config
+	startupMu              sync.Mutex
+	startup                startupReport
+	running                atomic.Bool // publishes immutable host and client together
+	started                chan struct{}
 	host                   *server.Server
 	client                 *admin.Client
 	ctx                    context.Context
@@ -197,46 +203,108 @@ func Start(cfg Config) (*Controller, error) {
 		cfg.openRunKey = currentUserRunKey
 	}
 	dir, _ := mediaDir(cfg.FFmpegDir, exe)
-	host, err := server.Start(server.Config{
-		DataDir: cfg.DataDir, MTLSAddr: cfg.MTLSAddr, PairAddr: cfg.PairAddr,
-		AdminAddr: "127.0.0.1:0", DisableMDNS: cfg.DisableMDNS, FFmpegDir: dir,
-	})
-	if err != nil {
-		return nil, errStart
-	}
-	client, err := admin.Dial(cfg.DataDir)
-	if err != nil {
-		_ = host.Close()
-		return nil, errStart
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Controller{
+		cfg: server.Config{DataDir: cfg.DataDir, MTLSAddr: cfg.MTLSAddr, PairAddr: cfg.PairAddr,
+			AdminAddr: "127.0.0.1:0", DisableMDNS: cfg.DisableMDNS, FFmpegDir: dir},
 		autostart: autostart{exe: exe, open: cfg.openRunKey},
-		host:      host, client: client, ctx: ctx, cancel: cancel,
+		started:   make(chan struct{}), ctx: ctx, cancel: cancel,
 		pairAddr: cfg.PairAddr, businessAddr: cfg.MTLSAddr,
 		media: MediaReadiness{ExplicitDir: cfg.FFmpegDir}, probes: make(chan bool, 1),
 		state: PairState{State: "idle"}, compare: make(chan struct{}, 1),
 	}
 	c.close = sync.OnceValue(func() error {
 		cancel()
+		c.startupMu.Lock()
+		defer c.startupMu.Unlock()
 		c.pairMu.Lock()
 		c.reset("idle")
 		c.pairMu.Unlock()
 		c.wg.Wait()
-		client.Close()
-		if host.Close() != nil {
+		if !c.running.Load() {
+			return nil
+		}
+		c.client.Close()
+		if c.host.Close() != nil {
 			return errShutdown
 		}
 		return nil
 	})
+	if err := c.startHost(); err != nil {
+		cancel()
+		return nil, err
+	}
+	return c, nil
+}
+
+type startupReport struct {
+	Running     bool                     `json:"running"`
+	Unavailable []store.UnavailableShare `json:"unavailable"`
+	Review      string                   `json:"review,omitempty"`
+}
+
+// Called before publishing the controller, then only under startupMu. An
+// unavailable share leaves the local recovery UI alive with no admin client.
+func (c *Controller) startHost() error {
+	c.startup = startupReport{}
+	host, err := server.Start(c.cfg)
+	if err != nil {
+		var blocked *server.ShareStartupError
+		if errors.As(err, &blocked) {
+			c.startup = startupReport{Unavailable: blocked.Unavailable, Review: crypto.Nonce()}
+			return nil
+		}
+		return errStart
+	}
+	client, err := admin.Dial(c.cfg.DataDir)
+	if err != nil || c.ctx.Err() != nil {
+		if client != nil {
+			client.Close()
+		}
+		_ = host.Close()
+		return errStart
+	}
+	c.host, c.client = host, client
 	c.wg.Go(c.probeMedia)
 	c.checkMedia(false)
-	return c, nil
+	c.startup.Running = true
+	c.running.Store(true)
+	close(c.started)
+	return nil
+}
+
+func (c *Controller) recoverStartup(r request) (startupReport, error) {
+	c.startupMu.Lock()
+	defer c.startupMu.Unlock()
+	if r.Method == "startup.status" || r.Method == "startup.retry" && c.running.Load() {
+		return c.startup, nil
+	}
+	if c.running.Load() || c.ctx.Err() != nil {
+		return startupReport{}, errAdmin
+	}
+	if r.Method == "startup.forget" {
+		i := slices.IndexFunc(c.startup.Unavailable, func(u store.UnavailableShare) bool { return u.ShareID == r.Target })
+		if i < 0 || r.Digest == "" || r.Digest != c.startup.Review {
+			return startupReport{}, errAdmin
+		}
+		if _, err := store.RepairShares(c.cfg.DataDir, &c.startup.Unavailable[i]); err != nil {
+			return startupReport{}, errors.New("repairFailed")
+		}
+	}
+	// Always rerun the entire startup, even when more roots were missing.
+	// A different failure leaves only the retry action available.
+	if err := c.startHost(); err != nil {
+		return startupReport{}, nil
+	}
+	return c.startup, nil
 }
 
 func (c *Controller) Close() error { return c.close() }
 
 func (c *Controller) call(method string, input, output any) error {
+	if !c.running.Load() {
+		return errAdmin
+	}
 	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 	defer cancel()
 	if c.client.Call(ctx, method, input, output) != nil {
@@ -329,6 +397,9 @@ func suggest(bind string, port uint16, lan []string) string {
 }
 
 func (c *Controller) WANStatus() (admin.WANStatus, error) {
+	if !c.running.Load() {
+		return admin.WANStatus{}, errAdmin
+	}
 	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 	defer cancel()
 	status, err := c.client.WANStatus(ctx)
@@ -341,6 +412,9 @@ func (c *Controller) WANStatus() (admin.WANStatus, error) {
 var errSignalSettings = errors.New("invalidSignal")
 
 func (c *Controller) UpdateWAN(change admin.WANUpdate) (admin.WANStatus, error) {
+	if !c.running.Load() {
+		return admin.WANStatus{}, errAdmin
+	}
 	var w store.WANSettings
 	change.Apply(&w)
 	if !store.ValidWANEndpoint(w.CustomEndpoint) {
@@ -436,7 +510,7 @@ func (c *Controller) RecycleTrash(ids []string, refs map[string]string) (admin.R
 	var result admin.RecycleResult
 	// Shell review can take longer than an ordinary admin request, especially
 	// when protecting a large file. Use the admin client's longer deadline.
-	if len(ids) == 0 || c.client.Call(c.ctx, "trash/confirm", admin.RecycleRequest{IDs: ids, ReviewRefs: refs}, &result) != nil {
+	if !c.running.Load() || len(ids) == 0 || c.client.Call(c.ctx, "trash/confirm", admin.RecycleRequest{IDs: ids, ReviewRefs: refs}, &result) != nil {
 		return admin.RecycleResult{}, errAdmin
 	}
 	return result, nil

@@ -22,7 +22,7 @@
 </svg>
 <aside>
   <div class="brand"><span class="logo"><i></i><i></i><i></i></span>Pane</div>
-  <nav>
+  <nav hidden>
     <button data-tab="home"><svg><use href="#overview"/></svg><span data-t="home"></span></button>
     <button data-tab="pair"><svg><use href="#scan"/></svg><span data-t="pair"></span><i id="attention" hidden></i></button>
     <button data-tab="wan"><svg><use href="#globe"/></svg><span data-t="wan"></span></button>
@@ -42,7 +42,15 @@
 </aside>
 <main>
 <header><h1 id="title"></h1><span id="live" class="badge" role="status"></span></header>
-<section id="home">
+<section id="recovery" hidden>
+  <article>
+    <h2><svg><use href="#shield"/></svg><span data-t="servicePaused"></span></h2>
+    <p id="repairHelp"></p>
+    <button class="primary" id="retryStartup" data-t="retryStartup"></button>
+  </article>
+  <div id="unavailableShares" class="list" aria-live="polite"></div>
+</section>
+<section id="home" hidden>
   <div class="hero">
     <svg class="illustration" viewBox="0 0 260 152" aria-hidden="true">
       <g stroke="#5fcbb3" opacity=".45"><circle cx="144" cy="88" r="115"/><circle cx="144" cy="88" r="90"/><circle cx="144" cy="88" r="66"/></g>

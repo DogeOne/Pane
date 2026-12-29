@@ -205,7 +205,7 @@ func (w *window) receive(args *messageArgs) {
 		w.chinese = r.Chinese
 		w.tray(nimModify)
 	case "pick":
-		if w.pickID != 0 {
+		if !w.c.running.Load() || w.pickID != 0 {
 			w.respond(answer(r.ID, nil, errPicker))
 			return
 		}
@@ -221,7 +221,7 @@ func (w *window) receive(args *messageArgs) {
 }
 
 func (w *window) openPair() {
-	if w.ready && w.pairRequested {
+	if w.ready && w.pairRequested && w.c.running.Load() {
 		w.pairRequested = false
 		w.view.post(`{"event":"pair"}`)
 	}

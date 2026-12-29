@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -70,7 +71,7 @@ func (r *Registry) Add(id, host string, p Permissions) error {
 // Protect hides the daemon's own tree, including from a share of the
 // containing volume. The empty key cannot be addressed by a client.
 func (r *Registry) Protect(host string) error {
-	return r.add("", host, Permissions{}, "", nil)
+	return wire(r.add("", host, Permissions{}, "", nil))
 }
 
 // AddChecked verifies or persists the pinned root before publishing it.
@@ -84,7 +85,57 @@ func (r *Registry) AddGranted(id, host string, p Permissions, grant string, chec
 	if !opaque.MatchString(id) {
 		return InvalidPath
 	}
-	return r.add(id, host, p, grant, check)
+	return wire(r.add(id, host, p, grant, check))
+}
+
+// RestoreGranted preserves local diagnostics that the wire boundary hides.
+// Check the original object under the same pins used for registration.
+func (r *Registry) RestoreGranted(id, host string, p Permissions, grant string, expected FileVersion) string {
+	if !opaque.MatchString(id) {
+		return "invalid_root"
+	}
+	err := r.add(id, host, p, grant, func(root FileVersion) error {
+		if !root.sameObject(expected) {
+			return VersionMismatch
+		}
+		return nil
+	})
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, os.ErrNotExist):
+		return "missing"
+	case errors.Is(err, VersionMismatch):
+		return "replaced"
+	case errors.Is(err, AccessDenied):
+		return "access_denied"
+	default:
+		return "invalid_root"
+	}
+}
+
+// CoveringShare is advisory only. A missing leaf can still have a pinned
+// ancestor identified by its long name, even through a drive or 8.3 alias.
+func (r *Registry) CoveringShare(host string) (id, path string) {
+	var pins route
+	defer pins.close()
+	_, _ = pins.root(host)
+	var ancestor string
+	if n := len(pins.nodes); n > 0 {
+		ancestor = pins.nodes[n-1].path
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	longest := 0
+	for key, s := range r.shares {
+		if key == "" || len(s.root.path) < longest || len(s.root.path) == longest && key > id {
+			continue
+		}
+		if within(ancestor, s.root.path) || within(filepath.Clean(host), strings.TrimSuffix(filepath.Clean(s.host), `\`)) {
+			id, path, longest = key, s.host, len(s.root.path)
+		}
+	}
+	return id, path
 }
 
 func (r *Registry) add(id, host string, p Permissions, grant string, check func(FileVersion) error) error {
@@ -92,7 +143,7 @@ func (r *Registry) add(id, host string, p Permissions, grant string, check func(
 	defer pins.close()
 	d, err := pins.root(host)
 	if err != nil {
-		return wire(err)
+		return err
 	}
 	root, err := os.OpenRoot(host)
 	if err != nil {

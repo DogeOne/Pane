@@ -530,6 +530,38 @@ func TestOfflineLAN(t *testing.T) {
 	}
 }
 
+func TestRevokedDeviceCannotReuseLiveHTTP2Connection(t *testing.T) {
+	x := setupPhone(t, false)
+	conn, err := tls.Dial("tcp", x.p.addr, x.p.tls)
+	must(t, err)
+	defer conn.Close()
+	// Bind to this exact mTLS socket. A normal Transport may silently redial.
+	cc, err := new(http2.Transport).NewClientConn(conn)
+	must(t, err)
+	defer cc.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+x.p.addr+"/v1/shares", nil)
+	must(t, err)
+	res, err := cc.RoundTrip(req)
+	must(t, err)
+	_, err = io.Copy(io.Discard, res.Body)
+	must(t, err)
+	must(t, res.Body.Close())
+	if res.StatusCode != http.StatusOK || res.ProtoMajor != 2 || !cc.CanTakeNewRequest() {
+		t.Fatal("expected live authenticated HTTP/2 connection")
+	}
+	must(t, x.a.Call(ctx, "revoke", admin.ID{ID: "phone"}, nil))
+	res, err = cc.RoundTrip(req.Clone(ctx))
+	if res != nil {
+		res.Body.Close()
+		t.Fatalf("revoked connection returned %s", res.Status)
+	}
+	if err == nil || ctx.Err() != nil {
+		t.Fatal("expected immediate stream or socket rejection", err)
+	}
+}
+
 func TestPanectlPairAndRevoke(t *testing.T) {
 	cli := filepath.Join(t.TempDir(), "panectl.exe")
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", cli, "../../cmd/panectl")

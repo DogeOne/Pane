@@ -23,8 +23,14 @@ var (
 	showWindow        = user32.NewProc("ShowWindow")
 	foreground        = user32.NewProc("SetForegroundWindow")
 	errTray           = errors.New("Could not create the Pane notification icon.")
-	errExistingWindow = errors.New("Pane is already running but its window is unavailable.")
+	errExistingWindow = &ActivationError{}
 )
+
+type ActivationError struct{}
+
+func (*ActivationError) Error() string {
+	return "Pane is already running but its window is unavailable."
+}
 
 func wide(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
 
@@ -44,17 +50,37 @@ func acquireInstance(name string) (windows.Handle, error) {
 func activate(name string) error {
 	// The first launch may still be opening the ledgers and probing tools.
 	find := user32.NewProc("FindWindowW")
-	for range 120 {
+	visible := user32.NewProc("IsWindowVisible")
+	iconic := user32.NewProc("IsIconic")
+	return retryActivation(time.Now().Add(12*time.Second), func() bool {
 		hwnd, _, _ := find.Call(uintptr(unsafe.Pointer(wide(name))), 0)
-		if hwnd != 0 {
-			var pid uint32
-			if _, err := windows.GetWindowThreadProcessId(windows.HWND(hwnd), &pid); err == nil {
-				user32.NewProc("AllowSetForegroundWindow").Call(uintptr(pid))
-			}
-			postMessage.Call(hwnd, wmRestore, 0, 0)
+		if hwnd == 0 {
+			return false
+		}
+		var pid uint32
+		if _, err := windows.GetWindowThreadProcessId(windows.HWND(hwnd), &pid); err != nil {
+			return false
+		}
+		user32.NewProc("AllowSetForegroundWindow").Call(uintptr(pid))
+		posted, _, _ := postMessage.Call(hwnd, wmRestore, 0, 0)
+		if posted == 0 {
+			return false
+		}
+		// ShowWindow returns previous visibility. Observe the actual state
+		// and re-find the class in case the target was destroyed mid-post.
+		shown, _, _ := visible.Call(hwnd)
+		minimized, _, _ := iconic.Call(hwnd)
+		current, _, _ := find.Call(uintptr(unsafe.Pointer(wide(name))), 0)
+		return shown != 0 && minimized == 0 && current == hwnd
+	})
+}
+
+func retryActivation(deadline time.Time, try func() bool) error {
+	for time.Now().Before(deadline) {
+		if try() {
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(min(100*time.Millisecond, time.Until(deadline)))
 	}
 	return errExistingWindow
 }
@@ -112,6 +138,12 @@ func (w *window) tray(op uintptr) bool {
 	if w.chinese {
 		tip = "Pane · 服务运行中"
 	}
+	if !w.c.running.Load() {
+		tip = "Pane · Startup blocked"
+		if w.chinese {
+			tip = "Pane · 启动受阻"
+		}
+	}
 	copy(data.Tip[:], windows.StringToUTF16(tip))
 	ok, _, _ := notifyIcon.Call(op, uintptr(unsafe.Pointer(&data)))
 	return ok != 0
@@ -135,8 +167,11 @@ func (w *window) trayMenu() {
 	defer user32.NewProc("DestroyMenu").Call(menu)
 	appendItem := user32.NewProc("AppendMenuW")
 	for i, label := range labels {
+		if i == 1 && !w.c.running.Load() {
+			continue
+		}
 		if i == 2 {
-			if w.c.host.RemoteControlActive() {
+			if w.c.running.Load() && w.c.host.RemoteControlActive() {
 				stop := "Stop remote control"
 				if w.chinese {
 					stop = "停止远程控制"
