@@ -127,8 +127,9 @@ internal class RemoteController(
                 }
             }
         } catch (e: Exception) {
-            if (e is CancellationException || e is HostKeyChangedException || e is LanFailure && e.status == 401) throw e
-            // Audio denials, unsupported hosts, corrupt streams and codec errors are local to audio.
+            if (e is CancellationException || e is HostKeyChangedException ||
+                e is LanFailure && (e.status == 401 || e.status == 403 && !e.denied)) throw e
+            // Structured audio denials, unsupported hosts, corrupt streams and codec errors are local to audio.
         } finally {
             audioCall = null
             closeAudio()

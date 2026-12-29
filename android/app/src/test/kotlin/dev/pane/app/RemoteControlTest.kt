@@ -657,8 +657,22 @@ class RemoteControlTest {
         await { f.count("/stop") == 1 }
     }
 
+    @Test fun bareAudioDenialRejectsTheRouteAndClosesTheRemoteSession() = Fixture().use { f ->
+        f.enableAudio()
+        f.denial = "/audio" to MockResponse.Builder().code(403).build()
+        f.connect()
+        // The refusal can arrive before the UI has observed the initial session.
+        f.vm.startRemoteControl(f.gate, 0, RemoteQuality.BALANCED)
+        await { f.vm.state.connection == Connection.UNVERIFIED && f.count("/stop") == 1 }
+        assertEquals("GET", f.requests.single { it.target == "$REMOTE/audio?sessionId=sid-0" }.method)
+        assertEquals(R.string.route_refused, f.vm.state.message?.id)
+        assertNull(f.vm.state.remoteSession)
+        assertEquals(1, f.audio.closed.get())
+    }
+
     @Test fun optionalAudioFailuresNeverStopVideoInputOrThePairedRoute() {
-        for ((status, code) in listOf(403 to "remote_audio_disabled", 404 to "", 409 to "audio_attached",
+        for ((status, code) in listOf(403 to """{"code":"remote_audio_disabled"}""",
+            403 to "remote_audio_disabled", 404 to "", 409 to "audio_attached",
             503 to "audio_unavailable", 200 to "", 200 to "codec")) Fixture().use { f ->
             f.enableAudio()
             if (code == "codec") f.audio.fail = true

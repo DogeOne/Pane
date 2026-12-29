@@ -60,7 +60,7 @@ class PlaybackControllerTest {
     private val closed = AtomicInteger()
     private val unblock = CountDownLatch(1)
 
-    private fun play() {
+    private fun play(finished: (PlaybackCloseReason) -> Unit = {}) {
         val host = DeviceIdentity.generate()
         val phone = DeviceIdentity.generate()
         server.useHttps(serverTls(host, phone))
@@ -95,7 +95,7 @@ class PlaybackControllerTest {
         val progress = ResumeProgress(movie, { null }, { null }, {}, { _, _ -> })
         controller.play(PlaybackRequest(movie, 54_321, progress, { onEpoch ->
             PaneLanApi(BusinessClient("pc", DirectClient(guard, phone, host.pin, onEpoch)) { closed.incrementAndGet() })
-        }) {})
+        }, finished = finished))
     }
 
     private fun await(condition: () -> Boolean) {
@@ -112,6 +112,49 @@ class PlaybackControllerTest {
         unblock.countDown()
         controller.release()
         server.close()
+    }
+
+    @Test fun bareDiscoveryRefusalClosesPlayback() = assertSidecarAccessDenied("sidecars", 403)
+
+    @Test fun revokedDeviceDuringDiscoveryClosesPlayback() = assertSidecarAccessDenied("sidecars", 401)
+
+    @Test fun bareSidecarVttRefusalClosesPlayback() = assertSidecarAccessDenied("sidecar-vtt", 403)
+
+    @Test fun revokedDeviceDuringSidecarVttLoadClosesPlayback() = assertSidecarAccessDenied("sidecar-vtt", 401)
+
+    private fun assertSidecarAccessDenied(route: String, status: Int) {
+        var reason: PlaybackCloseReason? = null
+        play { reason = it }
+        val normal = server.dispatcher
+        val attempts = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val result = MockResponse.Builder()
+                if (request.target == "/v1/media/$route") {
+                    attempts.incrementAndGet()
+                    return result.code(status).build()
+                }
+                return when (request.target) {
+                    "/v1/media/sidecars" -> result.body("""{"sidecars":[{"fileId":"sub",
+                        "fileVersion":${fileVersion(321).canonical},"name":"Movie.zh.srt","language":"zh","format":"srt"}]}""").build()
+                    "/v1/media/original-range", "/v1/media/tail-read" -> {
+                        unblock.await(15, TimeUnit.SECONDS)
+                        result.code(503).build()
+                    }
+                    else -> normal.dispatch(request)
+                }
+            }
+        }
+        main.idleFor(Duration.ofMillis(110))
+        if (route == "sidecar-vtt") {
+            await { controller.subtitleTracks.any { it.id == "sidecar:sub" } }
+            controller.selectSubtitleTrack("sidecar:sub")
+        }
+        await { reason != null }
+        assertEquals(1, attempts.get())
+        assertEquals(PlaybackCloseReason.ACCESS_DENIED, reason)
+        assertNull(controller.movie)
+        assertFalse(controller.subtitleUnavailable)
     }
 
     @Test fun sidecarSwitchesCancelStaleCuesAndOptionalErrorsStayLocal() {
@@ -131,11 +174,14 @@ class PlaybackControllerTest {
                     }
                     "/v1/media/sidecar-vtt" -> {
                         val fields = Wire.parse(request.body!!.toByteArray()).asJsonObject
-                        if (fields.string("fileId") != "sub-${calls.get()}") return result.code(403).build()
-                        val code = outcome.get()
+                        val code = if (fields.string("fileId") == "sub-${calls.get()}") outcome.get() else 403
                         if (code == 0) {
                             waiting.incrementAndGet()
                             blocked.await(15, TimeUnit.SECONDS)
+                        } else if (code == 403) {
+                            return result.code(code).body("""{"kind":"file_error","code":"access_denied"}""").build()
+                        } else if (code == 409) {
+                            return result.code(code).body("""{"kind":"file_error","code":"version_mismatch"}""").build()
                         } else if (code != 200) return result.code(code).build()
                         result.addHeader("Content-Type", "text/vtt; charset=utf-8")
                             .body("WEBVTT\n\n00:50.000 --> 00:55.000\n外部字幕\n").build()

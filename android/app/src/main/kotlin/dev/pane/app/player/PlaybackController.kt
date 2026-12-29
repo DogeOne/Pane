@@ -288,6 +288,9 @@ internal class PlaybackController(context: Context) : Player.Listener {
         subtitleUnavailable = false
     }
 
+    private fun Exception.rejectsPlaybackRoute() = this is HostKeyChangedException ||
+        this is LanFailure && (status == 401 || status == 403 && !denied)
+
     private fun discoverSidecars(media: MediaLoads, entry: Entry) {
         if (movie?.audioOnly != false || externalTracks != null) return
         discovery = main.launch {
@@ -297,10 +300,12 @@ internal class PlaybackController(context: Context) : Player.Listener {
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: HostKeyChangedException) {
-                failed(e)
-                return@launch
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (!isActive || loads !== media) return@launch
+                if (e.rejectsPlaybackRoute()) {
+                    failed(e)
+                    return@launch
+                }
                 emptyList()
             }
         }
@@ -334,8 +339,8 @@ internal class PlaybackController(context: Context) : Player.Listener {
                 throw e
             } catch (e: Exception) {
                 if (!isActive || current !== request) return@launch
-                if (e is HostKeyChangedException || e is LanFailure && e.status == 401 ||
-                    track.sidecar == null && (e is MediaVersionMismatchException || e is LanFailure && e.unauthorized())) {
+                if (e.rejectsPlaybackRoute() ||
+                    track.sidecar == null && (e is MediaVersionMismatchException || e is LanFailure && e.denied)) {
                     failed(e)
                 } else {
                     selectedSubtitleTrackId = "none"
