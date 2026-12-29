@@ -11,7 +11,7 @@ import (
 
 func main() {
 	var m winres.Metadata
-	flag.StringVar(&m.Version, "version", "1.1.0", "three or four part version")
+	flag.StringVar(&m.Version, "version", "1.2.0", "three or four part version")
 	flag.StringVar(&m.Description, "desc", "", "file description")
 	flag.StringVar(&m.InternalName, "internal", "", "internal name")
 	flag.StringVar(&m.OriginalFilename, "original", "", "original filename")

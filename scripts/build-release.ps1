@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$')]
-    [string]$Version = '1.1.0',
+    [string]$Version = '1.2.0',
     [string]$OutputDir = '',
     [switch]$GenerateLocalKeystore,
     [switch]$SkipTests
@@ -286,7 +286,7 @@ function Build-Binaries {
             'pane-setup|Pane Setup|Pane-Setup.exe'
         )) {
             $name,$description,$original = $spec.Split('|')
-            if ($Version -cne '1.1.0') {
+            if ($Version -cne '1.2.0') {
                 $object = "$root\daemon\cmd\$name\resource_windows_amd64.syso"
                 $originals[$object] = [IO.File]::ReadAllBytes($object)
                 Invoke-Checked "$go\go.exe" @('run','-mod=readonly','./cmd/pane-resgen','-version',$Version,

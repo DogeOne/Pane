@@ -32,8 +32,8 @@ android {
         applicationId = "dev.pane.app"
         minSdk = 28
         targetSdk = 37
-        versionCode = 10100
-        versionName = "1.1.0"
+        versionCode = 10200
+        versionName = "1.2.0"
     }
     val releaseKey = credentials?.let { values ->
         fun required(key: String) = values[key]?.takeIf { it.isNotBlank() }
