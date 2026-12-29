@@ -201,7 +201,9 @@ func Start(c Config) (*Server, error) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		if r.URL.Path != "/pair/challenge" && r.URL.Path != "/pair/response" {
+		switch r.URL.Path {
+		case "/pair/challenge", "/pair/response", "/pair/ack", "/pair/recover":
+		default:
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

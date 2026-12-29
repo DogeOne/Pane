@@ -93,13 +93,21 @@ func (c *client) remoteControl(w http.ResponseWriter, r *http.Request, op string
 	var err error
 	switch op {
 	case "remote-desktop/session":
-		req, e := crypto.DecodeWire[remotedesktop.Request](raw)
+		// Preserve explicit 0/false as well as omission through DecodeWire's
+		// strict JSON round trip. Null and missing required fields still fail.
+		req, e := crypto.DecodeWire[struct {
+			remotedesktop.Request
+			HoldLeaseMs *int `json:"holdLeaseMs,omitempty"`
+		}](raw)
 		if e != nil {
 			remoteError(w, e)
 			return
 		}
 		_, link := mtls.Link(ctx)
-		info, e := m.Start(ctx, link, c.device, req)
+		if req.HoldLeaseMs != nil {
+			req.Request.HoldLeaseMs = *req.HoldLeaseMs
+		}
+		info, e := m.Start(ctx, link, c.device, req.Request)
 		if e != nil {
 			remoteError(w, e)
 			return
@@ -112,12 +120,13 @@ func (c *client) remoteControl(w http.ResponseWriter, r *http.Request, op string
 		req, e := crypto.DecodeWire[struct {
 			SessionID string                `json:"sessionId"`
 			Events    []remotedesktop.Event `json:"events"`
+			Keepalive *bool                 `json:"keepalive,omitempty"`
 		}](raw)
 		if e != nil || !crypto.ValidID(req.SessionID) {
 			remoteError(w, crypto.ErrWire)
 			return
 		}
-		err = m.Input(c.device, req.SessionID, req.Events)
+		err = m.Input(ctx, c.device, req.SessionID, req.Events, req.Keepalive != nil && *req.Keepalive)
 	case "remote-desktop/clipboard":
 		req, e := crypto.DecodeWire[struct {
 			SessionID string `json:"sessionId"`

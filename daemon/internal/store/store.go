@@ -36,6 +36,14 @@ CREATE TABLE IF NOT EXISTS devices (
     CHECK ((status='active' AND revoked_at IS NULL AND sealed_secret IS NOT NULL) OR
            (status='revoked' AND revoked_at IS NOT NULL AND sealed_secret IS NULL))
 ) STRICT;
+CREATE TABLE IF NOT EXISTS provisional_pairings (
+    transcript_digest TEXT PRIMARY KEY, device_id TEXT NOT NULL UNIQUE,
+    public_spki BLOB NOT NULL UNIQUE, sealed_secret BLOB NOT NULL, sas TEXT NOT NULL,
+    host_confirmed INTEGER NOT NULL CHECK (host_confirmed IN (0,1)),
+    committed INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0,1)),
+    created_at TEXT NOT NULL, expires_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS provisional_expiry ON provisional_pairings(expires_at);
 CREATE TABLE IF NOT EXISTS signal_replay (
     sender_device_id TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL,
     PRIMARY KEY (sender_device_id, nonce)
@@ -208,6 +216,9 @@ func (s *Store) initialize(anchor trustAnchor, hooks anchorHooks) error {
 	if err = s.verifyHost(tx, anchor, true); err != nil {
 		return err
 	}
+	if err = pruneProvisional(tx, time.Now()); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -306,16 +317,42 @@ func (s *Store) approvalPayload(id, fingerprint string, sealed []byte) ([]byte, 
 // Pair inserts a fresh binding after local approval. Never replace a pin or
 // reactivate a tombstone, even if the old key is presented under another ID.
 func (s *Store) Pair(id string, spki, secret []byte, now time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.insertPair(tx, id, spki, secret, now); err != nil {
+		return err
+	}
+	// A fresh legacy pairing supersedes any interrupted negotiation.
+	if _, err = tx.Exec("DELETE FROM provisional_pairings WHERE device_id=? OR public_spki=?", id, spki); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err == nil {
+		s.peerRevision.Add(1)
+	}
+	return err
+}
+
+func (s *Store) validatePair(id string, spki, secret []byte) error {
 	if !crypto.ValidID(id) || id == s.localID || len(secret) != 32 || bytes.Equal(secret, make([]byte, 32)) {
 		return crypto.ErrWire
 	}
 	if _, err := crypto.ParseIdentity(spki); err != nil {
 		return err
 	}
-	fingerprint := crypto.SHA256(spki)
-	if fingerprint == s.identity.Fingerprint() {
+	if crypto.SHA256(spki) == s.identity.Fingerprint() {
 		return crypto.ErrIdentity
 	}
+	return nil
+}
+
+func (s *Store) insertPair(tx *sql.Tx, id string, spki, secret []byte, now time.Time) error {
+	if err := s.validatePair(id, spki, secret); err != nil {
+		return err
+	}
+	fingerprint := crypto.SHA256(spki)
 	sealed, err := crypto.Seal(s.purpose(id, fingerprint), secret)
 	if err != nil {
 		return err
@@ -324,11 +361,8 @@ func (s *Store) Pair(id string, spki, secret []byte, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`INSERT INTO devices(device_id,public_spki,fingerprint,sealed_secret,approval,paired_at,status)
+	_, err = tx.Exec(`INSERT INTO devices(device_id,public_spki,fingerprint,sealed_secret,approval,paired_at,status)
         VALUES(?,?,?,?,?,?,'active')`, id, spki, fingerprint, sealed, s.identity.Sign(data), now.UnixNano())
-	if err == nil {
-		s.peerRevision.Add(1)
-	}
 	return err
 }
 
@@ -435,7 +469,13 @@ func (s *Store) Track(id string, stop func()) (release func(), err error) {
 func (s *Store) RevokeDevice(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec("UPDATE devices SET status='revoked', revoked_at=?, sealed_secret=NULL, approval='' WHERE "+active+"AND device_id=?", time.Now().UnixNano(), id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixNano()
+	res, err := tx.Exec("UPDATE devices SET status='revoked', revoked_at=?, sealed_secret=NULL, approval='' WHERE "+active+"AND device_id=?", now, id)
 	if err != nil {
 		return err
 	}
@@ -444,7 +484,27 @@ func (s *Store) RevokeDevice(id string) error {
 		return err
 	}
 	if n == 0 {
-		return ErrInactive
+		// Revoking an approved phone before its first ack must also pin a
+		// tombstone for both the device ID and its certificate key.
+		var spki []byte
+		err = tx.QueryRow("SELECT public_spki FROM provisional_pairings WHERE device_id=? AND committed=0", id).Scan(&spki)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrInactive
+		}
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`INSERT INTO devices(device_id,public_spki,fingerprint,paired_at,revoked_at,status)
+			VALUES(?,?,?,?,?,'revoked')`, id, spki, crypto.SHA256(spki), now, now); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(`DELETE FROM provisional_pairings WHERE device_id=?
+		OR public_spki=(SELECT public_spki FROM devices WHERE device_id=?)`, id, id); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
 	}
 	s.peerRevision.Add(1)
 	s.stopLocked(id)

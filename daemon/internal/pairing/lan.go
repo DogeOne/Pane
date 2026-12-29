@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"pane/daemon/internal/crypto"
@@ -23,6 +24,20 @@ type envelope[T any] struct {
 	Payload   T      `json:"payload"`
 }
 
+const ackHeader = "Pane-Pairing-Ack"
+
+type pairingProof struct {
+	Kind             string `json:"kind"`
+	TranscriptDigest string `json:"transcriptDigest"`
+	PhoneSignature   string `json:"phoneSignature"`
+}
+
+type ackResult struct {
+	Kind             string `json:"kind"`
+	TranscriptDigest string `json:"transcriptDigest"`
+	Committed        bool   `json:"committed"`
+}
+
 func readMessage[T any](r *http.Request) (envelope[T], error) {
 	data, err := io.ReadAll(io.LimitReader(r.Body, 16385))
 	if err != nil || len(data) > 16384 {
@@ -35,25 +50,30 @@ func readMessage[T any](r *http.Request) (envelope[T], error) {
 	return m, nil
 }
 
-func reply[T any](w http.ResponseWriter, id string, payload T) {
+func reply[T any](w http.ResponseWriter, id string, payload T) error {
 	data, err := crypto.Canonical(envelope[T]{1, crypto.Nonce(), id, "control", payload})
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		return
+		return err
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write(data)
+	if n, err := w.Write(data); err != nil {
+		return err
+	} else if n != len(data) {
+		return io.ErrShortWrite
+	}
+	return http.NewResponseController(w).Flush()
 }
 
-// LANServer is a dedicated pairing listener. Unpaired clients can reach only
-// the two operations below. The local callback must obtain the PC user's
+// LANServer is a dedicated pairing listener. The local callback must obtain the PC user's
 // comparison and explicit approval, independently of the incoming payload.
 func (h *Host) LANServer(approve func(context.Context, Comparison) (matched, confirmed bool)) (*http.Server, error) {
 	return h.LANServerWithResult(approve, nil)
 }
 
-// finished lets the local UI distinguish approval from a committed pairing.
+// finished reports the local decision and delivery without keeping a UI
+// approval slot open while waiting for a negotiated phone's acknowledgement.
 func (h *Host) LANServerWithResult(approve func(context.Context, Comparison) (matched, confirmed bool), finished func(Comparison, error)) (*http.Server, error) {
 	if approve == nil {
 		return nil, ErrApproval
@@ -81,9 +101,13 @@ func (h *Host) LANServerWithResult(approve func(context.Context, Comparison) (ma
 				break
 			}
 			w.Header().Set("Pane-Host-Signature", proof)
-			reply(w, m.RequestID, c)
+			_ = reply(w, m.RequestID, c)
 			return
 		case "/pair/response":
+			ack := r.Header.Values(ackHeader)
+			if len(ack) > 1 || len(ack) == 1 && ack[0] != "1" {
+				break
+			}
 			m, err := readMessage[Response](r)
 			if err != nil || m.Payload.Challenge.PhoneIdentityKey != crypto.Encode(spki) {
 				break
@@ -93,14 +117,54 @@ func (h *Host) LANServerWithResult(approve func(context.Context, Comparison) (ma
 				break
 			}
 			matched, confirmed := approve(r.Context(), display)
-			confirmation, err := h.Confirm(display, matched, confirmed && r.Context().Err() == nil)
+			confirmed = confirmed && r.Context().Err() == nil
+			var confirmation Confirmation
+			if len(ack) == 1 {
+				confirmation, err = h.confirm(display, matched, confirmed, true)
+				if err == nil {
+					w.Header().Set(ackHeader, "required")
+				}
+			} else {
+				confirmation, err = h.Confirm(display, matched, confirmed)
+			}
+			if err == nil {
+				err = reply(w, m.RequestID, confirmation)
+			} else {
+				w.WriteHeader(http.StatusForbidden)
+			}
 			if finished != nil {
 				finished(display, err)
 			}
+			return
+		case "/pair/ack", "/pair/recover":
+			m, err := readMessage[pairingProof](r)
+			role := strings.TrimPrefix(r.URL.Path, "/pair/")
+			digest := m.Payload.TranscriptDigest
+			if err != nil || m.Payload.Kind != "pairing_"+role || !crypto.ValidDigest(digest) ||
+				!crypto.Verify(spki, roleProof(role, []byte(digest)), m.Payload.PhoneSignature) {
+				break
+			}
+			id, err := h.db.ProvisionalPairingDevice(spki, digest)
 			if err != nil {
 				break
 			}
-			reply(w, m.RequestID, confirmation)
+			if role == "ack" {
+				if h.db.CommitProvisionalPairing(id, spki, digest, h.now()) != nil {
+					break
+				}
+				_ = reply(w, m.RequestID, ackResult{"pairing_ack_result", digest, true})
+				return
+			}
+			sas, committed, ok, err := h.db.LookupProvisionalPairing(id, spki, digest, h.now())
+			if err != nil || !ok {
+				break
+			}
+			state := "required"
+			if committed {
+				state = "committed"
+			}
+			w.Header().Set(ackHeader, state)
+			_ = reply(w, m.RequestID, Comparison{PhoneDeviceID: id, TranscriptDigest: digest, SAS: sas}.confirmed())
 			return
 		}
 		w.WriteHeader(http.StatusForbidden)

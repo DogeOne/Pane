@@ -146,7 +146,7 @@ func TestRemoteControlHTTP2(t *testing.T) {
 	p, q := remotePhone(t, s, a, "first"), remotePhone(t, s, a, "second")
 	var info rd.RemoteInfo
 	p.raw("GET", "remote-desktop", nil, &info, 200)
-	if !info.NativeSupported || info.NativeEnabled || !info.AllowInput || !info.AllowClipboard || !info.DesktopOperable || info.ActiveSession || len(info.Monitors) != 1 || !info.Monitors[0].Primary {
+	if !info.NativeSupported || !info.HoldLeaseSupported || info.NativeEnabled || !info.AllowInput || !info.AllowClipboard || !info.DesktopOperable || info.ActiveSession || len(info.Monitors) != 1 || !info.Monitors[0].Primary {
 		t.Fatal(info)
 	}
 	fail := func(status int, want string) {
@@ -247,6 +247,52 @@ func TestRemoteControlHTTP2(t *testing.T) {
 	must(t, a.Call(t.Context(), "remote-control/update", enabled, nil))
 	p.raw("POST", "remote-desktop/input", holdInputs(restricted.SessionID), nil, 403)
 	checkClipboardError(p, restricted.SessionID, 403, "remote_clipboard_disabled")
+}
+
+func TestRemoteHoldLeaseHTTP2(t *testing.T) {
+	s, a, f := remoteHost(t)
+	p := remotePhone(t, s, a, "phone")
+	must(t, a.Call(t.Context(), "remote-control/update", enabled, nil))
+	req := remoteRequest
+	for _, ms := range []int{-1, 1, 1499, 15001} {
+		req.HoldLeaseMs = ms
+		p.raw("POST", "remote-desktop/session", req, nil, 400)
+	}
+	raw, _ := p.do("POST", "/v1/remote-desktop/session", []byte(`{"monitorIndex":0,"maxWidth":1280,"fps":30,"bitrateKbps":4000,"holdLeaseMs":0}`), nil, 200)
+	if strings.Contains(string(raw), "holdLeaseMs") {
+		t.Fatal("legacy response advertised a lease", string(raw))
+	}
+	var session rd.SessionInfo
+	for _, ms := range []int{15000, 1500} {
+		req.HoldLeaseMs = ms
+		p.raw("POST", "remote-desktop/session", req, &session, 200)
+		if session.HoldLeaseMs != ms {
+			t.Fatal(session)
+		}
+	}
+	id := session.SessionID
+	remoteStream(t, p, id)
+	empty := map[string]any{"sessionId": id, "events": []rd.Event{}}
+	p.raw("POST", "remote-desktop/input", empty, nil, 400)
+	held := holdInputs(id)
+	held["keepalive"] = false
+	p.raw("POST", "remote-desktop/input", held, nil, 204)
+	empty["keepalive"] = true
+	for range 3 {
+		time.Sleep(600 * time.Millisecond)
+		p.raw("POST", "remote-desktop/input", empty, nil, 204)
+	}
+	if !s.RemoteControlActive() || f.released() {
+		t.Fatal("renewed hold expired")
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for s.RemoteControlActive() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !f.released() || s.RemoteControlActive() || f.running.Load() != 0 || s.power.Active() != 0 {
+		t.Fatal("lease expiry did not release both inputs and stop capture")
+	}
+	p.raw("POST", "remote-desktop/input", empty, nil, 404)
 }
 
 func TestRemoteControlTeardown(t *testing.T) {

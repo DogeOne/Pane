@@ -1,4 +1,6 @@
 # Windows PowerShell 5.1. Missing development tools are valid audit findings.
+param([switch]$IncludeLegacyAgentTools)
+
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 $root = Split-Path -Parent $PSScriptRoot
@@ -376,7 +378,7 @@ function Assert-SdkInventory($Sdk, [string]$Path, [string]$Key) {
 }
 
 function Assert-Probe($Probe) {
-    Assert-Fields $Probe os,powershell,git,jdk,androidSdk,go,ffmpeg,ffprobe,gpu,adb,codex,antigravity 'Probe'
+    Assert-Fields $Probe os,powershell,git,jdk,androidSdk,go,ffmpeg,ffprobe,gpu,adb 'Probe'
     Assert-Fields $Probe.os windowsBuild,release 'OS'
     Assert-Fields $Probe.jdk JAVA_HOME,path,known 'JDK'
     Assert-Fields $Probe.androidSdk ANDROID_HOME,ANDROID_SDK_ROOT,known 'SDK'
@@ -401,8 +403,11 @@ function Assert-Probe($Probe) {
     }
     Assert-Binary $Probe.gpu nvidia-smi '--query-gpu=driver_version,name --format=csv,noheader'
     Assert-Binary $Probe.adb.path adb 'version'
-    Assert-Binary $Probe.codex codex '--version'
-    Assert-Binary $Probe.antigravity agy '--version'
+    if ($IncludeLegacyAgentTools) {
+        Assert-Fields $Probe codex,antigravity 'Legacy agent probe'
+        Assert-Binary $Probe.codex codex '--version'
+        Assert-Binary $Probe.antigravity agy '--version'
+    }
     $javaLocation = Get-LocationLabel $env:JAVA_HOME 'D:\Program Files\Java\jdk-17.0.4'
     Assert-Check ($Probe.jdk.JAVA_HOME.location -ceq $javaLocation) 'JAVA_HOME location mismatch'
     foreach ($tool in 'java','javac') {
@@ -424,14 +429,14 @@ function Assert-Probe($Probe) {
 
 try {
     Assert-Scaffold
-    . (Join-Path $PSScriptRoot 'probe-common.ps1')
+    . (Join-Path $PSScriptRoot 'probe-common.ps1') -IncludeLegacyAgentTools:$IncludeLegacyAgentTools
     Write-Output 'PASS scaffold'
     $schemas = Read-Schemas
     Assert-Contracts $schemas
     Write-Output "PASS $($schemas.Count) schemas, A1-A6 and RFC 8831"
     Test-ContractRegressions $schemas
     Write-Output 'PASS contract regression tests (invalid schema clones rejected)'
-    $rawProbe = & (Join-Path $PSScriptRoot 'check-env.ps1') -Json
+    $rawProbe = & (Join-Path $PSScriptRoot 'check-env.ps1') -Json -IncludeLegacyAgentTools:$IncludeLegacyAgentTools
     Assert-Check ($rawProbe -is [string]) 'Expected a single JSON document on stdout'
     $probe = $rawProbe | ConvertFrom-Json
     Assert-Probe $probe

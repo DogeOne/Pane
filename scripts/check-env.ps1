@@ -1,8 +1,8 @@
 [CmdletBinding()]
-param([switch]$Json)
+param([switch]$Json, [switch]$IncludeLegacyAgentTools)
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'probe-common.ps1')
+. (Join-Path $PSScriptRoot 'probe-common.ps1') -IncludeLegacyAgentTools:$IncludeLegacyAgentTools
 $jdkRoot = 'D:\Program Files\Java\jdk-17.0.4'
 $sdkRoot = 'D:\Android\Sdk'
 
@@ -165,8 +165,10 @@ $report = [ordered]@{
     ffprobe = Get-MediaTool ffprobe
     gpu = $gpu
     adb = @{ path = Get-ToolHealth adb 'version'; devices = Get-AdbDevices }
-    codex = Get-ToolHealth codex '--version'
-    antigravity = Get-ToolHealth agy '--version'
+}
+if ($IncludeLegacyAgentTools) {
+    $report.codex = Get-ToolHealth codex '--version'
+    $report.antigravity = Get-ToolHealth agy '--version'
 }
 if ($Json) { $report | ConvertTo-Json -Depth 8 -Compress }
 else { $report | ConvertTo-Json -Depth 8 }

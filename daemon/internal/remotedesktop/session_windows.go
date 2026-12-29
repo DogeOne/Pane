@@ -29,6 +29,7 @@ type Request struct {
 	FPS          int    `json:"fps"`
 	BitrateKbps  int    `json:"bitrateKbps"`
 	DisplayID    string `json:"displayId,omitempty"`
+	HoldLeaseMs  int    `json:"holdLeaseMs,omitempty,omitzero"`
 }
 
 type SessionInfo struct {
@@ -42,9 +43,13 @@ type SessionInfo struct {
 	Encoder        string `json:"encoder"`
 	AllowInput     bool   `json:"allowInput"`
 	AllowClipboard bool   `json:"allowClipboard"`
+	HoldLeaseMs    int    `json:"holdLeaseMs,omitempty,omitzero"`
 }
 
 func (r Request) spec(monitors []Monitor) (CaptureSpec, error) {
+	if r.HoldLeaseMs != 0 && (r.HoldLeaseMs < 1500 || r.HoldLeaseMs > 15000) {
+		return CaptureSpec{}, crypto.ErrWire
+	}
 	if r.MonitorIndex >= 0 && slices.Contains([]int{960, 1280, 1600, 1920}, r.MaxWidth) &&
 		slices.Contains([]int{15, 30, 60}, r.FPS) && r.BitrateKbps >= 500 && r.BitrateKbps <= 20000 {
 		if r.DisplayID != "" && !slices.ContainsFunc(monitors, func(m Monitor) bool {
@@ -86,6 +91,9 @@ type session struct {
 	done            chan struct{}
 	frames          *frameQueue
 	held            pressed
+	holdLease       time.Duration
+	holdTimer       *time.Timer
+	holdUntil       time.Time
 	attached        bool
 	idle            *time.Timer
 }
@@ -120,6 +128,7 @@ func (m *Manager) Status() (store.RemoteControlSettings, bool) {
 
 func (m *Manager) Describe(info RemoteInfo) RemoteInfo {
 	v, active := m.Status()
+	info.HoldLeaseSupported = true
 	info.NativeSupported = m.desktop.Screen.Available()
 	info.DesktopOperable = m.desktop.Operable()
 	info.NativeEnabled, info.AllowInput, info.AllowClipboard, info.ActiveSession = v.Enabled, v.AllowInput, v.AllowClipboard, active
@@ -142,6 +151,9 @@ func (m *Manager) Update(change func(*store.RemoteControlSettings)) error {
 		m.stopLocked()
 	} else if !v.AllowInput && m.active != nil {
 		m.active.held.release(m.desktop.Input)
+		if !m.active.held.active() {
+			m.active.stopHoldTimer()
+		}
 	}
 	if err := m.db.SetRemoteControlSettings(v); err != nil {
 		// Never expand access on a persistence failure. Honor restrictions
@@ -161,6 +173,7 @@ func (m *Manager) stopLocked() {
 		return
 	}
 	m.active = nil
+	s.stopHoldTimer()
 	if s.idle != nil {
 		s.idle.Stop()
 	}
@@ -225,7 +238,9 @@ func (m *Manager) begin(link context.Context, device string, r Request) (*sessio
 	mon := spec.Monitor
 	s := &session{device: device, monitor: mon, bounds: virtualBounds(monitors), lease: lease,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), frames: newFrameQueue(),
+		holdLease: time.Duration(r.HoldLeaseMs) * time.Millisecond,
 		info: SessionInfo{SessionID: crypto.Nonce(), MonitorIndex: mon.Index, SourceWidth: mon.Width, SourceHeight: mon.Height,
+			HoldLeaseMs: r.HoldLeaseMs,
 			StreamWidth: spec.Width, StreamHeight: spec.Height, FPS: r.FPS, AllowInput: m.settings.AllowInput, AllowClipboard: m.settings.AllowClipboard}}
 	m.active = s
 	return s, spec, nil
@@ -331,7 +346,37 @@ func (m *Manager) Attach(device, id string) (Stream, error) {
 	return Stream{s.info, s.frames.ready, s.frames.next, s.ctx}, nil
 }
 
-func (m *Manager) Input(device, id string, events []Event) error {
+func (s *session) stopHoldTimer() {
+	if s.holdTimer != nil {
+		s.holdTimer.Stop()
+		s.holdTimer = nil
+	}
+}
+
+func (m *Manager) renewHoldLocked(s *session) {
+	if s.holdLease == 0 {
+		return
+	}
+	if !s.held.active() {
+		s.stopHoldTimer()
+		return
+	}
+	s.holdUntil = time.Now().Add(s.holdLease)
+	if s.holdTimer != nil {
+		s.holdTimer.Reset(s.holdLease)
+		return
+	}
+	s.holdTimer = time.AfterFunc(s.holdLease, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		// A prior callback may already have been waiting on mu at renewal.
+		if m.active == s && s.held.active() && !time.Now().Before(s.holdUntil) {
+			m.stopLocked()
+		}
+	})
+}
+
+func (m *Manager) Input(ctx context.Context, device, id string, events []Event, keepalive bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.owned(device, id) {
@@ -341,25 +386,36 @@ func (m *Manager) Input(device, id string, events []Event) error {
 	if !m.settings.AllowInput || !s.info.AllowInput {
 		return ErrInput
 	}
-	ops, ok := s.held.plan(events, s.monitor, s.bounds)
-	if !ok {
-		return crypto.ErrWire
+	var ops []Input
+	if len(events) != 0 || !keepalive {
+		var ok bool
+		ops, ok = s.held.plan(events, s.monitor, s.bounds)
+		if !ok {
+			return crypto.ErrWire
+		}
 	}
 	if !m.desktop.Operable() {
 		m.stopLocked()
 		return ErrUnavailable
 	}
-	if len(ops) == 0 {
-		return nil
-	}
-	n := m.desktop.Input.Send(ops)
-	for _, e := range ops[:n] {
-		s.held.track(e)
-	}
-	if n != len(ops) {
+	if s.holdTimer != nil && !time.Now().Before(s.holdUntil) {
 		m.stopLocked()
-		return ErrUnavailable
+		return ErrSession
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(ops) != 0 {
+		n := m.desktop.Input.Send(ops)
+		for _, e := range ops[:n] {
+			s.held.track(e)
+		}
+		if n != len(ops) {
+			m.stopLocked()
+			return ErrUnavailable
+		}
+	}
+	m.renewHoldLocked(s)
 	return nil
 }
 

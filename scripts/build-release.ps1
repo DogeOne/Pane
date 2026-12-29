@@ -79,56 +79,72 @@ function Invoke-Android([string[]]$Tasks) {
     }
 }
 
-function Initialize-Signing {
-    $configured = $signingVars | Where-Object { Test-Path "Env:$_" }
-    if ($configured) {
+function Initialize-Signing([hashtable]$Original) {
+    $config = @{}
+    foreach ($name in $signingVars) {
+        if ($null -ne $Original[$name]) { $config[$name] = $Original[$name] }
+    }
+    if ($config.Count) {
         foreach ($name in $signingVars) {
-            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+            if ([string]::IsNullOrWhiteSpace($config[$name])) {
                 throw "Incomplete release signing: missing $name"
             }
         }
-        if (![IO.Path]::IsPathRooted($env:PANE_KEYSTORE_PATH)) {
-            $env:PANE_KEYSTORE_PATH = "$root\android\$env:PANE_KEYSTORE_PATH"
+        if (![IO.Path]::IsPathRooted($config.PANE_KEYSTORE_PATH)) {
+            $config.PANE_KEYSTORE_PATH = Join-Path "$root\android" $config.PANE_KEYSTORE_PATH
         }
-        if (!(Test-Path -LiteralPath $env:PANE_KEYSTORE_PATH -PathType Leaf)) { throw 'Missing PANE_KEYSTORE_PATH file' }
-        return $true
+        if (!(Test-Path -LiteralPath $config.PANE_KEYSTORE_PATH -PathType Leaf)) { throw 'Missing PANE_KEYSTORE_PATH file' }
+        return $config
     }
-    if (Test-Path -LiteralPath "$root\android\keystore.properties") { return $true }
-    if (!$GenerateLocalKeystore) { return $false }
+    # An empty config lets Gradle read its properties file. Null means unsigned.
+    if (Test-Path -LiteralPath "$root\android\keystore.properties") { return $config }
+    if (!$GenerateLocalKeystore) { return $null }
 
     $dir = "$root\build\release-signing"
     $key = "$dir\pane-local-release.p12"
     $props = "$dir\keystore.properties"
-    $env:PANE_KEYSTORE_PATH = $key
-    $env:PANE_KEY_ALIAS = 'pane-local-release'
+    $config.PANE_KEYSTORE_PATH = $key
+    $config.PANE_KEY_ALIAS = 'pane-local-release'
     if ((Test-Path -LiteralPath $props) -or (Test-Path -LiteralPath $key)) {
         # Reuse the original identity for upgrades. Never replace a missing half.
         if (!(Test-Path -LiteralPath $props -PathType Leaf) -or !(Test-Path -LiteralPath $key -PathType Leaf)) {
             throw "Incomplete local signing pair in $dir. Restore it from backup."
         }
         $values = ConvertFrom-StringData (Get-Content -LiteralPath $props -Raw -Encoding ASCII)
-        $env:PANE_KEYSTORE_PASSWORD = $values.storePassword
-        $env:PANE_KEY_PASSWORD = $values.keyPassword
-        $env:PANE_KEY_ALIAS = $values.keyAlias
+        $config.PANE_KEYSTORE_PASSWORD = $values.storePassword
+        $config.PANE_KEY_PASSWORD = $values.keyPassword
+        $config.PANE_KEY_ALIAS = $values.keyAlias
     } else {
         [IO.Directory]::CreateDirectory($dir) | Out-Null
         $bytes = New-Object byte[] 32
         $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
         try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
-        $env:PANE_KEY_PASSWORD = $env:PANE_KEYSTORE_PASSWORD = [Convert]::ToBase64String($bytes)
-        Invoke-Checked "$jdk\bin\keytool.exe" @('-genkeypair','-noprompt','-storetype','PKCS12',
-            '-keystore',$key,'-storepass:env','PANE_KEYSTORE_PASSWORD','-keypass:env','PANE_KEY_PASSWORD',
-            '-alias',$env:PANE_KEY_ALIAS,'-keyalg','RSA','-keysize','3072','-validity','10000',
-            '-dname','CN=Pane Local Release') | Out-Null
+        $config.PANE_KEY_PASSWORD = $config.PANE_KEYSTORE_PASSWORD = [Convert]::ToBase64String($bytes)
+        # Only keytool receives the generated password. Keep it off argv and
+        # out of this process's environment even if generation fails.
+        $keytool = New-Object Diagnostics.Process
+        try {
+            $info = $keytool.StartInfo
+            $info.FileName = "$jdk\bin\keytool.exe"
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.EnvironmentVariables['PANE_LOCAL_PASSWORD'] = $config.PANE_KEYSTORE_PASSWORD
+            $info.Arguments = '-genkeypair -noprompt -storetype PKCS12 -keystore "' + $key +
+                '" -storepass:env PANE_LOCAL_PASSWORD -keypass:env PANE_LOCAL_PASSWORD -alias ' +
+                $config.PANE_KEY_ALIAS + ' -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Pane Local Release"'
+            if (!$keytool.Start()) { throw 'Failed to start keytool' }
+            $keytool.WaitForExit()
+            if ($keytool.ExitCode -ne 0) { throw "Failed to create local release key ($($keytool.ExitCode))" }
+        } finally { $keytool.Dispose() }
         [IO.File]::WriteAllLines($props, [string[]]@(
             'storeFile=../build/release-signing/pane-local-release.p12'
-            "storePassword=$env:PANE_KEYSTORE_PASSWORD"
-            "keyAlias=$env:PANE_KEY_ALIAS"
-            "keyPassword=$env:PANE_KEY_PASSWORD"
+            "storePassword=$($config.PANE_KEYSTORE_PASSWORD)"
+            "keyAlias=$($config.PANE_KEY_ALIAS)"
+            "keyPassword=$($config.PANE_KEY_PASSWORD)"
         ), [Text.Encoding]::ASCII)
         Write-Host "Back up the private signing key and password in $dir. Keep both out of releases."
     }
-    return $true
+    return $config
 }
 
 function Test-ReleaseApk([string]$Apk, [bool]$Signed) {
@@ -369,6 +385,11 @@ $zipName = "pane-windows-amd64-v$Version.zip"
 $linuxName = "pane-signal-linux-amd64-v$Version"
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
+    # Strip even caller-supplied credentials before launching any tools.
+    # The outer finally restores the caller's environment on every exit.
+    foreach ($name in $signingVars) {
+        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    }
     $env:PATH = "$go;$media;$jdk\bin;$env:PATH"
     $env:GOFLAGS = '-mod=readonly'
     $env:GOOS = 'windows'
@@ -381,7 +402,8 @@ try {
     $env:ANDROID_HOME = $env:ANDROID_SDK_ROOT = $sdk
     $commit = Invoke-Checked 'git.exe' @('-C',$root,'rev-parse','--verify','HEAD')
     $shortSha = Invoke-Checked 'git.exe' @('-C',$root,'rev-parse','--short','HEAD')
-    $signed = Initialize-Signing
+    $signing = Initialize-Signing $previous
+    $signed = $null -ne $signing
 
     if (!$SkipTests) {
         Push-Location "$root\daemon"
@@ -393,7 +415,18 @@ try {
     }
     [IO.Directory]::CreateDirectory($windows) | Out-Null
     Build-Binaries
-    Invoke-Android @('assembleRelease',"-PpaneReleaseVersion=$Version")
+    try {
+        if ($signed) {
+            foreach ($name in $signing.Keys) {
+                [Environment]::SetEnvironmentVariable($name, $signing[$name], 'Process')
+            }
+        }
+        Invoke-Android @('assembleRelease',"-PpaneReleaseVersion=$Version")
+    } finally {
+        foreach ($name in $signingVars) {
+            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+        }
+    }
     $suffix = if ($signed) { '' } else { '-unsigned' }
     $apkName = "pane-v$Version-release$suffix.apk"
     Copy-Item -LiteralPath "$root\android\app\build\outputs\apk\release\app-release$suffix.apk" -Destination "$stage\$apkName"
