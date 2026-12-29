@@ -339,12 +339,38 @@
     - 在 `daemon/internal/files/mutate_windows.go` 与 `daemon/internal/server/files_windows.go` 安全开放同卷原子目录 `rename` 与 `move`（复用已验证目录句柄的内核重命名，严禁目录 `copy` 与跨卷目录 `move`；强制拒绝移入自身/子目录、包含重叠子共享根或受保护 `DataDir` 的目录、以及包含待复核软回收站标签子项的目录）。
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/files/... ./internal/server/..."`
+
+### P7 连接与常驻补强、P6.5 极端外网兜底与 v1.0 Release 正式打包
+
+- [ ] **T28｜电脑端 Windows mDNS 5353 复用广播修复与设置内可选开机托盘自启（默认关闭）**
   - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
   - **目标与交付物**：
-    - 保持配对与 mDNS 严格仅局域网（`Endpoint.parse` 不变）；新增 `RemoteEndpoint`（支持 `[IPv6]:port`、`IPv4:port`、`域名/DDNS:port`）与按设备 `SharedPreferences` 持久化的外网地址缓存（在家连上电脑时自动从 `/v1/diagnostics` 同步保存 PC 最新的公网 IPv6、自定义 DDNS 和组网地址，也支持在手机端手动编辑外网地址）。
-    - 扩展 `AndroidPathMonitor` / `DirectPathGuard` 支持 `PathMode`（`LAN` 严格物理网卡绑定不变；`WAN` 支持 5G/4G 移动数据与外部 Wi-Fi 直连且仍强制拒绝 Captive Portal、`OVERLAY` 允许系统 VPN/组网隧道直连），全程保持固定证书 TLS 1.3 + 双向客户端证书与撤权即断。
-    - 实现 **LAN → WAN 自动双通道选路与换网重连**：Wi-Fi 下优先直连局域网，若切至 5G/4G 流量或局域网不可达则自动按序尝试已同步/配置的外网地址（IPv6 → 自定义/IPv4 → 组网），界面顶部清晰显示当前通道类型（局域网 / IPv6 外网 / IPv4 外网 / 组网直连）与 RTT，双语全覆盖，零新增外部依赖与 Room 架构变更。
+    - 修复 `daemon/internal/discovery` 在 Windows 上与系统 `dnscache` 争用 UDP `5353` 静默失败的问题（改用 `SO_REUSEADDR` 绑定 + `ipv4`/`ipv6` `JoinGroup` 广播，并监听本机物理网卡 DHCP IP 变化自动刷新广播地址，真实开机可观测到 UDP 5353 监听与响应）。
+    - 在 `pane-desktop.exe` 新增 `--minimized` 启动参数（直接静默驻留系统托盘不弹主窗），并在桌面端设置区增加**「随 Windows 登录静默自启 / Start in tray on sign-in」开关（严格默认关闭，绝不自动写入注册表；用户手动开启后写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，关闭即移除）**。
+  - **验证命令**：
+    - `powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:Path='D:\Agent\Tools\go\bin;D:\Agent\Tools\ffmpeg\bin;'+$env:Path; $env:CGO_ENABLED='0'; Set-Location daemon; go vet ./...; if ($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; go test -count=1 ./internal/discovery/... ./internal/desktop/... ./internal/server/..."`
+
+- [ ] **T29｜手机端换 DHCP IP 自动 mDNS 无感重连与电脑卡片直接修改局域网地址**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - Wi-Fi 下连接记住的旧局域网 IP 失败时，自动执行约 2.5 秒后台 mDNS 扫描，按精确 `hostId` + `fingerprintPrefix` 匹配到同一台电脑的新 DHCP IP 后直接静默重连并更新记忆地址（若仍未找到再按既有逻辑回退外网或报错）。
+    - 在首页已配对电脑卡片的 `⋮` 菜单新增**「修改局域网地址 / Edit LAN address」**弹窗（支持直接填写 `IP:端口` 保存并立即连接），同时保留底部「局域网发现与手动地址」卡片。双语全覆盖，零新增外部依赖。
   - **验证命令**：
     - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-android.ps1 testDebugUnitTest lintDebug assembleDebug`
 
-- **P6.5（可选后续）**：若后续仍需应对“无 IPv6 + 无公网 IPv4 + 无组网”的双重对称 NAT 场景，可再补充轻量自托管信令中继 `pane-signal` + WebRTC P2P 打洞；Release 签名 APK 与 Windows 安装包亦归入发布收尾阶段。
+- [ ] **T30｜P6.5 电脑端与自托管轻量信令服务 `pane-signal` + A1 动态寻址 & Pion WebRTC P2P 打洞桥接**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 新增零依赖单二进制自托管信令服务 `daemon/cmd/pane-signal`（零数据库、严格包大小/速率限制、TTL 过期、盲转 A1 轮换频道签名载荷）与自托管部署文档。
+    - 电脑端 `paned` / `pane-desktop.exe` 接入信令 URL 配置、STUN 公网地址/NAT 类型探测、A1 轮换频道签名动态地址发布（零 DDNS 自动同步最新 IPv6/STUN IPv4），以及基于已有 `pion/webrtc/v4` + `internal/signaling` + `internal/scheduler` 的零 TURN 纯 P2P DataChannel 业务桥接（严格 `netguard.Guard` 拒绝 `relay`）。
+
+- [ ] **T31｜P6.5 手机端接入 `pane-signal` A1 动态寻址与 P2P 兜底连接**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 同步保存电脑下发或手动配置的 `pane-signal` 地址；外网直连失败时自动通过 A1 轮换频道拉取并验签电脑最新公网地址或协商 P2P 连接（严格零 TURN、防重放与清晰 NAT 诊断提示）。
+
+- [ ] **T32｜v1.0 Release 正式打包体系（Android R8 压缩签名 Release APK + Windows 便携发布包与统一版本号）**
+  - **Worker 配置**：Dev `codex / gpt-6.3-astra (xhigh)` ｜ Review `codex / gpt-6.3-astra (high)`
+  - **目标与交付物**：
+    - 配置 Android `release` buildType（`isMinifyEnabled = true`、`isShrinkResources = true`、`proguard-rules.pro`、本地 keystore 签名与 ABI 裁剪支持），显著缩小 APK 体积并跑通 Release 验签。
+    - 统一注入 `1.0.0` 版本号元数据，新增 `scripts/build-release.ps1` 一键产出 `build/release/`（Windows 便携包 + Android Release APK + `SHA256SUMS.txt`）。
