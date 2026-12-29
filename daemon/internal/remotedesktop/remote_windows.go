@@ -25,6 +25,8 @@ type RemoteInfo struct {
 	DesktopOperable    bool      `json:"desktopOperable"`
 	AllowInput         bool      `json:"allowInput"`
 	AllowClipboard     bool      `json:"allowClipboard"`
+	AllowAudio         bool      `json:"allowAudio,omitempty,omitzero"`
+	AudioSupported     bool      `json:"audioSupported,omitempty,omitzero"`
 	ActiveSession      bool      `json:"activeSession"`
 	Monitors           []Monitor `json:"monitors"`
 }

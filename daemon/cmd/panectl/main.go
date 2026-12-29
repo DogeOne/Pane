@@ -35,7 +35,8 @@ panectl [--data-dir DIR] wan enable [--overlay] [--endpoint host:port]
 panectl [--data-dir DIR] wan set [--overlay=true|false] [--endpoint host:port]
 panectl [--data-dir DIR] remote status | disable
 panectl [--data-dir DIR] remote-control status | disable | stop
-panectl [--data-dir DIR] remote-control enable [--no-input] [--no-clipboard]
+panectl [--data-dir DIR] remote-control enable [--no-input] [--no-clipboard] [--allow-audio=true|false]
+panectl [--data-dir DIR] remote-control --allow-audio=true|false
 panectl [--data-dir DIR] remote [enable | set] [--signal-url HTTPS_ORIGIN | --clear-signal-url] [--stun host:port,...]
 Use --stun= to clear all STUN servers. The same options are available under wan.
 panectl [--data-dir DIR] share list | remove SHARE
@@ -104,6 +105,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 				return errors.New(usage)
 			}
 			cmd += "/" + args[1]
+		case "--allow-audio=true", "--allow-audio=false":
+			if len(args) != 2 {
+				return errors.New(usage)
+			}
+			cmd += "/update"
+			body = admin.RemoteControlUpdate{AllowAudio: new(args[1] == "--allow-audio=true")}
 		case "enable":
 			v := store.RemoteControlSettings{Enabled: true, AllowInput: true, AllowClipboard: true}
 			for _, flag := range args[2:] {
@@ -112,6 +119,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 					v.AllowInput = false
 				case "--no-clipboard":
 					v.AllowClipboard = false
+				case "--allow-audio=true", "--allow-audio=false":
+					v.AllowAudio = flag == "--allow-audio=true"
 				default:
 					return errors.New(usage)
 				}

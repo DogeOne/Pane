@@ -29,6 +29,7 @@ type token struct {
 	device, shareID, rel, path string
 	version                    FileVersion
 	changeTime                 int64
+	previewOnly                bool
 	expires                    time.Time
 	session                    *readSession // attached once, on the first continuous read
 }
@@ -441,6 +442,9 @@ func (v *view) resolve(t Target, op operation) (*share, string, *token, error) {
 		if !ok || tok.device != v.device {
 			return nil, "", nil, FileIDExpired
 		}
+		if tok.previewOnly && op != preview {
+			return nil, "", nil, AccessDenied
+		}
 		t = Path(tok.shareID, tok.rel)
 		bound = &tok
 	}
@@ -594,6 +598,10 @@ func (v *view) openTarget(s *share, rel string, tok *token, op operation, access
 const tokenTTL = 2 * time.Minute
 
 func (v *view) entry(s *share, n state) (Entry, error) {
+	return v.issue(s, n, false)
+}
+
+func (v *view) issue(s *share, n state, previewOnly bool) (Entry, error) {
 	r := v.registry
 	id := rand.Text()
 	_, name := split(n.path)
@@ -619,7 +627,7 @@ func (v *view) entry(s *share, n state) (Entry, error) {
 	}
 	expires := now.Add(tokenTTL)
 	r.tokens[id] = token{device: v.device, shareID: s.ShareID, rel: rel, path: n.path,
-		version: n.version, changeTime: n.changeTime, expires: expires}
+		version: n.version, changeTime: n.changeTime, expires: expires, previewOnly: previewOnly}
 	return Entry{"entry", id, expires, name, n.version, n.dir()}, nil
 }
 

@@ -74,6 +74,7 @@
     remoteHelp:['默认关闭。开启后，已配对的手机可以查看本机屏幕。关闭会立即结束当前会话。','Off by default. Paired phones can see your screen when enabled. Turning this off ends the current session.'],
     remoteInput:['允许键盘和鼠标输入','Allow keyboard and mouse input'],
     remoteClipboard:['允许双向同步剪贴板文本','Allow two-way clipboard text sharing'],
+    remoteAudio:['允许共享系统音频（默认关闭）','Share system audio (off by default)'],
     remoteActive:['远程控制中','Remote session active'],
     remoteStop:['停止远程控制','Stop remote control'],
     wan:['外网直连','Remote Access'],
@@ -207,7 +208,7 @@
   let startup, repairing = false;
   let autostartBusy = false;
   let remoteBusy = false;
-  const remoteFields = {remoteEnabled:'enabled',remoteInput:'allowInput',remoteClipboard:'allowClipboard'};
+  const remoteFields = {remoteEnabled:'enabled',remoteInput:'allowInput',remoteClipboard:'allowClipboard',remoteAudio:'allowAudio'};
   let trashBusy = false;
   let state = {state:'idle'}, invite, polling = false, refreshing = false, refreshAgain = false;
   function navigate(next) {

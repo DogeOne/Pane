@@ -31,13 +31,13 @@ func (c *client) remoteDesktop(w http.ResponseWriter, r *http.Request) {
 func remoteError(w http.ResponseWriter, err error) {
 	var status int
 	switch err {
-	case remotedesktop.ErrDisabled, remotedesktop.ErrInput, remotedesktop.ErrClipboard:
+	case remotedesktop.ErrDisabled, remotedesktop.ErrInput, remotedesktop.ErrClipboard, remotedesktop.ErrAudioDisabled:
 		status = http.StatusForbidden
-	case remotedesktop.ErrMonitorChanged, remotedesktop.ErrClipboardEmpty, remotedesktop.ErrUnavailable, remotedesktop.ErrAttached:
+	case remotedesktop.ErrMonitorChanged, remotedesktop.ErrClipboardEmpty, remotedesktop.ErrUnavailable, remotedesktop.ErrAttached, remotedesktop.ErrAudioAttached:
 		status = http.StatusConflict
 	case remotedesktop.ErrSession:
 		status = http.StatusNotFound
-	case remotedesktop.ErrFFmpeg:
+	case remotedesktop.ErrFFmpeg, remotedesktop.ErrAudioUnavailable:
 		status = http.StatusServiceUnavailable
 	case crypto.ErrWire:
 		w.WriteHeader(http.StatusBadRequest)
@@ -57,11 +57,21 @@ func (c *client) remoteControl(w http.ResponseWriter, r *http.Request, op string
 		return
 	}
 	m := c.server.remote
-	if r.Method == http.MethodGet && (op == "remote-desktop/stream" || op == "remote-desktop/clipboard") {
+	if r.Method == http.MethodGet && (op == "remote-desktop/stream" || op == "remote-desktop/audio" || op == "remote-desktop/clipboard") {
 		q, err := url.ParseQuery(r.URL.RawQuery)
 		id := q.Get("sessionId")
 		if err != nil || len(q) != 1 || len(q["sessionId"]) != 1 || !crypto.ValidID(id) {
 			remoteError(w, crypto.ErrWire)
+			return
+		}
+		if op == "remote-desktop/audio" {
+			stream, err := m.AttachAudio(c.device, id)
+			if err != nil {
+				remoteError(w, err)
+				return
+			}
+			defer stream.Close()
+			writeAudioStream(w, ctx, stream)
 			return
 		}
 		if op == "remote-desktop/stream" {
@@ -82,7 +92,7 @@ func (c *client) remoteControl(w http.ResponseWriter, r *http.Request, op string
 		send(w, http.StatusOK, map[string]string{"text": text})
 		return
 	}
-	if r.Method != http.MethodPost || op == "remote-desktop/stream" {
+	if r.Method != http.MethodPost || op == "remote-desktop/stream" || op == "remote-desktop/audio" {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
@@ -97,7 +107,8 @@ func (c *client) remoteControl(w http.ResponseWriter, r *http.Request, op string
 		// strict JSON round trip. Null and missing required fields still fail.
 		req, e := crypto.DecodeWire[struct {
 			remotedesktop.Request
-			HoldLeaseMs *int `json:"holdLeaseMs,omitempty"`
+			HoldLeaseMs *int  `json:"holdLeaseMs,omitempty"`
+			EnableAudio *bool `json:"enableAudio,omitempty"`
 		}](raw)
 		if e != nil {
 			remoteError(w, e)
@@ -106,6 +117,9 @@ func (c *client) remoteControl(w http.ResponseWriter, r *http.Request, op string
 		_, link := mtls.Link(ctx)
 		if req.HoldLeaseMs != nil {
 			req.Request.HoldLeaseMs = *req.HoldLeaseMs
+		}
+		if req.EnableAudio != nil {
+			req.Request.EnableAudio = *req.EnableAudio
 		}
 		info, e := m.Start(ctx, link, c.device, req.Request)
 		if e != nil {
@@ -165,17 +179,7 @@ func writeStream(w http.ResponseWriter, ctx context.Context, stream remotedeskto
 	h.Set("X-Pane-Stream-Height", strconv.Itoa(stream.Info.StreamHeight))
 	h.Set("X-Pane-Encoder", stream.Info.Encoder)
 	controller := http.NewResponseController(w)
-	// Interrupt a write already blocked on the peer's HTTP/2 receive window.
-	done := make(chan struct{})
-	stop := context.AfterFunc(stream.Context, func() {
-		_ = controller.SetWriteDeadline(time.Now().Add(-time.Second))
-		close(done)
-	})
-	defer func() {
-		if !stop() {
-			<-done
-		}
-	}()
+	defer interruptStream(stream.Context, controller)()
 	start := time.Now()
 	heartbeat := time.NewTimer(2 * time.Second)
 	defer heartbeat.Stop()
@@ -204,5 +208,59 @@ func writeStream(w http.ResponseWriter, ctx context.Context, stream remotedeskto
 			return
 		}
 		heartbeat.Reset(2 * time.Second)
+	}
+}
+
+// Interrupt a write already blocked on the peer's HTTP/2 receive window.
+func interruptStream(ctx context.Context, controller *http.ResponseController) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = controller.SetWriteDeadline(time.Now().Add(-time.Second))
+		close(done)
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
+
+func writeAudioStream(w http.ResponseWriter, ctx context.Context, stream remotedesktop.AudioStream) {
+	// Defer committing 200 until COM initialization and job launch succeed.
+	var f remotedesktop.AudioFrame
+	select {
+	case <-ctx.Done():
+		return
+	case <-stream.Context.Done():
+		remoteError(w, remotedesktop.ErrAudioUnavailable)
+		return
+	case f = <-stream.Config:
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Pane-Audio-Codec", "aac")
+	h.Set("X-Pane-Audio-Sample-Rate", "48000")
+	h.Set("X-Pane-Audio-Channels", "2")
+	controller := http.NewResponseController(w)
+	defer interruptStream(stream.Context, controller)()
+	heartbeat := time.NewTimer(2 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		_ = controller.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		if stream.Context.Err() != nil || ctx.Err() != nil ||
+			remotedesktop.WriteAudioPacket(w, f) != nil || controller.Flush() != nil {
+			return
+		}
+		heartbeat.Reset(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-stream.Context.Done():
+			return
+		case f = <-stream.Frames:
+		case <-heartbeat.C:
+			f = remotedesktop.AudioFrame{Flags: remotedesktop.AudioFlagHeartbeat}
+		}
 	}
 }

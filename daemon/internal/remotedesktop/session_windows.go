@@ -30,6 +30,7 @@ type Request struct {
 	BitrateKbps  int    `json:"bitrateKbps"`
 	DisplayID    string `json:"displayId,omitempty"`
 	HoldLeaseMs  int    `json:"holdLeaseMs,omitempty,omitzero"`
+	EnableAudio  bool   `json:"enableAudio,omitempty,omitzero"`
 }
 
 type SessionInfo struct {
@@ -43,6 +44,7 @@ type SessionInfo struct {
 	Encoder        string `json:"encoder"`
 	AllowInput     bool   `json:"allowInput"`
 	AllowClipboard bool   `json:"allowClipboard"`
+	AllowAudio     bool   `json:"allowAudio,omitempty,omitzero"`
 	HoldLeaseMs    int    `json:"holdLeaseMs,omitempty,omitzero"`
 }
 
@@ -77,6 +79,7 @@ type Desktop struct {
 	Monitors  func() []Monitor
 	Operable  func() bool
 	Screen    ScreenCapturer
+	Audio     AudioCapturer
 	Input     InputInjector
 	Clipboard ClipboardStore
 }
@@ -95,6 +98,8 @@ type session struct {
 	holdTimer       *time.Timer
 	holdUntil       time.Time
 	attached        bool
+	audioRequested  bool
+	audio           *audioAttachment
 	idle            *time.Timer
 }
 
@@ -130,6 +135,8 @@ func (m *Manager) Describe(info RemoteInfo) RemoteInfo {
 	v, active := m.Status()
 	info.HoldLeaseSupported = true
 	info.NativeSupported = m.desktop.Screen.Available()
+	info.AllowAudio = v.AllowAudio
+	info.AudioSupported = m.desktop.Audio != nil && m.desktop.Audio.Available()
 	info.DesktopOperable = m.desktop.Operable()
 	info.NativeEnabled, info.AllowInput, info.AllowClipboard, info.ActiveSession = v.Enabled, v.AllowInput, v.AllowClipboard, active
 	info.Monitors = displaySnapshot(m.desktop.Monitors())
@@ -147,6 +154,10 @@ func (m *Manager) Update(change func(*store.RemoteControlSettings)) error {
 	if v.AllowClipboard != m.settings.AllowClipboard {
 		m.clipboardGeneration++
 	}
+	if !v.AllowAudio && m.active != nil {
+		m.active.audioRequested = false
+		m.active.stopAudio()
+	}
 	if !v.Enabled {
 		m.stopLocked()
 	} else if !v.AllowInput && m.active != nil {
@@ -161,6 +172,7 @@ func (m *Manager) Update(change func(*store.RemoteControlSettings)) error {
 		m.settings.Enabled = m.settings.Enabled && v.Enabled
 		m.settings.AllowInput = m.settings.AllowInput && v.AllowInput
 		m.settings.AllowClipboard = m.settings.AllowClipboard && v.AllowClipboard
+		m.settings.AllowAudio = m.settings.AllowAudio && v.AllowAudio
 		return err
 	}
 	m.settings = v
@@ -178,6 +190,7 @@ func (m *Manager) stopLocked() {
 		s.idle.Stop()
 	}
 	s.cancel()
+	s.stopAudio()
 	s.held.release(m.desktop.Input)
 	<-s.done // the Job and all FFmpeg pipes are closed before admitting a successor
 	_ = s.lease.Release()
@@ -238,7 +251,8 @@ func (m *Manager) begin(link context.Context, device string, r Request) (*sessio
 	mon := spec.Monitor
 	s := &session{device: device, monitor: mon, bounds: virtualBounds(monitors), lease: lease,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), frames: newFrameQueue(),
-		holdLease: time.Duration(r.HoldLeaseMs) * time.Millisecond,
+		holdLease:      time.Duration(r.HoldLeaseMs) * time.Millisecond,
+		audioRequested: m.settings.AllowAudio && r.EnableAudio,
 		info: SessionInfo{SessionID: crypto.Nonce(), MonitorIndex: mon.Index, SourceWidth: mon.Width, SourceHeight: mon.Height,
 			HoldLeaseMs: r.HoldLeaseMs,
 			StreamWidth: spec.Width, StreamHeight: spec.Height, FPS: r.FPS, AllowInput: m.settings.AllowInput, AllowClipboard: m.settings.AllowClipboard}}
@@ -278,10 +292,14 @@ func (m *Manager) Start(ctx, link context.Context, device string, r Request) (Se
 	defer timeout.Stop()
 	select {
 	case encoder := <-ready:
+		// A device probe must not hold the manager lock during a local stop.
+		settings, _ := m.Status()
+		supported := r.EnableAudio && settings.AllowAudio && m.desktop.Audio != nil && m.desktop.Audio.Available()
 		m.mu.Lock()
 		if ctx.Err() == nil && s.ctx.Err() == nil && s == m.active {
 			defer m.mu.Unlock()
 			s.info.Encoder = encoder
+			s.info.AllowAudio = s.audioRequested && supported && m.settings.AllowAudio
 			s.idle = time.AfterFunc(15*time.Second, func() {
 				m.mu.Lock()
 				defer m.mu.Unlock()

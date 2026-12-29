@@ -166,20 +166,20 @@ func TestClipboardBounds(t *testing.T) {
 
 func TestRequestValidation(t *testing.T) {
 	monitors := []Monitor{{Index: 0, Width: 1920, Height: 1080}, {Index: 1, Width: 903, Height: 503}}
-	for _, bad := range []Request{{-1, 960, 15, 500, "", 0}, {2, 960, 15, 500, "", 0}, {0, 800, 15, 500, "", 0}, {0, 1280, 29, 500, "", 0}, {0, 1920, 60, 499, "", 0}, {0, 1600, 60, 20001, "", 0}} {
+	for _, bad := range []Request{{-1, 960, 15, 500, "", 0, false}, {2, 960, 15, 500, "", 0, false}, {0, 800, 15, 500, "", 0, false}, {0, 1280, 29, 500, "", 0, false}, {0, 1920, 60, 499, "", 0, false}, {0, 1600, 60, 20001, "", 0, false}} {
 		if _, err := bad.spec(monitors); err == nil {
 			t.Fatal(bad)
 		}
 	}
 	for _, w := range []int{960, 1280, 1600, 1920} {
 		for _, fps := range []int{15, 30, 60} {
-			s, err := (Request{0, w, fps, 20000, "", 0}).spec(monitors)
+			s, err := (Request{0, w, fps, 20000, "", 0, false}).spec(monitors)
 			if err != nil || s.Width != w || s.Height != w*9/16 || s.FPS != fps {
 				t.Fatal(s, err)
 			}
 		}
 	}
-	s, err := (Request{1, 1920, 15, 500, "", 0}).spec(monitors)
+	s, err := (Request{1, 1920, 15, 500, "", 0, false}).spec(monitors)
 	if err != nil || s.Width != 902 || s.Height != 502 {
 		t.Fatal(s, err)
 	}

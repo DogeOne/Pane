@@ -132,7 +132,7 @@ func TestUnattachedSessionCleanup(t *testing.T) {
 			defer m.Close()
 			link, disconnect := context.WithCancel(t.Context())
 			defer disconnect()
-			info, err := m.Start(t.Context(), link, "phone", Request{0, 1280, 30, 4000, "", 0})
+			info, err := m.Start(t.Context(), link, "phone", Request{0, 1280, 30, 4000, "", 0, false})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,7 +175,7 @@ func TestUnattachedSessionCleanup(t *testing.T) {
 
 func TestStreamBounds(t *testing.T) {
 	for _, tc := range [][5]int{{2160, 3840, 1920, 1080, 1920}, {2160, 3840, 1280, 720, 1280}, {1920, 1080, 1920, 1920, 1080}, {2560, 2560, 1280, 720, 720}, {65, 8192, 960, 64, 960}, {999, 501, 1920, 998, 500}} {
-		spec, err := (Request{0, tc[2], 30, 4000, "", 0}).spec([]Monitor{{Width: tc[0], Height: tc[1]}})
+		spec, err := (Request{0, tc[2], 30, 4000, "", 0, false}).spec([]Monitor{{Width: tc[0], Height: tc[1]}})
 		if err != nil || spec.Width != tc[3] || spec.Height != tc[4] {
 			t.Fatal(tc, spec, err)
 		}
@@ -209,7 +209,7 @@ func TestClipboardDoesNotDelayStop(t *testing.T) {
 		d := &delayedClipboard{opened: make(chan struct{}), resume: make(chan struct{})}
 		m := &Manager{desktop: Desktop{Screen: idleScreen{}, Input: input, Operable: func() bool { return true }, Monitors: func() []Monitor { return []Monitor{{Width: 1920, Height: 1080}} }, Clipboard: d}, power: power, settings: store.RemoteControlSettings{Enabled: true, AllowClipboard: true, AllowInput: true}}
 		defer m.Close()
-		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000, "", 0})
+		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000, "", 0, false})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,7 +254,7 @@ func TestClipboardRegrantDoesNotAuthorizePendingIO(t *testing.T) {
 		d := &delayedClipboard{opened: make(chan struct{}), resume: make(chan struct{})}
 		m := &Manager{db: db, desktop: Desktop{Screen: idleScreen{}, Input: new(recordingInput), Operable: func() bool { return true }, Monitors: func() []Monitor { return []Monitor{{Width: 1920, Height: 1080}} }, Clipboard: d}, power: power, settings: store.RemoteControlSettings{Enabled: true, AllowClipboard: true}}
 		defer m.Close()
-		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000, "", 0})
+		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000, "", 0, false})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,7 +283,7 @@ func TestDisplaySnapshotBinding(t *testing.T) {
 	m := Monitor{Index: 0, Name: "A", Width: 1920, Height: 1080, Primary: true}
 	second := Monitor{Index: 1, Name: "B", X: -800, Width: 800, Height: 600}
 	snapshot := displaySnapshot([]Monitor{m, second})
-	request := Request{0, 1280, 30, 4000, snapshot[0].DisplayID, 0}
+	request := Request{0, 1280, 30, 4000, snapshot[0].DisplayID, 0, false}
 	if request.DisplayID == "" {
 		t.Fatal("no ID")
 	}

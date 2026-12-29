@@ -31,6 +31,15 @@ func (p *TrashPaths) Add(shareID, rel string, directory bool) {
 
 func (p *TrashPaths) Count() int { return p.count }
 
+func (v *view) hidden(p *TrashPaths, path string) bool {
+	for id, s := range v.shares {
+		if within(path, s.root.path) && p.Hidden(id, s.relative(path)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *view) taggedTree(p *TrashPaths, path string) bool {
 	if p == nil || p.Count() == 0 {
 		return false
