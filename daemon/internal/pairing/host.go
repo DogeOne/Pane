@@ -148,6 +148,12 @@ func (h *Host) VerifyResponse(r Response) (Comparison, error) {
 // Confirm is a local-only operation. A negative decision consumes the pending
 // exchange. There is no API to import a peer's confirmation on the PC.
 func (h *Host) Confirm(display Comparison, sasMatched, hostConfirmed bool) (Confirmation, error) {
+	return h.confirm(display, sasMatched, hostConfirmed, false)
+}
+
+const recoveryWindow = 10 * time.Minute
+
+func (h *Host) confirm(display Comparison, sasMatched, hostConfirmed, provisional bool) (Confirmation, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
@@ -160,7 +166,14 @@ func (h *Host) Confirm(display Comparison, sasMatched, hostConfirmed bool) (Conf
 			continue
 		}
 		delete(h.pending, nonce)
+		spki, err := crypto.Decode(p.challenge.PhoneIdentityKey)
+		if err != nil {
+			return Confirmation{}, err
+		}
 		if !sasMatched || !hostConfirmed {
+			if err = h.db.CancelProvisionalPairing(display.PhoneDeviceID, spki); err != nil {
+				return Confirmation{}, err
+			}
 			return Confirmation{}, ErrApproval
 		}
 		secret, err := p.private.Secret(p.challenge.PhoneNonce, display.TranscriptDigest)
@@ -168,11 +181,12 @@ func (h *Host) Confirm(display Comparison, sasMatched, hostConfirmed bool) (Conf
 			return Confirmation{}, err
 		}
 		defer clear(secret)
-		spki, err := crypto.Decode(p.challenge.PhoneIdentityKey)
-		if err != nil {
-			return Confirmation{}, err
+		if provisional {
+			err = h.db.StageProvisionalPairing(display.PhoneDeviceID, spki, secret, display.TranscriptDigest, display.SAS, now, now.Add(recoveryWindow))
+		} else {
+			err = h.db.Pair(display.PhoneDeviceID, spki, secret, now)
 		}
-		if err = h.db.Pair(p.challenge.PhoneDeviceID, spki, secret, now); err != nil {
+		if err != nil {
 			return Confirmation{}, err
 		}
 		return display.confirmed(), nil

@@ -117,6 +117,8 @@ type pressed struct {
 	unicode uint16
 }
 
+func (p *pressed) active() bool { return *p != (pressed{}) }
+
 func (p *pressed) track(e Input) {
 	switch {
 	case !e.Keyboard:

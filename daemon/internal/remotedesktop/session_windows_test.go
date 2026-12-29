@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pane/daemon/internal/lifecycle"
@@ -23,6 +24,100 @@ func (idleScreen) Capture(ctx context.Context, _ CaptureSpec, emit func(string, 
 	return ctx.Err()
 }
 
+func TestHeldInputLease(t *testing.T) {
+	for _, mode := range []string{"renew", "released", "legacy", "key", "cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				power := lifecycle.NewPowerGuard()
+				defer power.Close()
+				input := new(recordingInput)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				m := &Manager{
+					desktop: Desktop{Input: input, Screen: idleScreen{}, Operable: func() bool {
+						// Cancel during the desktop check, after admission and planning.
+						if mode == "cancelled" && power.Active() > 0 {
+							cancel()
+						}
+						return true
+					}, Monitors: func() []Monitor { return []Monitor{{Width: 1920, Height: 1080}} }},
+					settings: store.RemoteControlSettings{Enabled: true, AllowInput: true}, power: power,
+				}
+				defer m.Close()
+				req := Request{MaxWidth: 1280, FPS: 30, BitrateKbps: 4000, HoldLeaseMs: 1500}
+				if mode == "legacy" {
+					req.HoldLeaseMs = 0
+				}
+				info, err := m.Start(t.Context(), t.Context(), "phone", req)
+				if err != nil || info.HoldLeaseMs != req.HoldLeaseMs {
+					t.Fatal(info, err)
+				}
+				if _, err := m.Attach("phone", info.SessionID); err != nil {
+					t.Fatal(err)
+				}
+				send := func(events []Event, keepalive bool) error {
+					return m.Input(ctx, "phone", info.SessionID, events, keepalive)
+				}
+				down := Event{Kind: "mouse_button", Button: "left", Action: "down"}
+				want := []Input{{Flags: leftDown}, {Flags: leftDown << 1}}
+				if mode == "key" {
+					down = Event{Kind: "key", VK: 65, Action: "down"}
+					want = []Input{key(65, false), key(65, true)}
+				}
+				err = send([]Event{down}, false)
+				if mode == "cancelled" {
+					if !errors.Is(err, context.Canceled) || !errors.Is(send([]Event{down}, false), context.Canceled) || len(input.events) != 0 {
+						t.Fatal(err, input.events)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch mode {
+				case "renew":
+					for range 3 {
+						time.Sleep(time.Second)
+						if err := send([]Event{}, true); err != nil {
+							t.Fatal(err)
+						}
+					}
+					time.Sleep(1499 * time.Millisecond)
+					if _, active := m.Status(); !active || !slices.Equal(input.events, want[:1]) {
+						t.Fatal("premature release", input.events)
+					}
+					if send([]Event{}, false) == nil || send([]Event{{Kind: "unknown"}}, true) == nil {
+						t.Fatal("invalid renewal accepted")
+					}
+					time.Sleep(time.Millisecond)
+				case "released", "legacy":
+					if mode == "released" {
+						up := down
+						up.Action = "up"
+						if err := send([]Event{up}, false); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						want = want[:1]
+					}
+					time.Sleep(time.Minute)
+					synctest.Wait()
+					if _, active := m.Status(); !active || m.active.holdTimer != nil || !slices.Equal(input.events, want) {
+						t.Fatal("unexpected lease or session stop", input.events)
+					}
+					return
+				case "key":
+					time.Sleep(1500 * time.Millisecond)
+				}
+				synctest.Wait()
+				if _, active := m.Status(); active || power.Active() != 0 || !slices.Equal(input.events, want) {
+					t.Fatal("expired input was not released", input.events)
+				}
+			})
+		})
+	}
+}
+
 func TestUnattachedSessionCleanup(t *testing.T) {
 	for _, cause := range []string{"attach timeout", "link closure", "partial injection"} {
 		t.Run(cause, func(t *testing.T) {
@@ -37,7 +132,7 @@ func TestUnattachedSessionCleanup(t *testing.T) {
 			defer m.Close()
 			link, disconnect := context.WithCancel(t.Context())
 			defer disconnect()
-			info, err := m.Start(t.Context(), link, "phone", Request{0, 1280, 30, 4000, ""})
+			info, err := m.Start(t.Context(), link, "phone", Request{0, 1280, 30, 4000, "", 0})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -45,7 +140,7 @@ func TestUnattachedSessionCleanup(t *testing.T) {
 			if cause == "partial injection" {
 				action = "tap"
 			}
-			err = m.Input("phone", info.SessionID, []Event{{Kind: "key", VK: 65, Action: action}})
+			err = m.Input(t.Context(), "phone", info.SessionID, []Event{{Kind: "key", VK: 65, Action: action}}, false)
 			switch cause {
 			case "attach timeout":
 				m.mu.Lock()
@@ -80,7 +175,7 @@ func TestUnattachedSessionCleanup(t *testing.T) {
 
 func TestStreamBounds(t *testing.T) {
 	for _, tc := range [][5]int{{2160, 3840, 1920, 1080, 1920}, {2160, 3840, 1280, 720, 1280}, {1920, 1080, 1920, 1920, 1080}, {2560, 2560, 1280, 720, 720}, {65, 8192, 960, 64, 960}, {999, 501, 1920, 998, 500}} {
-		spec, err := (Request{0, tc[2], 30, 4000, ""}).spec([]Monitor{{Width: tc[0], Height: tc[1]}})
+		spec, err := (Request{0, tc[2], 30, 4000, "", 0}).spec([]Monitor{{Width: tc[0], Height: tc[1]}})
 		if err != nil || spec.Width != tc[3] || spec.Height != tc[4] {
 			t.Fatal(tc, spec, err)
 		}
@@ -114,11 +209,11 @@ func TestClipboardDoesNotDelayStop(t *testing.T) {
 		d := &delayedClipboard{opened: make(chan struct{}), resume: make(chan struct{})}
 		m := &Manager{desktop: Desktop{Screen: idleScreen{}, Input: input, Operable: func() bool { return true }, Monitors: func() []Monitor { return []Monitor{{Width: 1920, Height: 1080}} }, Clipboard: d}, power: power, settings: store.RemoteControlSettings{Enabled: true, AllowClipboard: true, AllowInput: true}}
 		defer m.Close()
-		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000, ""})
+		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000, "", 0})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = m.Input("phone", info.SessionID, []Event{{Kind: "key", VK: 65, Action: "down"}}); err != nil {
+		if err = m.Input(t.Context(), "phone", info.SessionID, []Event{{Kind: "key", VK: 65, Action: "down"}}, false); err != nil {
 			t.Fatal(err)
 		}
 		result := make(chan bool, 1)
@@ -159,7 +254,7 @@ func TestClipboardRegrantDoesNotAuthorizePendingIO(t *testing.T) {
 		d := &delayedClipboard{opened: make(chan struct{}), resume: make(chan struct{})}
 		m := &Manager{db: db, desktop: Desktop{Screen: idleScreen{}, Input: new(recordingInput), Operable: func() bool { return true }, Monitors: func() []Monitor { return []Monitor{{Width: 1920, Height: 1080}} }, Clipboard: d}, power: power, settings: store.RemoteControlSettings{Enabled: true, AllowClipboard: true}}
 		defer m.Close()
-		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000, ""})
+		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000, "", 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -188,7 +283,7 @@ func TestDisplaySnapshotBinding(t *testing.T) {
 	m := Monitor{Index: 0, Name: "A", Width: 1920, Height: 1080, Primary: true}
 	second := Monitor{Index: 1, Name: "B", X: -800, Width: 800, Height: 600}
 	snapshot := displaySnapshot([]Monitor{m, second})
-	request := Request{0, 1280, 30, 4000, snapshot[0].DisplayID}
+	request := Request{0, 1280, 30, 4000, snapshot[0].DisplayID, 0}
 	if request.DisplayID == "" {
 		t.Fatal("no ID")
 	}

@@ -167,6 +167,25 @@ func (p *phoneClient) call(path string, body, out any) {
 
 func pairPhone(t *testing.T, s *Server, a *admin.Client, id string, key *crypto.Identity, cli string) (string, []byte) {
 	t.Helper()
+	approved := approvePhone(t, s, a, id, key, cli, nil)
+	if approved.header.Get("Pane-Pairing-Ack") != "" {
+		t.Fatal("unsolicited pairing acknowledgement")
+	}
+	secret, err := approved.phone.Finish(approved.confirm, time.Now())
+	must(t, err)
+	return approved.pin, secret
+}
+
+type approvedPhone struct {
+	phone   *pairing.Phone
+	pin     string
+	display pairing.Comparison
+	confirm pairing.Confirmation
+	header  http.Header
+}
+
+func approvePhone(t *testing.T, s *Server, a *admin.Client, id string, key *crypto.Identity, cli string, negotiation http.Header) approvedPhone {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	hint := s.pairListener.Addr().String()
@@ -256,11 +275,9 @@ func pairPhone(t *testing.T, s *Server, a *admin.Client, id string, key *crypto.
 		}()
 	}
 	var confirm pairing.Confirmation
-	p.post("/pair/response", "control", response, &confirm, 200, nil)
+	hdr = p.post("/pair/response", "control", response, &confirm, 200, negotiation)
 	must(t, <-ready)
-	secret, err := phone.Finish(confirm, time.Now())
-	must(t, err)
-	return invite.HostKeyFingerprint, secret
+	return approvedPhone{phone, invite.HostKeyFingerprint, comparison, confirm, hdr}
 }
 
 func video(t *testing.T, root string) []byte {

@@ -1,3 +1,5 @@
+param([switch]$IncludeLegacyAgentTools)
+
 # Only probe absolute local drive paths. Never echo malformed configuration,
 # reinterpret a quoted path as a command or fall back to PATH for that root.
 function Get-LocationLabel([string]$Path, [string]$Known) {
@@ -20,6 +22,8 @@ $versionPatterns = @{
     ffmpeg = '(?m)^ffmpeg version ([A-Za-z0-9._+-]+)\s'
     ffprobe = '(?m)^ffprobe version ([A-Za-z0-9._+-]+)\s'
     'nvidia-smi' = '(?m)^([0-9.]+), ([A-Za-z0-9 _.-]+)\r?$'
-    codex = '(?m)^codex-cli ([0-9.]+)\s'
-    agy = '(?m)^([0-9.]+)\s'
+}
+if ($IncludeLegacyAgentTools) {
+    $versionPatterns.codex = '(?m)^codex-cli ([0-9.]+)\s'
+    $versionPatterns.agy = '(?m)^([0-9.]+)\s'
 }

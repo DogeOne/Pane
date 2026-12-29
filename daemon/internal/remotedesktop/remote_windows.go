@@ -14,18 +14,19 @@ import (
 )
 
 type RemoteInfo struct {
-	SunshineInstalled bool      `json:"sunshineInstalled"`
-	SunshineRunning   bool      `json:"sunshineRunning"`
-	SunshinePort      int       `json:"sunshinePort"`
-	HostAddress       string    `json:"hostAddress"`
-	MoonlightURI      string    `json:"moonlightUri"`
-	NativeSupported   bool      `json:"nativeSupported"`
-	NativeEnabled     bool      `json:"nativeEnabled"`
-	DesktopOperable   bool      `json:"desktopOperable"`
-	AllowInput        bool      `json:"allowInput"`
-	AllowClipboard    bool      `json:"allowClipboard"`
-	ActiveSession     bool      `json:"activeSession"`
-	Monitors          []Monitor `json:"monitors"`
+	SunshineInstalled  bool      `json:"sunshineInstalled"`
+	SunshineRunning    bool      `json:"sunshineRunning"`
+	SunshinePort       int       `json:"sunshinePort"`
+	HostAddress        string    `json:"hostAddress"`
+	MoonlightURI       string    `json:"moonlightUri"`
+	NativeSupported    bool      `json:"nativeSupported"`
+	HoldLeaseSupported bool      `json:"holdLeaseSupported,omitempty"`
+	NativeEnabled      bool      `json:"nativeEnabled"`
+	DesktopOperable    bool      `json:"desktopOperable"`
+	AllowInput         bool      `json:"allowInput"`
+	AllowClipboard     bool      `json:"allowClipboard"`
+	ActiveSession      bool      `json:"activeSession"`
+	Monitors           []Monitor `json:"monitors"`
 }
 
 // ProbeRemote never starts a service, opens a URL or sends application data.
