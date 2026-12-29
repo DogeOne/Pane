@@ -1,0 +1,466 @@
+package dev.pane.app
+
+import android.os.Looper
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.room.Room
+import dev.pane.app.api.*
+import dev.pane.app.auth.*
+import dev.pane.app.auth.Target
+import dev.pane.app.data.PaneDatabase
+import dev.pane.app.data.PaneRepository
+import dev.pane.app.netguard.DirectPathState
+import dev.pane.app.netguard.MonitoredPath
+import dev.pane.app.protocol.Wire
+import dev.pane.app.protocol.exactly
+import dev.pane.app.protocol.string
+import dev.pane.app.remote.*
+import dev.pane.app.security.DeviceIdentity
+import dev.pane.app.transport.*
+import dev.pane.app.ui.*
+import kotlinx.coroutines.*
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.MockResponseBody
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
+import okio.Buffer
+import okio.BufferedSink
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+import java.io.Closeable
+import java.io.EOFException
+import java.net.InetAddress
+import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+private const val REMOTE = "/v1/remote-desktop"
+private const val DESKTOP = """{"sunshineInstalled":true,"sunshineRunning":true,"sunshinePort":47984,
+    "hostAddress":"192.168.1.2","moonlightUri":"","nativeSupported":true,"nativeEnabled":true,
+    "desktopOperable":true,"allowInput":true,"allowClipboard":true,"activeSession":false,"monitors":[
+    {"index":0,"name":"Main","width":1920,"height":1080,"primary":true},
+    {"index":1,"name":"Side","width":1280,"height":720,"x":-1280,"y":-10}]}"""
+private val picture = byteArrayOf(0, 0, 0, 1, 0x65, 0x21)
+private fun packet(flags: Int, pts: Long, payload: ByteArray = picture) =
+    Buffer().writeInt(payload.size).writeByte(flags).writeLong(pts).write(payload).readByteArray()
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], shadows = [ServerSocketShadow::class])
+@ConscryptMode(ConscryptMode.Mode.OFF)
+class RemoteControlTest {
+    @Test fun annexBFramingPreservesFlagsTimestampAndHeartbeats() {
+        val pts = 0x0102030405060708L
+        val input = (packet(FLAG_KEYFRAME or FLAG_CONFIG, pts) + packet(0, pts + 1) +
+            packet(0x80, -1L, byteArrayOf())).inputStream()
+        val first = RemoteStreamReader.readFrame(input)!!
+        assertEquals(3, first.flags)
+        assertEquals(pts, first.ptsUs)
+        assertArrayEquals(picture, first.payload)
+        val delta = RemoteStreamReader.readFrame(input)!!
+        assertEquals(0, delta.flags)
+        assertEquals(pts + 1, delta.ptsUs)
+        val heartbeat = RemoteStreamReader.readFrame(input)!!
+        assertEquals(128, heartbeat.flags)
+        assertEquals(-1L, heartbeat.ptsUs)
+        assertTrue(heartbeat.payload.isEmpty())
+        assertNull(RemoteStreamReader.readFrame(input))
+    }
+
+    @Test fun eofInsideHeaderOrBodyIsNeverCleanAndUnsignedLengthIsBounded() {
+        val bytes = packet(1, 100)
+        for (length in 1 until bytes.size) {
+            assertThrows(EOFException::class.java) { RemoteStreamReader.readFrame(bytes.inputStream(0, length)) }
+        }
+        for (length in listOf(2_097_153, Int.MIN_VALUE, -1)) {
+            assertThrows(InvalidResponse::class.java) {
+                RemoteStreamReader.readFrame(Buffer().writeInt(length).inputStream())
+            }
+        }
+        val max = packet(0, 0, ByteArray(2_097_152)).inputStream()
+        assertEquals(2_097_152, RemoteStreamReader.readFrame(max)!!.payload.size)
+    }
+
+    @Test fun fittedVideoRejectsLetterboxesOnEitherAxis() = with(RemoteTouchMath) {
+        val portrait = fitRect(720, 1280, 1920, 1080)
+        assertEquals(VideoRect(0f, 437.5f, 720f, 405f), portrait)
+        assertNull(normalized(portrait, 300f, 437f))
+        assertEquals(VideoPoint(.5f, .5f), normalized(portrait, 360f, 640f))
+        val landscape = fitRect(2000, 900, 1920, 1080)
+        assertEquals(VideoRect(200f, 0f, 1600f, 900f), landscape)
+        assertNull(normalized(landscape, 1801f, 50f))
+        assertEquals(VideoPoint(1f, 1f), normalized(landscape, 1800f, 900f))
+    }
+
+    @Test fun pinchAnchorsTheCentroidAndPanNeverExposesEmptySpace() = with(RemoteTouchMath) {
+        val fit = fitRect(1600, 900, 1280, 720)
+        val shifted = transform(fit, VideoTransform(), 2f, 160f, -90f)
+        assertEquals(VideoPoint(.45f, .55f), normalized(videoRect(fit, shifted), 800f, 450f))
+        val pinch = transform(fit, VideoTransform(), 2f, 0f, 0f, 400f, 225f)
+        assertEquals(VideoPoint(.25f, .25f), normalized(videoRect(fit, pinch), 400f, 225f))
+        assertEquals(VideoTransform(3f, 1600f, -900f), transform(fit, pinch, 10f, 9999f, -9999f))
+        assertEquals(VideoTransform(), transform(fit, shifted, .1f, 700f, 400f))
+        assertEquals(RemoteInput.Relative(512, -512), relative(20000f, -20000f))
+        assertTrue(relative(20f, 0f).dx > 10 * relative(2f, 0f).dx)
+    }
+
+    @Test fun movesWaitForBatchButButtonsAndKeysFlushInOrderWithAtMost64Events() = runBlocking {
+        val queue = RemoteInputBatcher()
+        val batches = mutableListOf<List<RemoteInput>>()
+        val sender = launch(start = CoroutineStart.UNDISPATCHED) { queue.sendBatches { batches.add(it) } }
+        queue.offer(RemoteInput.Move(VideoPoint(0f, 0f)))
+        queue.offer(RemoteInput.Move(VideoPoint(.5f, 1f)))
+        queue.offer(RemoteInput.Relative(12, -4))
+        queue.offer(RemoteInput.Relative(-4, 3))
+        yield()
+        assertTrue(batches.isEmpty())
+        queue.offer(RemoteInput.Button("left", "click"))
+        repeat(65) { queue.offer(RemoteInput.Key(67)) }
+        withTimeout(1000L) { while (batches.size < 2) yield() }
+        assertEquals(listOf(64, 4), batches.map { it.size })
+        assertEquals(RemoteInput.Move(VideoPoint(.5f, 1f)), batches[0][0])
+        assertEquals(RemoteInput.Relative(8, -1), batches[0][1])
+        assertEquals(RemoteInput.Button("left", "click"), batches[0][2])
+        queue.offer(RemoteInput.Relative(1, 1))
+        withTimeout(1000L) { while (batches.size < 3) delay(1) }
+        assertEquals(listOf(RemoteInput.Relative(1, 1)), batches.last())
+        sender.cancelAndJoin()
+    }
+
+    @Test fun optionalFieldsAreAbsentAndTextLimitsUseUtf16() {
+        RemoteInput.Button("left", "down").json().exactly("kind", "button", "action")
+        RemoteInput.Button("middle", "dblclick", VideoPoint(0f, 1f)).json().exactly("kind", "button", "action", "x", "y")
+        RemoteInput.Key(8).json().exactly("kind", "vk", "action")
+        RemoteInput.Key(67, setOf("ctrl")).json().exactly("kind", "vk", "action", "modifiers")
+        RemoteInput.Wheel(-120).json().exactly("kind", "dx", "dy")
+        RemoteInput.Text("😀".repeat(256)).json().exactly("kind", "text")
+        assertThrows(IllegalArgumentException::class.java) { RemoteInput.Text("😀".repeat(256) + "a") }
+    }
+
+    private fun await(condition: () -> Boolean) {
+        val main = shadowOf(Looper.getMainLooper())
+        repeat(800) {
+            main.idleFor(Duration.ofMillis(20))
+            if (condition()) return
+            Thread.sleep(10)
+        }
+        fail("Timed out waiting for remote desktop")
+    }
+
+    private class Sink : RemoteFrameSink {
+        val received = CopyOnWriteArrayList<RemoteFrame>()
+        val closed = AtomicInteger()
+        override fun submit(frame: RemoteFrame) { received.add(frame) }
+        override fun close() { closed.incrementAndGet() }
+    }
+
+    private inner class Fixture : Closeable {
+        val app = RuntimeEnvironment.getApplication()
+        private val db = Room.inMemoryDatabaseBuilder(app, PaneDatabase::class.java).allowMainThreadQueries().build()
+        private val repo = PaneRepository(db, testProtector())
+        private val store = ViewModelStore()
+        private val host = DeviceIdentity.generate()
+        private val server = MockWebServer()
+        private val unblock = CountDownLatch(1)
+        private val pc = Computer("paired", "PC", false)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val prompts = mutableListOf<Pair<Target?, Policy>>()
+        var approve = true
+        val gate = AuthGate(Prompt { target, policy, result ->
+            prompts.add(target to policy)
+            result(approve)
+        }, { 10L }, openPolicy = Policy.STRONG_OR_CREDENTIAL, requireUnlock = false)
+        @Volatile var status = DESKTOP
+        @Volatile var viewOnly = false
+        @Volatile var denial: Pair<String, MockResponse>? = null
+        lateinit var vm: LanViewModel
+        lateinit var report: (DirectPathState) -> Unit
+
+        init {
+            repo.paired(pc.id, pc.name, host.pin, "192.168.1.2:44771", ByteArray(32) { 7 })
+            server.useHttps(serverTls(host, repo.identity))
+            server.requireClientAuth()
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            server.serveMovie()
+            val normal = server.dispatcher
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (!request.target.startsWith(REMOTE)) return normal.dispatch(request)
+                    requests.add(request)
+                    val route = request.target.removePrefix(REMOTE).substringBefore('?')
+                    denial?.let { if (it.first == route) return it.second }
+                    val response = MockResponse.Builder()
+                    return when (route) {
+                        "" -> response.body(status).build()
+                        "/session" -> {
+                            val index = request.json().number("monitorIndex")
+                            response.body("""{"sessionId":"sid-$index","monitorIndex":$index,"sourceWidth":1920,
+                                "sourceHeight":1080,"streamWidth":1280,"streamHeight":720,"fps":30,
+                                "encoder":"libx264","allowInput":${!viewOnly},"allowClipboard":${!viewOnly}}""").build()
+                        }
+                        "/stream" -> response.body(object : MockResponseBody {
+                            private val first = packet(FLAG_KEYFRAME, 1234)
+                            override val contentLength = first.size.toLong() + 13
+                            override fun writeTo(sink: BufferedSink) {
+                                sink.write(first).flush()
+                                // An open body forces the client to cancel its HTTP/2 read before it can stop.
+                                unblock.await(15, TimeUnit.SECONDS)
+                                sink.write(packet(0, 0, byteArrayOf()))
+                            }
+                        }).build()
+                        "/input", "/stop" -> response.code(204).build()
+                        "/clipboard" -> if (request.method == "POST") response.code(204).build()
+                            else response.body("""{"text":"from PC 你好"}""").build()
+                        else -> response.code(404).build()
+                    }
+                }
+            }
+        }
+
+        fun connect() {
+            val factory = viewModelFactory {
+                initializer {
+                    LanViewModel(app, { repo }) { _, notify ->
+                        report = notify
+                        object : MonitoredPath {
+                            override val guard = loopbackGuard(server.port)
+                            override fun close() = guard.close()
+                        }
+                    }
+                }
+            }
+            vm = ViewModelProvider.create(store, factory)[LanViewModel::class]
+            await { vm.state.computers.isNotEmpty() }
+            vm.connect(pc, "")
+            await { vm.state.available && !vm.state.busy }
+            load()
+        }
+
+        fun load() {
+            vm.loadRemoteDesktop()
+            await { !vm.state.remoteDesktopLoading }
+            assertNotNull(vm.state.remoteDesktop)
+        }
+
+        fun start() {
+            vm.startRemoteControl(gate, 0, RemoteQuality.BALANCED)
+            await { vm.state.remoteSession != null }
+            assertEquals(Screen.REMOTE_DESKTOP, vm.state.screen)
+        }
+
+        fun display(): Sink {
+            val sink = Sink()
+            assertNotNull(vm.displayRemote(vm.state.remoteSession!!) { sink })
+            await { sink.received.isNotEmpty() }
+            return sink
+        }
+
+        fun count(route: String) = requests.count { it.target.substringBefore('?') == REMOTE + route }
+
+        fun api() = PaneLanApi(BusinessClient(pc.id, DirectClient(loopbackGuard(server.port), repo.identity, host.pin)) {})
+
+        override fun close() {
+            store.clear()
+            unblock.countDown()
+            server.close()
+            db.close()
+        }
+    }
+
+    private fun RecordedRequest.json() = Wire.parse(body!!.toByteArray()).asJsonObject
+
+    @Test fun legacyStatusDefaultsToUnsupportedAndExtendedStatusDecodesSignedMonitorOrigins() = Fixture().use { f ->
+        f.status = """{"sunshineInstalled":true,"sunshineRunning":false,"hostAddress":"192.168.1.2"}"""
+        f.connect()
+        assertEquals(RemoteDesktop(sunshineInstalled = true, hostAddress = "192.168.1.2"), f.vm.state.remoteDesktop)
+        f.vm.startRemoteControl(f.gate, 0, RemoteQuality.BALANCED)
+        assertTrue(f.prompts.isEmpty())
+        f.status = DESKTOP
+        f.load()
+        val info = f.vm.state.remoteDesktop!!
+        assertTrue(info.nativeReady && info.allowInput && info.allowClipboard && info.sunshineRunning)
+        assertFalse(info.activeSession)
+        assertEquals(0, info.defaultMonitor)
+        assertEquals(RemoteMonitor(1, "Side", 1280, 720, -1280, -10), info.monitors.last())
+    }
+
+    @Test fun authorizationIsStrongSingleUseAndBoundToTheRequestedMonitorAndPreset() = Fixture().use { f ->
+        f.connect()
+        f.approve = false
+        f.vm.startRemoteControl(f.gate, 0, RemoteQuality.BALANCED)
+        assertEquals(OperationType.REMOTE_CONTROL, f.prompts.single().first!!.operationType)
+        assertEquals(Policy.STRONG, f.prompts.single().second)
+        assertEquals(R.string.verification_stopped, f.vm.state.remoteDesktopError?.id)
+        f.approve = true
+        f.api().use { api ->
+            var token: OperationAuthToken? = null
+            f.gate.authorize(api.remoteTarget(0, RemoteQuality.BALANCED)) { token = it }
+            assertThrows(IllegalStateException::class.java) {
+                api.startRemoteControl(1, RemoteQuality.SMOOTH, f.gate, token!!)
+            }
+            assertThrows(IllegalStateException::class.java) {
+                api.startRemoteControl(0, RemoteQuality.BALANCED, f.gate, token!!)
+            }
+        }
+        assertEquals(0, f.count("/session"))
+    }
+
+    @Test fun pinnedSessionStreamsInputAndClipboardThenBackCancelsBlockedReadAndStops() = Fixture().use { f ->
+        f.connect()
+        f.vm.open(f.vm.state.shares.single(), "folder")
+        await { !f.vm.state.busy }
+        f.start()
+        val sink = f.display()
+        assertArrayEquals(picture, sink.received.single().payload)
+        assertEquals(1234L, sink.received.single().ptsUs)
+        assertEquals("libx264", f.vm.state.remoteSession!!.encoder)
+        val start = f.requests.first { it.target == "$REMOTE/session" }
+        assertEquals("POST", start.method)
+        assertEquals(Wire.parse("""{"monitorIndex":0,"maxWidth":1280,"fps":30,"bitrateKbps":4000}""".toByteArray()), start.json())
+        f.vm.remoteInput(RemoteInput.Move(VideoPoint(.5f, .5f)))
+        f.vm.remoteInput(RemoteInput.Button("left", "click"))
+        f.vm.remoteInput(RemoteInput.Key(67, setOf("ctrl")))
+        f.vm.remoteInput(RemoteInput.Text("你好"))
+        // Main.immediate may flush the click before the key and text are submitted.
+        fun inputs() = f.requests.filter { it.target == "$REMOTE/input" }.map { it.json() }
+        await { inputs().sumOf { it.getAsJsonArray("events").size() } == 4 }
+        val posts = inputs()
+        val events = posts.flatMap { post ->
+            post.exactly("sessionId", "events")
+            assertEquals("sid-0", post.string("sessionId"))
+            assertFalse(post.toString().contains("null"))
+            post.getAsJsonArray("events")
+        }
+        assertEquals(listOf("mouse_move", "mouse_button", "key", "text"), events.map { it.asJsonObject.string("kind") })
+        events[1].asJsonObject.exactly("kind", "action", "button")
+        assertEquals("ctrl", events[2].asJsonObject.getAsJsonArray("modifiers")[0].asString)
+        var pulled: String? = null
+        f.vm.remoteClipboard(null) { pulled = it }
+        await { pulled != null }
+        assertEquals("from PC 你好", pulled)
+        var pushed = false
+        f.vm.remoteClipboard("phone") { pushed = it == "phone" }
+        await { pushed }
+        f.vm.back()
+        await { sink.closed.get() == 1 && f.count("/stop") == 1 }
+        assertEquals(Screen.FOLDER, f.vm.state.screen)
+        assertEquals("folder", f.vm.state.path)
+        val commands = f.requests.drop(1).map { it.method + " " + it.target.removePrefix(REMOTE) }
+        assertEquals(listOf("POST /session", "GET /stream?sessionId=sid-0") + List(posts.size) { "POST /input" } +
+            listOf("GET /clipboard?sessionId=sid-0", "POST /clipboard", "POST /stop"), commands)
+        val push = f.requests.first { it.target == "$REMOTE/clipboard" }.json()
+        push.exactly("sessionId", "text")
+        assertEquals("phone", push.string("text"))
+        assertEquals("sid-0", f.requests.last().json().string("sessionId"))
+    }
+
+    @Test fun viewOnlySuppressesInputAndClipboardAndBackgroundClosesStream() = Fixture().use { f ->
+        f.viewOnly = true
+        f.connect()
+        f.start()
+        val sink = f.display()
+        f.vm.remoteInput(RemoteInput.Key(67))
+        f.vm.remoteClipboard("denied") { fail("Clipboard was allowed") }
+        f.vm.background()
+        await { sink.closed.get() == 1 && f.count("/stop") == 1 }
+        assertEquals(Screen.SHARES, f.vm.state.screen)
+        f.vm.foreground()
+        assertNull(f.vm.state.remoteSession)
+        assertEquals(0, f.count("/input"))
+        assertEquals(0, f.count("/clipboard"))
+        assertEquals(1, f.count("/stream"))
+    }
+
+    @Test fun pathDisconnectCancelsStreamWithoutReopeningIt() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        f.report(DirectPathState.PAUSED_NETWORK_CHANGE)
+        await { sink.closed.get() == 1 && f.vm.state.remoteSession == null }
+        assertEquals(1, f.count("/stream"))
+        assertNotEquals(Screen.REMOTE_DESKTOP, f.vm.state.screen)
+    }
+
+    @Test fun changingMonitorStopsAndReauthorizesBeforeAnotherSession() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        f.vm.startRemoteControl(f.gate, 1, RemoteQuality.SMOOTH)
+        await { f.vm.state.remoteSession?.monitorIndex == 1 }
+        assertEquals(2, f.prompts.size)
+        assertEquals(1, sink.closed.get())
+        assertEquals(listOf("$REMOTE/stop", "$REMOTE/session"), f.requests.takeLast(2).map { it.target })
+        val newRequest = f.requests.last().json()
+        assertEquals(60L, newRequest.number("fps"))
+        assertEquals(1920L, newRequest.number("maxWidth"))
+        f.vm.back()
+        await { f.count("/stop") == 2 }
+    }
+
+    @Test fun desktopUnavailableAndStreamDisabledReturnToBrowserWithoutRevokingPairing() = Fixture().use { f ->
+        f.connect()
+        f.denial = "/session" to MockResponse.Builder().code(409).body("""{"code":"desktop_unavailable"}""").build()
+        f.vm.startRemoteControl(f.gate, 0, RemoteQuality.BALANCED)
+        await { f.vm.state.screen == Screen.SHARES }
+        assertEquals(R.string.remote_locked, f.vm.state.message?.id)
+        assertTrue(f.vm.state.available)
+        f.denial = "/stream" to MockResponse.Builder().code(403).body("""{"error":"remote_control_disabled"}""").build()
+        f.start()
+        val sink = Sink()
+        f.vm.displayRemote(f.vm.state.remoteSession!!) { sink }
+        await { f.count("/stop") == 1 && sink.closed.get() == 1 }
+        assertEquals(Screen.SHARES, f.vm.state.screen)
+        assertEquals(R.string.remote_disabled, f.vm.state.message?.id)
+        assertTrue(f.vm.state.available)
+    }
+
+    @Test fun disabledDuringInputImmediatelyCancelsVideoAndStops() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        f.denial = "/input" to MockResponse.Builder().code(403).body("remote_control_disabled\n").build()
+        f.vm.remoteInput(RemoteInput.Key(27))
+        await { sink.closed.get() == 1 && f.count("/stop") == 1 }
+        assertEquals(R.string.remote_disabled, f.vm.state.message?.id)
+        assertTrue(f.vm.state.available)
+    }
+
+    @Test fun closingSurfaceReleasesItsDecoderAndNoInvalidBatchesReachTheServer() = Fixture().use { f ->
+        f.api().use { api ->
+            assertThrows(IllegalArgumentException::class.java) { api.remoteInput("id", emptyList()) }
+            assertThrows(IllegalArgumentException::class.java) { api.remoteInput("id", List(65) { RemoteInput.Key(8) }) }
+        }
+        f.connect()
+        f.start()
+        val sink = Sink()
+        val handle = checkNotNull(f.vm.displayRemote(f.vm.state.remoteSession!!) { sink })
+        await { sink.received.size == 1 }
+        handle.close()
+        await { sink.closed.get() == 1 }
+        f.vm.back()
+        await { f.count("/stop") == 1 }
+        assertEquals(0, f.count("/input"))
+        assertEquals(1, sink.closed.get())
+    }
+
+    @Test fun unauthorizedControlRequestRetiresPairingAndStream() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        f.denial = "/input" to MockResponse.Builder().code(401).build()
+        f.vm.remoteInput(RemoteInput.Key(27))
+        await { sink.closed.get() == 1 && f.vm.state.connection == Connection.REVOKED }
+        assertNull(f.vm.state.remoteSession)
+        assertEquals(Screen.COMPUTERS, f.vm.state.screen)
+    }
+}

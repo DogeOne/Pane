@@ -24,6 +24,10 @@ internal enum class Glyph(path: String, solid: Boolean = false) {
         "L2.4 8.8 L4.4 5.2 L7 6 L9.4 4.6 Z M15.4 12 A3.4 3.4 0 1 1 8.6 12 A3.4 3.4 0 1 1 15.4 12"),
     MoreVertical("M12 5 V5.6 M12 11.7 V12.3 M12 18.4 V19"),
     Expand("M6 9 L12 15 L18 9"),
+    Collapse("M6 15 L12 9 L18 15"),
+    Keyboard("M2 5 H22 V19 H2 Z M6 9 H6.1 M10 9 H10.1 M14 9 H14.1 M18 9 H18.1 " +
+        "M6 12 H6.1 M10 12 H10.1 M14 12 H14.1 M18 12 H18.1 M8 15 H16"),
+    Hotkeys("M8 8 H5 A3 3 0 1 1 8 5 V19 A3 3 0 1 1 5 16 H19 A3 3 0 1 1 16 19 V5 A3 3 0 1 1 19 8 Z"),
     Stop("M5 5 H19 V19 H5 Z", true),
     Terminal("M3 5 L10 12 L3 19 M12 19 H21"),
     More("M5 12 H5.5 M11.75 12 H12.25 M18.5 12 H19"),

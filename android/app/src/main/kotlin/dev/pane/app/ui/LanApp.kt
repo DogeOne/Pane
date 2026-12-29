@@ -42,6 +42,10 @@ import java.util.Date
         Box(Modifier.fillMaxSize().background(Color.Black))
         return
     }
+    if (state.screen == Screen.REMOTE_DESKTOP) {
+        RemoteControlScreen(activity, vm, gate)
+        return
+    }
     if (state.screen == Screen.IMAGE) {
         ImageViewer(activity, vm)
         return

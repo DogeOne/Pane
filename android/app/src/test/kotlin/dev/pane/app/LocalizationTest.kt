@@ -27,7 +27,7 @@ class LocalizationTest {
     private val chinese = Regex("[一-鿿]")
     private val invariant = setOf(
         R.string.app_name, R.string.business_example, R.string.pairing_example,
-        R.string.quality_full_hd, R.string.quality_hd, R.string.quality_sd
+        R.string.quality_full_hd, R.string.quality_hd, R.string.quality_sd, R.string.remote_preset
     )
 
     private fun checkText(context: Context, id: Int, expectChinese: Boolean) {
@@ -46,6 +46,8 @@ class LocalizationTest {
             R.string.transfer_results, R.string.transfer_notification -> context.getString(id, 1, 2, 3)
             R.string.endpoint_failed -> context.getString(id, "192.168.1.4:51113")
             R.string.remote_ready, R.string.paths_attempted -> context.getString(id, "IPv6")
+            R.string.remote_monitor -> context.getString(id, 1)
+            R.string.remote_preset -> context.getString(id, 720, 30)
             R.string.nat_signal_status -> context.getString(id, "IPv6", "OK")
             R.string.endpoint_rtt -> context.getString(id, 25L)
             else -> UiMessage(id).resolve(context)
@@ -116,6 +118,8 @@ class LocalizationTest {
                 }
         }
         val english = catalog("values")
+        assertEquals(listOf("%1\$d", "%2\$d"), english["remote_preset"])
+        assertEquals(listOf("%1\$d"), english["remote_monitor"])
         for (language in listOf("values-zh", "values-zh-rCN")) assertEquals(language, english, catalog(language))
         val zh = localized(Locale.SIMPLIFIED_CHINESE)
         assertEquals("切换外网连接", zh.getString(R.string.remote_switch))
@@ -231,6 +235,28 @@ class LocalizationTest {
             assertEquals("远程桌面", zh.getString(R.string.remote_desktop))
             assertEquals("打开 Moonlight", zh.getString(R.string.remote_open))
             assertTrue(zh.getString(R.string.remote_load_failed).contains("刷新"))
+        }
+    }
+
+    @Test fun nativeDesktopControlsUseTheActiveCatalog() {
+        val en = localized(Locale.US)
+        assertEquals("Pane Native Remote Desktop", en.getString(Screen.REMOTE_DESKTOP.title))
+        assertEquals("Enabled and ready", en.getString(R.string.remote_enabled))
+        assertEquals("Disabled on PC — enable in Pane Desktop", en.getString(R.string.remote_disabled))
+        assertEquals("PC desktop is locked or unavailable", en.getString(R.string.remote_locked))
+        assertEquals("Unsupported by this PC version", en.getString(R.string.remote_unsupported))
+        assertEquals("Monitor 2", en.getString(R.string.remote_monitor, 2))
+        for (tag in listOf("zh", "zh-CN")) {
+            val zh = localized(Locale.forLanguageTag(tag))
+            assertEquals("Pane 原生远程桌面", zh.getString(Screen.REMOTE_DESKTOP.title))
+            assertEquals("已开启，可直接控制", zh.getString(R.string.remote_enabled))
+            assertEquals("电脑端未开启远程控制，请在桌面端开启", zh.getString(R.string.remote_disabled))
+            assertEquals("电脑处于锁屏或不可操作桌面", zh.getString(R.string.remote_locked))
+            assertEquals("当前电脑版本不支持", zh.getString(R.string.remote_unsupported))
+            assertEquals("显示器 2", zh.getString(R.string.remote_monitor, 2))
+            assertEquals("1080p · 60fps", zh.getString(R.string.remote_preset, 1080, 60))
+            assertEquals("仅观看模式", zh.getString(R.string.remote_view_only))
+            assertEquals("触控板", zh.getString(R.string.remote_trackpad))
         }
     }
 

@@ -24,16 +24,38 @@ data class Diagnostics(
     val activeShares: Int, val mdns: Boolean, val state: String? = null,
     val rttMs: Long? = null, val remoteAccess: RemoteAccessInfo? = null
 )
+data class RemoteMonitor(
+    val index: Int, val name: String, val width: Int, val height: Int,
+    val x: Int = 0, val y: Int = 0, val primary: Boolean = false
+)
+
 data class RemoteDesktop(
-    val sunshineInstalled: Boolean, val sunshineRunning: Boolean, val sunshinePort: Int,
-    val hostAddress: String, val moonlightUri: String
+    val sunshineInstalled: Boolean = false, val sunshineRunning: Boolean = false, val sunshinePort: Int = 47984,
+    val hostAddress: String = "", val moonlightUri: String = "",
+    val nativeSupported: Boolean = false, val nativeEnabled: Boolean = false, val desktopOperable: Boolean = false,
+    val allowInput: Boolean = false, val allowClipboard: Boolean = false, val activeSession: Boolean = false,
+    val monitors: List<RemoteMonitor> = emptyList()
 ) {
+    val nativeReady get() = nativeSupported && nativeEnabled && desktopOperable
+    val defaultMonitor get() = (monitors.firstOrNull { it.primary } ?: monitors.firstOrNull())?.index ?: 0
+
     // Bind the confirmation to a numeric LAN address. The launcher never uses the host's URI.
     val canLaunch: Boolean get() {
         val host = if (':' in hostAddress) "[$hostAddress]" else hostAddress
         return runCatching { Endpoint.parse("$host:$sunshinePort") }.isSuccess
     }
 }
+
+enum class RemoteQuality(val maxWidth: Int, val fps: Int, val bitrateKbps: Int) {
+    BALANCED(1280, 30, 4000), CRISP(1920, 30, 8000), SMOOTH(1920, 60, 12000)
+}
+
+data class RemoteControlSession(
+    val sessionId: String, val monitorIndex: Int, val sourceWidth: Int, val sourceHeight: Int,
+    val streamWidth: Int, val streamHeight: Int, val fps: Int, val encoder: String,
+    val allowInput: Boolean, val allowClipboard: Boolean
+)
+
 data class Share(val id: String, val browse: Boolean, val stat: Boolean, val preview: Boolean,
                  val search: Boolean = false, val upload: Boolean = false, val download: Boolean = false,
                  val organize: Boolean = false, val recycle: Boolean = false)
@@ -105,7 +127,7 @@ data class ReadySegment(val id: String, val start: Long, val duration: Long)
 data class Playlist(override val sessionId: String, override val timeline: Timeline,
                     val segments: List<ReadySegment>) : Delivery
 
-/** Only a structured file_error carries a code. A bare 403 rejects the session. */
+/** Only a recognized operation error carries a code. A bare 403 rejects the route. */
 class LanFailure(val status: Int, val code: String? = null) : IOException("LAN request failed ($status)") {
     val denied get() = status == 403 && code != null
     val fileIdExpired get() = denied && code == "file_id_expired"

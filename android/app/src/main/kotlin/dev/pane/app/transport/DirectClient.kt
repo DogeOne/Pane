@@ -1,6 +1,7 @@
 package dev.pane.app.transport
 
 import com.google.gson.JsonElement
+import com.google.gson.JsonPrimitive
 import dev.pane.app.lan.Endpoint
 import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathGuard
@@ -21,6 +22,7 @@ import okhttp3.internal.http2.StreamResetException
 import java.io.Closeable
 import java.io.EOFException
 import java.io.IOException
+import java.io.InputStream
 import java.net.*
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -241,16 +243,7 @@ internal class DirectClient(
                         path.startsWith("/v1/media/") || path == "/v1/files/download/chunk" -> 32L shl 20
                         else -> 2L shl 20
                     }
-                    val source = response.body.source()
-                    if (response.body.contentLength() > limit || source.request(limit + 1)) throw InvalidResponse("Response too large")
-                    val value = if (response.code == 204 || (!response.isSuccessful && source.exhausted())) null else {
-                        try { Wire.parse(source.readByteArray()) }
-                        catch (_: IllegalArgumentException) {
-                            if (response.isSuccessful) throw InvalidResponse("Invalid response JSON")
-                            // paned may send only a status or a plain-text denial. Never expose its text.
-                            null
-                        }
-                    }
+                    val value = response.readJson(limit)
                     checkPath(exchange.verified)
                     val received = epoch(response.headers)
                     // An HTTP/2 stream may finish after a newer epoch on another stream.
@@ -285,6 +278,34 @@ internal class DirectClient(
             }
         }
     }
+
+    private fun Response.readJson(limit: Long): JsonElement? {
+        val source = body.source()
+        if (body.contentLength() > limit || source.request(limit + 1)) throw InvalidResponse("Response too large")
+        if (code == 204 || (!isSuccessful && source.exhausted())) return null
+        val bytes = source.readByteArray()
+        return try { Wire.parse(bytes) }
+        catch (_: IllegalArgumentException) {
+            if (isSuccessful) throw InvalidResponse("Invalid response JSON")
+            // Accept only the two exact desktop denial codes from a plain-text response.
+            if (request.url.encodedPath.startsWith("/v1/remote-desktop") && bytes.size <= 64) {
+                val code = bytes.decodeToString().trim()
+                if (code == "remote_control_disabled" || code == "desktop_unavailable") return JsonPrimitive(code)
+            }
+            null
+        }
+    }
+
+    // A stream belongs to a single session. Use the verified exchange directly, without GET retries.
+    fun stream(path: String, query: Map<String, String>, call: MediaCall, read: (InputStream) -> Unit): Reply =
+        exchange("GET", path, null, Headers.EMPTY, query, call) { response, exchange, _ ->
+            val error = if (response.code == 200) {
+                read(response.body.byteStream())
+                null
+            } else response.readJson(65536)
+            checkPath(exchange.verified)
+            Reply(response.code, error, response.headers, null)
+        }
 
     private fun <T> exchange(method: String, path: String, body: JsonElement?, headers: Headers,
                              query: Map<String, String>, mediaCall: MediaCall?,

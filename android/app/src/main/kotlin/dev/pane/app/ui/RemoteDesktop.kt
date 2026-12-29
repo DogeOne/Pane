@@ -9,7 +9,10 @@ import android.content.Context
 import android.os.Build
 import android.widget.Toast
 import androidx.annotation.StringRes
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -19,6 +22,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.pane.app.R
 import dev.pane.app.api.RemoteDesktop
+import dev.pane.app.api.RemoteMonitor
+import dev.pane.app.api.RemoteQuality
 import dev.pane.app.auth.AuthGate
 
 @get:StringRes
@@ -49,9 +54,9 @@ internal fun openMoonlight(context: Context) {
     val context = LocalContext.current
     LaunchedEffect(Unit) { vm.loadRemoteDesktop() }
     LaunchedEffect(state.available) { if (!state.available) dismiss() }
-    ModalBottomSheet(onDismissRequest = dismiss) {
+    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp),
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -74,7 +79,58 @@ internal fun openMoonlight(context: Context) {
                     color = MaterialTheme.colorScheme.error)
             }
             if (desktop != null) {
+                NativeRemoteCard(desktop, vm, gate)
                 RemoteDesktopCard(desktop, vm, gate)
+            }
+        }
+    }
+}
+
+@Composable internal fun RemoteQuality.label() =
+    stringResource(R.string.remote_preset, if (this == RemoteQuality.BALANCED) 720 else 1080, fps)
+
+@Composable internal fun RemoteMonitor.label(): String {
+    val title = name.ifBlank { stringResource(R.string.remote_monitor, index + 1) }
+    return "$title · $width × $height"
+}
+
+@Composable private fun NativeRemoteCard(desktop: RemoteDesktop, vm: LanViewModel, gate: AuthGate) {
+    var quality by remember { mutableStateOf(RemoteQuality.BALANCED) }
+    var monitor by remember(desktop.monitors) { mutableIntStateOf(desktop.defaultMonitor) }
+    val status = when {
+        !desktop.nativeSupported -> R.string.remote_unsupported
+        !desktop.nativeEnabled -> R.string.remote_disabled
+        !desktop.desktopOperable -> R.string.remote_locked
+        else -> R.string.remote_enabled
+    }
+    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Glyph.Computer.image, null, Modifier.size(24.dp))
+                Column(Modifier.padding(start = 10.dp)) {
+                    Text(stringResource(R.string.remote_native), style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(status), style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            if (desktop.nativeReady) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RemoteQuality.entries.forEach {
+                        FilterChip(quality == it, { quality = it }, label = { Text(it.label()) })
+                    }
+                }
+                if (desktop.monitors.size > 1) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        desktop.monitors.forEach {
+                            FilterChip(monitor == it.index, { monitor = it.index }, label = { Text(it.label()) })
+                        }
+                    }
+                }
+                Text(stringResource(if (desktop.allowInput) R.string.remote_gestures else R.string.remote_view_only),
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            Button({ vm.startRemoteControl(gate, monitor, quality) }, Modifier.fillMaxWidth(),
+                enabled = desktop.nativeReady && !vm.state.remoteDesktopLoading && !vm.state.busy && vm.state.available) {
+                Text(stringResource(R.string.remote_start))
             }
         }
     }
