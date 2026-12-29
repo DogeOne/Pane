@@ -219,6 +219,7 @@ class WanPathTest {
         val repo = PaneRepository(db, testProtector())
         val store = ViewModelStore()
         val attempts = mutableListOf<String>()
+        var remoteMonitor: ((RemoteTarget, (DirectPathState) -> Unit) -> MonitoredPath)? = null
         val lan = "192.168.8.106:44771"
         val ddns get() = "home.example.com:${server.port}"
         var network = NetworkAvailability(true, true, true, 1L)
@@ -259,15 +260,17 @@ class WanPathTest {
                     LanViewModel(app, permission, { repo }, { network }, { target, callback ->
                         attempts.add(target.authority())
                         report = callback
-                        val guard = DirectPathGuard(target, permission, testLoopback = true)
-                        guard.changed {
-                            Evidence(networkHandle = network.handle, internet = true, cellular = true, vpn = false,
-                                redirect = false, bindNetwork = {}, resolve = {
-                                    // Unreachable AAAA followed by a working IPv4 address exercises fast fallback.
-                                    listOf(InetAddress.getByName("::1"), InetAddress.getByName("127.0.0.1"))
-                                })
+                        remoteMonitor?.invoke(target, callback) ?: run {
+                            val guard = DirectPathGuard(target, permission, testLoopback = true)
+                            guard.changed {
+                                Evidence(networkHandle = network.handle, internet = true, cellular = true, vpn = false,
+                                    redirect = false, bindNetwork = {}, resolve = {
+                                        // Unreachable AAAA followed by a working IPv4 address exercises fast fallback.
+                                        listOf(InetAddress.getByName("::1"), InetAddress.getByName("127.0.0.1"))
+                                    })
+                            }
+                            monitored(guard)
                         }
-                        monitored(guard)
                     }) { endpoint, callback ->
                         attempts.add(endpoint.authority())
                         if (endpoint.authority() == timedOut) throw SocketTimeoutException()
@@ -829,10 +832,105 @@ class WanPathTest {
         }
     }
 
+    @Test fun blockedIpv6StaggersToAllowedOverlayAndRetiresTheLostMonitorBeforePublishing() = Fixture().use {
+        with(it) {
+            cellular()
+            mode = "overlay_direct"
+            advertise = null
+            val overlay = "100.64.2.3"
+            val addresses = RemoteEndpointStore(prefs)
+            addresses.learn(pc.id, RemoteAccessInfo(true, true, endpoints = listOf(
+                AdvertisedRemoteEndpoint("240e::1", "ipv6_direct", 443, ""),
+                AdvertisedRemoteEndpoint("240e::2", "ipv6_direct", 443, ""),
+                AdvertisedRemoteEndpoint(overlay, "overlay_direct", server.port, "Tailscale"))))
+            val entered = java.util.concurrent.CountDownLatch(1)
+            var stale: ((DirectPathState) -> Unit)? = null
+            val closed = mutableListOf<TransportPathMode>()
+            remoteMonitor = { target, callback ->
+                // Keep both sockets on loopback. Block the first before connect until cancellation closes it.
+                val path = if (target.mode == WAN_IPV6) {
+                    stale = callback
+                    DirectPathGuard(RemoteTarget.parse(ddns, WAN_IPV6), denied, testLoopback = true).apply {
+                        changed {
+                            Evidence(networkHandle = 2L, internet = true, cellular = true, vpn = false,
+                                redirect = false, resolve = { listOf(InetAddress.getByName("127.0.0.1")) },
+                                bindNetwork = { socket ->
+                                    entered.countDown()
+                                    val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+                                    while (!socket.isClosed && System.nanoTime() < limit) Thread.sleep(2)
+                                    throw SocketTimeoutException()
+                                })
+                        }
+                    }
+                } else loopbackGuard(server.port)
+                object : MonitoredPath {
+                    override val guard = path
+                    override fun close() {
+                        closed += target.mode
+                        guard.close()
+                    }
+                }
+            }
+            launch()
+            vm.connect(pc, "")
+            await(false) { entered.count == 0L }
+            main.idleFor(Duration.ofMillis(249))
+            assertEquals(listOf("[240e::1]:443"), attempts)
+            val start = System.nanoTime()
+            main.idleFor(Duration.ofMillis(1))
+            await(false) { !vm.state.busy }
+            assertTrue("alternate missed the one-second budget", System.nanoTime() - start < 750_000_000L)
+            assertEquals(listOf("[240e::1]:443", "$overlay:${server.port}"), attempts)
+            assertEquals(listOf(WAN_IPV6), closed)
+            assertEquals(OVERLAY, vm.state.pathMode)
+            assertEquals("$overlay:${server.port}", addresses.read(pc.id).last)
+            assertEquals(2, server.requestCount)
+            checkNotNull(stale)(OFFLINE)
+            main.idle()
+            assertTrue(vm.state.available)
+            vm.pairingScreen()
+            assertEquals(listOf(WAN_IPV6, OVERLAY), closed)
+        }
+    }
+
+    @Test fun verifiedWanCallDeadlineSurfacesTheSymmetricNatHintWithoutLosingThePairing() = Fixture().use {
+        with(it) {
+            cellular()
+            RemoteEndpointStore(prefs).learn(pc.id, RemoteAccessInfo(enabled = true,
+                customEndpoint = ddns, natType = "symmetric"))
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) =
+                    MockResponse.Builder().headersDelay(9, TimeUnit.SECONDS).code(503).build()
+            }
+            launch()
+            connect()
+            assertTrue(vm.state.symmetricNatHint)
+            assertEquals(listOf(WAN_IPV4), vm.state.tried)
+            assertEquals(HostStatus.PAIRED, repo.hosts().single().status)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun onlyConfirmedCallDeadlinesCanBeClassifiedAsUnreachable() {
+        val call = MediaCall()
+        val deadline = java.io.InterruptedIOException("timeout")
+        assertTrue(deadline.isCallDeadline(true, call))
+        assertFalse(deadline.isCallDeadline(false, call))
+        assertFalse(java.io.InterruptedIOException("interrupted").isCallDeadline(true, call))
+        for (error in listOf(HostKeyChangedException(), javax.net.ssl.SSLException("TLS"),
+            java.net.ProtocolException("protocol"), InvalidResponse("invalid"), LanFailure(401), LanFailure(403))) {
+            assertFalse(java.io.InterruptedIOException("timeout").apply { initCause(error) }.isCallDeadline(true, call))
+        }
+        call.cancel()
+        assertFalse(deadline.isCallDeadline(true, call))
+    }
+
     @Test fun wrongRemotePinDoesNotSendAnyBusinessRequestOrFallBack() = Fixture().use {
         with(it) {
             launch()
             vm.saveRemote(pc.id, ddns)
+            RemoteEndpointStore(prefs).learn(pc.id, RemoteAccessInfo(enabled = true,
+                customEndpoint = "backup.example.com:${server.port}"))
             cellular()
             server.useHttps(serverTls(DeviceIdentity.generate(), repo.identity))
             connect()

@@ -47,7 +47,7 @@ import java.util.Date
         return
     }
     if (state.screen == Screen.IMAGE) {
-        ImageViewer(activity, vm)
+        key(state.image) { ImageViewer(activity, vm) }
         return
     }
     state.opened?.let { item ->

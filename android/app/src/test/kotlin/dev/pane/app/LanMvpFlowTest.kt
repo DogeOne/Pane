@@ -1,6 +1,10 @@
 package dev.pane.app
 
 import android.graphics.Bitmap
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -871,14 +875,79 @@ class LanMvpFlowTest {
             scroll[ViewMode.GRID] = ScrollPosition(23, 15)
             vm.choose(vm.state.entries.single())
             assertEquals(Screen.TEXT_VIEWER, vm.state.screen)
+            val key = ThumbnailKey(saved.id, version)
+            val preview = Preview(Bitmap.createBitmap(5, 5, Bitmap.Config.ARGB_8888).asImageBitmap(), null)
+            runBlocking { vm.thumbnails.load(key) { preview } }
             var result: ByteArray? = null
             val read = vm.viewModelScope.launch { result = vm.bytes(checkNotNull(vm.state.opened), TEXT_LIMIT) }
             await { read.isCompleted }
             assertArrayEquals(data, result)
             assertEquals(listOf("/v1/files/stat", "/v1/media/original-range"), routes.takeLast(2))
             vm.back()
+            assertSame(preview, vm.thumbnails[key])
+            vm.trimPreviews()
+            assertNull(vm.thumbnails[key])
             assertSame(scroll, vm.state.scroll)
             assertEquals(ScrollPosition(23, 15), vm.state.scroll[ViewMode.GRID])
+        }
+    }
+
+    // Compose caches its Android UI dispatcher. Like the other activity tests, isolate its looper.
+    @Config(instrumentedPackages = ["dev.pane.app.ui", "dev.pane.app.transport"])
+    @Test fun foregroundReturnRestagesAPrivatePdfWithoutResettingItsPage() = Fixture().use { fixture ->
+        with(fixture) {
+            val data = "private test document".toByteArray()
+            val version = fileVersion(data.size.toLong())
+            server.serveMovie(version, name = "read.pdf")
+            val normal = server.dispatcher
+            val reads = java.util.concurrent.atomic.AtomicInteger()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target != "/v1/media/original-range") return normal.dispatch(request)
+                    reads.incrementAndGet()
+                    val body = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                    val response = """{"kind":"original_bytes","fileId":"grant","fileVersion":${version.canonical},"offset":"0","dataBase64Url":"${data.base64Url()}"}"""
+                    body.add("payload", Wire.parse(response.toByteArray()))
+                    return MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", "1").body(body.toString()).build()
+                }
+            }
+            connectHost()
+            vm.open(vm.state.shares.single())
+            await { !vm.state.busy }
+            vm.choose(vm.state.entries.single())
+            val item = checkNotNull(vm.state.opened)
+            val initial = vm.previewGeneration
+            Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+                var source: PdfSource? = null
+                controller.setup().get().setContent {
+                    // Only the native PDF parser is substituted. Drive the actual effect, staging and pager.
+                    val current = rememberPdfSource(vm, item) { 12 }
+                    source = current
+                    if (current.file != null) VerticalPager(current.pager) {}
+                }
+                fun frame() {
+                    Snapshot.sendApplyNotifications()
+                    main.idleFor(Duration.ofMillis(32))
+                }
+                await { frame(); source?.let { it.file != null || it.failed } == true }
+                assertFalse("Staging failed after ${reads.get()} reads, state ${vm.state.screen} ${vm.state.message}", source!!.failed)
+                val first = checkNotNull(source?.file)
+                assertArrayEquals(data, first.readBytes())
+                val pager = checkNotNull(source?.pager)
+                vm.viewModelScope.launch { pager.scrollToPage(6) }
+                await { frame(); pager.currentPage == 6 }
+                vm.background()
+                await { !first.exists() }
+                vm.foreground()
+                vm.foreground()
+                assertEquals(initial + 1, vm.previewGeneration)
+                await { frame(); source?.let { it.failed || (it.file != null && it.file != first) } == true }
+                assertFalse("Restaging failed after ${reads.get()} reads", source!!.failed)
+                assertArrayEquals(data, checkNotNull(source?.file).readBytes())
+                assertEquals(6, source?.pager?.currentPage)
+                assertEquals(2, reads.get())
+            }
+            vm.back()
         }
     }
 
@@ -895,18 +964,18 @@ class LanMvpFlowTest {
             assertEquals(Screen.PDF_VIEWER, vm.state.screen)
             stage()
             vm.back()
-            assertFalse(pdf.exists())
+            await { !pdf.exists() }
             stage()
             vm.background()
-            assertFalse(pdf.exists())
+            await { !pdf.exists() }
             vm.foreground()
             stage()
             vm.pairingScreen()
-            assertFalse(pdf.exists())
+            await { !pdf.exists() }
             stage()
             vm.retire(saved.id)
             await { !vm.state.busy }
-            assertFalse(pdf.exists())
+            await { !pdf.exists() }
         }
     }
 
@@ -1109,14 +1178,14 @@ class LanMvpFlowTest {
         }
     }
 
-    @Test fun lostThumbnailTransportTearsDownTheBrowser() = Fixture().use {
+    @Test fun lostThumbnailTransportPreservesTheVerifiedBrowser() = Fixture().use {
         with(it) {
             openMovieFolder()
             server.close()
+            val before = vm.state
             assertNull(thumbnailFor(vm.state.entries.single()))
-            assertEquals(Connection.OFFLINE, vm.state.connection)
-            assertFalse(watching)
-            assertTrue(vm.state.entries.isEmpty())
+            assertEquals(before, vm.state)
+            assertTrue(watching)
         }
     }
 
@@ -1170,6 +1239,30 @@ class LanMvpFlowTest {
             assertNull(store[keys.first()])
             assertSame(preview, store[keys.last()])
         }
+    }
+
+    @Test fun globalFilmstripResetIsLocalAndDoesNotStopPlayback() = playing {
+        val playback = checkNotNull(vm.playback)
+        val movie = checkNotNull(playback.movie)
+        val normal = server.dispatcher
+        val reset = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.target != "/v1/media/filmstrip") return normal.dispatch(request)
+                reset.countDown()
+                return MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.CloseStream(8)).build()
+            }
+        }
+        val job = vm.viewModelScope.launch { vm.loadFilmstrip(movie) }
+        await { job.isCompleted }
+        assertEquals(0L, reset.count)
+        assertNull(vm.sprite)
+        assertSame(movie, playback.movie)
+        assertTrue(vm.isConnected(saved.id))
+        assertSame(playback, vm.playback)
+        assertEquals(Screen.PLAYER, vm.state.screen)
+        vm.back()
+        assertEquals(Screen.FOLDER, vm.state.screen)
     }
 
     @Test fun decodedFilmstripIsEvictedInBackgroundAndReloadedForTheSameMovieOnReturn() = playing {

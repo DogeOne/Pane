@@ -56,6 +56,16 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
         GlyphButton(Glyph.Add, R.string.pair_computer, enabled = !state.busy, click = vm::pairingScreen)
         GlyphButton(Glyph.Settings, R.string.settings) { settings = true }
     }
+    LaunchedEffect(vm) { vm.checkAutomatically() }
+    vm.update?.let { release ->
+        var dismissed by remember(release.tag) { mutableStateOf(false) }
+        if (!dismissed) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton({ settings = true }, Modifier.weight(1f)) {
+                Text(stringResource(R.string.update_available, release.tag))
+            }
+            GlyphButton(Glyph.Close, R.string.close) { dismissed = true }
+        }
+    }
     if (settings) SettingsSheet(vm, activity, rotate = { settings = false; rotate = true }, dismiss = { settings = false })
     if (rotate) RetireDialog(vm, null) { rotate = false }
 }

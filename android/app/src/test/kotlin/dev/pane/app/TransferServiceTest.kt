@@ -83,7 +83,7 @@ class TransferServiceTest {
                 assertEquals(0, intent.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                 assertNotEquals(0, intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-        } finally { opens.clear() }
+        } finally { kotlinx.coroutines.runBlocking { opens.clear().join() } }
         assertFalse(file.exists())
     }
 }

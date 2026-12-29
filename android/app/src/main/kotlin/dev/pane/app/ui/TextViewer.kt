@@ -108,9 +108,10 @@ internal fun markdown(text: String, inFence: Boolean, size: Int) = buildAnnotate
 
 @Composable internal fun TextViewer(vm: LanViewModel, item: Selection) {
     val context = LocalContext.current
-    var preview by remember { mutableStateOf<TextPreview?>(null) }
-    var failed by remember { mutableStateOf(false) }
-    LaunchedEffect(item) {
+    var preview by remember(item, vm.previewGeneration) { mutableStateOf<TextPreview?>(null) }
+    var failed by remember(item, vm.previewGeneration) { mutableStateOf(false) }
+    LaunchedEffect(item, vm.previewGeneration) {
+        failed = false
         val bytes = vm.bytes(item, TEXT_LIMIT)
         if (bytes == null) failed = true
         else preview = withContext(Dispatchers.Default) { TextPreview(bytes, item.entry.version.size) }

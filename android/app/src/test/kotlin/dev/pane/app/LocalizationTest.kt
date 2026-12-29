@@ -49,6 +49,7 @@ class LocalizationTest {
             R.string.remote_monitor -> context.getString(id, 1)
             R.string.remote_preset -> context.getString(id, 720, 30)
             R.string.nat_signal_status -> context.getString(id, "IPv6", "OK")
+            R.string.update_available, R.string.update_version -> context.getString(id, "v1.2.0")
             R.string.endpoint_rtt -> context.getString(id, 25L)
             else -> UiMessage(id).resolve(context)
         }

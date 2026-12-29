@@ -165,6 +165,11 @@ class MainActivity : FragmentActivity() {
         if (unlocked) lan.permission.refresh()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (unlocked) lan.trimPreviews()
+    }
+
     override fun onStop() {
         foreground = false
         loadingPolicy?.cancel()

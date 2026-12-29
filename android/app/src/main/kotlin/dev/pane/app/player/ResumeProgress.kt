@@ -4,6 +4,7 @@ import dev.pane.app.api.*
 import dev.pane.app.data.PaneRepository
 import dev.pane.app.data.PlaybackProgressEntity
 import dev.pane.app.protocol.FileVersion
+import dev.pane.app.transport.MediaCall
 import java.io.IOException
 import java.time.Instant
 
@@ -16,20 +17,20 @@ data class Movie(val host: String, val share: String, val path: String, val vers
 /** A stale PC record is a reset, not a reason to resurrect an old local position. */
 internal class ResumeProgress(
     private val movie: Movie,
-    private val readRemote: () -> SavedProgress?,
+    private val readRemote: (MediaCall) -> SavedProgress?,
     private val readLocal: () -> PlaybackProgressEntity?,
     private val writeLocal: (PlaybackProgressEntity) -> Unit,
-    private val writeRemote: (Long) -> Unit
+    private val writeRemote: (Long, MediaCall) -> Unit
 ) {
     constructor(movie: Movie, repository: PaneRepository, api: PaneLanApi) : this(
-        movie, { api.getPlaybackProgress(movie.share, movie.path) },
+        movie, { api.getPlaybackProgress(movie.share, movie.path, it) },
         { repository.progress(movie.host, movie.share, movie.path) }, repository::save,
-        { api.savePlaybackProgress(movie.share, movie.path, movie.version, it, movie.duration) }
+        { at, call -> api.savePlaybackProgress(movie.share, movie.path, movie.version, at, movie.duration, call) }
     )
 
-    fun load(): Long {
+    fun load(call: MediaCall = MediaCall()): Long {
         val remote = try {
-            readRemote()
+            readRemote(call)
         } catch (_: MediaVersionMismatchException) {
             return 0
         } catch (e: LanFailure) {
@@ -47,11 +48,11 @@ internal class ResumeProgress(
         return position.takeIf { it in 0 until movie.duration } ?: 0
     }
 
-    fun save(position: Long) {
+    fun save(position: Long, call: MediaCall = MediaCall()) {
         val at = position.coerceIn(0, movie.duration)
         val record = PlaybackProgressEntity(movie.host, movie.share, movie.path, movie.version.canonical,
             at, movie.duration, Instant.now().epochSecond)
         writeLocal(record)
-        writeRemote(at)
+        writeRemote(at, call)
     }
 }

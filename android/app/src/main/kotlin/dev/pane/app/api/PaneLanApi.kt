@@ -167,7 +167,7 @@ private fun Reply.remoteChecked(expected: Int = 200): JsonElement? {
     val code = ((obj?.get("code") ?: obj?.get("error") ?: body) as? JsonPrimitive)?.takeIf { it.isString }?.asString
     val recognized = when (code) {
         "remote_control_disabled", "remote_input_disabled", "remote_clipboard_disabled" -> status == 403
-        "desktop_unavailable" -> status == 409
+        "desktop_unavailable", "clipboard_no_text" -> status == 409
         "ffmpeg_unavailable" -> status == 503
         else -> false
     }
@@ -209,8 +209,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     }
 
     val activeEndpoint get() = client.activeEndpoint
-    fun diagnostics() = decode {
-        val value = client.diagnostics().checked()!!.asJsonObject
+    fun diagnostics(call: MediaCall = MediaCall()) = decode {
+        val value = client.diagnostics(call).checked()!!.asJsonObject
         val netguard = value.get("netguard")?.takeIf { it.isJsonObject }?.asJsonObject
         fun field(name: String) = listOfNotNull(value, netguard).firstOrNull { it.has(name) && !it[name].isJsonNull }
         Diagnostics(Math.toIntExact(value.number("activeShares")), value.flag("mdns"),
@@ -291,8 +291,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         client.remotePost("stop", session(sessionId), call).remoteChecked(204)
     }
 
-    fun shares() = decode {
-        client.shares().checked()!!.asJsonArray.map { element ->
+    fun shares(call: MediaCall = MediaCall()) = decode {
+        client.shares(call).checked()!!.asJsonArray.map { element ->
             with(element.asJsonObject) {
                 exactly("kind", "shareId", "overlapPolicy", "browse", "search", "stat", "preview",
                     "upload", "download", "organize", "recycle")
@@ -519,8 +519,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         send("files/stat", "stat", target(shareId, relativePath), call, lane = "control").entry()
     }
 
-    fun getPlaybackProgress(shareId: String, relativePath: String): SavedProgress? = decode {
-        val reply = client.getPlaybackProgress(shareId, relativePath)
+    fun getPlaybackProgress(shareId: String, relativePath: String, call: MediaCall = MediaCall()): SavedProgress? = decode {
+        val reply = client.getPlaybackProgress(shareId, relativePath, call)
         if (reply.status == 404) return@decode null
         with(reply.checked()!!.asJsonObject) {
             exactly("shareId", "relativePath", "fileVersion", "positionMs", "durationMs", "updatedAt")
@@ -531,8 +531,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
     }
 
     fun savePlaybackProgress(shareId: String, relativePath: String, fileVersion: FileVersion,
-                             positionMs: Long, durationMs: Long) {
-        client.savePlaybackProgress(shareId, relativePath, fileVersion, positionMs, durationMs).checked(204)
+                             positionMs: Long, durationMs: Long, call: MediaCall = MediaCall()) {
+        client.savePlaybackProgress(shareId, relativePath, fileVersion, positionMs, durationMs, call).checked(204)
     }
 
     fun originalRange(fileId: String, fileVersion: FileVersion, offset: Long, length: Int, requestId: String) =
@@ -634,8 +634,8 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         }
     }
 
-    fun probeMedia(fileId: String, fileVersion: FileVersion) = decode {
-        with(client.post("media/probe", source(fileId, fileVersion)).checked()!!.asJsonObject) {
+    fun probeMedia(fileId: String, fileVersion: FileVersion, call: MediaCall = MediaCall()) = decode {
+        with(client.post("media/probe", source(fileId, fileVersion), call).checked()!!.asJsonObject) {
             exactly("container", "durationMs", "bitrate", "tracks")
             Probe(number("durationMs").also { require(it > 0) }, string("container"), number("bitrate"),
                 getAsJsonArray("tracks").map {
@@ -713,7 +713,7 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         }
     }
 
-    fun reportPosition(sessionId: String, timeline: Timeline) = decode {
+    fun reportPosition(sessionId: String, timeline: Timeline, call: MediaCall = MediaCall()) = decode {
         val fields = session(sessionId).apply {
             add("timeline", JsonObject().apply {
                 addProperty("originalDurationMs", timeline.duration)
@@ -723,15 +723,15 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
                 addProperty("segmentStartPtsMs", timeline.segmentStart)
             })
         }
-        with(send("media/position", "position", fields)) {
+        with(send("media/position", "position", fields, call)) {
             exactly("kind", "sessionId", "timeline")
             require(string("kind") == "position" && id("sessionId") == sessionId)
             time()
         }
     }
 
-    fun stopPlayback(sessionId: String) {
-        client.post("media/stop", session(sessionId)).checked(204)
+    fun stopPlayback(sessionId: String, call: MediaCall = MediaCall()) {
+        client.post("media/stop", session(sessionId), call).checked(204)
     }
 
     companion object {

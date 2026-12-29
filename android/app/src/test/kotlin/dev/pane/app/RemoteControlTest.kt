@@ -1,6 +1,8 @@
 package dev.pane.app
 
 import android.media.MediaCodec
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import android.os.Looper
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -218,6 +220,10 @@ class RemoteControlTest {
         private val host = DeviceIdentity.generate()
         private val server = MockWebServer()
         private val unblock = CountDownLatch(1)
+        var replacementFrames = false
+        val detached = CountDownLatch(1)
+        val recreated = CountDownLatch(1)
+        val nextKeyframe = CountDownLatch(1)
         private val pc = Computer("paired", "PC", false)
         val requests = CopyOnWriteArrayList<RecordedRequest>()
         val prompts = mutableListOf<Pair<Target?, Policy>>()
@@ -257,9 +263,17 @@ class RemoteControlTest {
                         }
                         "/stream" -> response.body(object : MockResponseBody {
                             private val first = packet(FLAG_KEYFRAME, 1234)
-                            override val contentLength = first.size.toLong() + 13
+                            override val contentLength = if (replacementFrames) -1L else first.size.toLong() + 13
                             override fun writeTo(sink: BufferedSink) {
                                 sink.write(first).flush()
+                                if (replacementFrames) {
+                                    detached.await(6, TimeUnit.SECONDS)
+                                    sink.write(packet(FLAG_KEYFRAME, 2000)).flush()
+                                    recreated.await(6, TimeUnit.SECONDS)
+                                    sink.write(packet(0, 3000)).flush()
+                                    nextKeyframe.await(6, TimeUnit.SECONDS)
+                                    sink.write(packet(FLAG_KEYFRAME, 4000)).flush()
+                                }
                                 // An open body forces the client to cancel its HTTP/2 read before it can stop.
                                 unblock.await(15, TimeUnit.SECONDS)
                                 sink.write(packet(0, 0, byteArrayOf()))
@@ -337,6 +351,9 @@ class RemoteControlTest {
 
         override fun close() {
             store.clear()
+            detached.countDown()
+            recreated.countDown()
+            nextKeyframe.countDown()
             unblock.countDown()
             server.close()
             db.close()
@@ -488,8 +505,9 @@ class RemoteControlTest {
         f.denial = "/stream" to MockResponse.Builder().code(403).body("""{"error":"remote_control_disabled"}""").build()
         f.start()
         val sink = Sink()
-        f.vm.displayRemote(f.vm.state.remoteSession!!) { sink }
-        await { f.count("/stop") == 1 && sink.closed.get() == 1 }
+        f.vm.displayRemote(f.vm.state.remoteSession!!) { fail("No keyframe was received"); sink }
+        await { f.count("/stop") == 1 }
+        assertEquals(0, sink.closed.get())
         assertEquals(Screen.SHARES, f.vm.state.screen)
         assertEquals(R.string.remote_disabled, f.vm.state.message?.id)
         f.assertCanAutoReconnect()
@@ -612,6 +630,95 @@ class RemoteControlTest {
         assertEquals(Screen.REMOTE_DESKTOP, f.vm.state.screen)
         f.vm.back()
         await { f.count("/stop") == 1 }
+    }
+
+    @Test fun replacingTheSurfaceKeepsOneGetAndWaitsForTheNextKeyframe() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        f.replacementFrames = true
+        val session = checkNotNull(f.vm.state.remoteSession)
+        val original = Sink()
+        val replacement = Sink()
+        val handle = checkNotNull(f.vm.displayRemote(session) { original })
+        await { original.received.size == 1 }
+        val bytes = checkNotNull(f.vm.remoteCounters()).second
+        val packetSize = bytes.get()
+        handle.close()
+        assertEquals(1, original.closed.get())
+        f.detached.countDown()
+        await { bytes.get() == 2 * packetSize }
+        val factories = AtomicInteger()
+        val next = checkNotNull(f.vm.displayRemote(session) { factories.incrementAndGet(); replacement })
+        handle.close()
+        f.recreated.countDown()
+        await { bytes.get() == 3 * packetSize }
+        assertEquals(0, factories.get())
+        f.nextKeyframe.countDown()
+        await { replacement.received.isNotEmpty() }
+        assertEquals(4000L, replacement.received.single().ptsUs)
+        assertEquals(1, f.count("/stream"))
+        assertEquals(0, f.count("/stop"))
+        next.close()
+        assertEquals(1, replacement.closed.get())
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(3001))
+        await { f.count("/stop") == 1 }
+        assertNull(f.vm.state.remoteSession)
+        assertTrue(f.vm.state.available)
+    }
+
+    @Test fun inputTimeoutDiscardsQueuedGesturesAndStopsTheViewerOnce() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val sink = f.display()
+        f.denial = "/input" to MockResponse.Builder().code(204).headersDelay(5, TimeUnit.SECONDS).build()
+        val start = System.nanoTime()
+        f.vm.remoteInput(RemoteInput.Key(65))
+        await { f.count("/input") == 1 }
+        f.vm.remoteInput(RemoteInput.Key(66))
+        f.vm.remoteInput(RemoteInput.Relative(4, -2))
+        await { f.count("/stop") == 1 }
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) in 1500..3500)
+        assertEquals(1, f.count("/input"))
+        assertEquals(1, sink.closed.get())
+        assertNull(f.vm.state.remoteSession)
+        assertEquals(Screen.SHARES, f.vm.state.screen)
+        assertTrue(f.vm.state.available)
+    }
+
+    @Test fun noTextConflictLeavesTheLocalClipboardUntouched() = Fixture().use { f ->
+        f.connect()
+        f.start()
+        val clipboard = checkNotNull(f.app.getSystemService(android.content.ClipboardManager::class.java))
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("phone", "original"))
+        for (body in listOf("clipboard_no_text", """{"code":"clipboard_no_text"}""")) {
+            f.denial = "/clipboard" to MockResponse.Builder().code(409).body(body).build()
+            f.vm.remoteClipboard(null) { clipboard.setPrimaryClip(android.content.ClipData.newPlainText("pc", it)) }
+            await { f.vm.state.message?.id == R.string.remote_no_text }
+            assertEquals("original", clipboard.primaryClip!!.getItemAt(0).text.toString())
+            assertNotNull(f.vm.state.remoteSession)
+            f.vm.note(null)
+        }
+        f.vm.back()
+        await { f.count("/stop") == 1 }
+    }
+
+    @Test fun composedDraftSurvivesCollapseAndOnlyExplicitSendCanAppendEnter() {
+        val draft = RemoteDraft()
+        val events = mutableListOf<RemoteInput>()
+        draft.edit(TextFieldValue("Pane 中文", selection = TextRange(7), composition = TextRange(5, 7)))
+        assertFalse(draft.ready)
+        draft.submit(true, events::add)
+        assertTrue(events.isEmpty())
+        draft.finishComposition()
+        assertEquals("Pane 中文", draft.value.text)
+        assertTrue(draft.ready)
+        draft.submit(true, events::add)
+        assertEquals(listOf(RemoteInput.Text("Pane 中文"), RemoteInput.Key(13)), events)
+        assertTrue(draft.value.text.isEmpty())
+        draft.edit(TextFieldValue("abc"))
+        draft.submit(false, events::add)
+        assertEquals(RemoteInput.Text("abc"), events.last())
+        assertEquals(3, events.size)
     }
 
     @Test fun closingSurfaceReleasesItsDecoderAndNoInvalidBatchesReachTheServer() = Fixture().use { f ->

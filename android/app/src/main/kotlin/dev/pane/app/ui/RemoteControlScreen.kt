@@ -11,7 +11,6 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -28,6 +27,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -95,17 +96,22 @@ private val accent = Color(0xff83eed6)
             }
             // A permission downgrade must not recreate the surface and close the PC's live stream.
             key(session.sessionId) {
+                val draft = remember(session.allowInput) { RemoteDraft() }
+                var stats by remember { mutableStateOf(false) }
                 DesktopSurface(vm, session, trackpad)
                 Box(Modifier.fillMaxSize().displayCutoutPadding().imePadding().padding(6.dp)) {
+                    if (stats) StreamStats(vm, session, Modifier.align(Alignment.CenterStart))
                     if (collapsed) {
                         FloatingPill { collapsed = false }
                     } else {
                         RemoteToolbar(activity, vm, gate, session, trackpad, keyboard, shortcuts,
                             Modifier.align(Alignment.TopCenter), toggleMode = { trackpad = !trackpad },
-                            toggleKeyboard = { keyboard = !keyboard }, toggleShortcuts = { shortcuts = !shortcuts },
-                            collapse = { collapsed = true; keyboard = false })
+                            toggleKeyboard = { keyboard = !keyboard; draft.finishComposition() },
+                            toggleShortcuts = { shortcuts = !shortcuts },
+                            stats = stats, toggleStats = { stats = !stats },
+                            collapse = { collapsed = true; keyboard = false; draft.finishComposition() })
                         if (session.allowInput) {
-                            RemoteKeys(keyboard, shortcuts, Modifier.align(Alignment.BottomCenter), vm::remoteInput)
+                            RemoteKeys(draft, keyboard, shortcuts, Modifier.align(Alignment.BottomCenter), vm::remoteInput)
                         }
                     }
                     if (!session.allowInput) {
@@ -137,13 +143,16 @@ private val accent = Color(0xff83eed6)
                     private var display: Closeable? = null
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         val surface = holder.surface
+                        val frames = vm.remoteCounters()?.first
                         display = vm.displayRemote(currentSession) {
-                            RemoteVideoDecoder(session.streamWidth, session.streamHeight, surface)
+                            RemoteVideoDecoder(session.streamWidth, session.streamHeight, surface) {
+                                frames?.incrementAndGet()
+                            }
                         }
                     }
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        // The handle cancels the read and releases the codec before we return this Surface.
+                        // Release the codec before we return this Surface.
                         display?.close()
                         display = null
                     }
@@ -185,6 +194,7 @@ private enum class DesktopMenu { QUALITY, MONITOR, CLIPBOARD }
 @Composable private fun RemoteToolbar(
     activity: MainActivity, vm: LanViewModel, gate: AuthGate, session: RemoteControlSession,
     trackpad: Boolean, keyboard: Boolean, shortcuts: Boolean, modifier: Modifier,
+    stats: Boolean, toggleStats: () -> Unit,
     toggleMode: () -> Unit, toggleKeyboard: () -> Unit, toggleShortcuts: () -> Unit, collapse: () -> Unit
 ) {
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -213,6 +223,9 @@ private enum class DesktopMenu { QUALITY, MONITOR, CLIPBOARD }
                                 onClick = { menu = null; transferClipboard(activity, vm, push) })
                         }
                     }
+                }
+                TextButton(toggleStats) {
+                    Text(stringResource(R.string.remote_diagnostics), color = if (stats) accent else Color.White)
                 }
                 GlyphButton(Glyph.Rotate, R.string.rotate_screen) {
                     activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -279,34 +292,77 @@ private val shortcuts = listOf(
     Shortcut("←", 37), Shortcut("↑", 38), Shortcut("↓", 40), Shortcut("→", 39)
 )
 
-@Composable private fun RemoteKeys(keyboard: Boolean, showStrip: Boolean, modifier: Modifier, send: (RemoteInput) -> Unit) {
+@Composable private fun StreamStats(vm: LanViewModel, session: RemoteControlSession, modifier: Modifier) {
+    var rates by remember { mutableStateOf("") }
+    LaunchedEffect(session.sessionId) {
+        val (decoded, received) = vm.remoteCounters() ?: return@LaunchedEffect
+        var time = System.nanoTime()
+        var frames = decoded.get()
+        var bytes = received.get()
+        while (true) {
+            delay(1000)
+            val now = System.nanoTime()
+            val seconds = (now - time) / 1e9
+            val count = decoded.get()
+            val total = received.get()
+            rates = "${((count - frames) / seconds).roundToInt()} FPS · ${((total - bytes) / seconds / 1024).roundToInt()} KB/s"
+            time = now
+            frames = count
+            bytes = total
+        }
+    }
+    Surface(modifier, RoundedCornerShape(16.dp), panel, accent) {
+        Text("${session.encoder} · ${session.streamWidth}×${session.streamHeight}  $rates",
+            Modifier.padding(10.dp, 5.dp), style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+internal class RemoteDraft {
+    var value by mutableStateOf(TextFieldValue())
+        private set
+    val ready get() = value.composition == null && RemoteInput.Text.allowed(value.text)
+    fun edit(next: TextFieldValue) {
+        if (next.text.isEmpty() || RemoteInput.Text.allowed(next.text)) value = next
+    }
+    fun finishComposition() { value = value.copy(composition = null) }
+    fun submit(enter: Boolean, send: (RemoteInput) -> Unit) {
+        if (!ready) return
+        send(RemoteInput.Text(value.text))
+        if (enter) send(RemoteInput.Key(13))
+        value = TextFieldValue()
+    }
+}
+
+@Composable private fun RemoteKeys(draft: RemoteDraft, keyboard: Boolean, showStrip: Boolean, modifier: Modifier, send: (RemoteInput) -> Unit) {
     var armed by remember(showStrip) { mutableStateOf(emptySet<String>()) }
     fun tap(vk: Int, modifiers: Set<String> = emptySet()) {
+        if (draft.value.text.isNotEmpty() && vk in setOf(8, 13)) return
         RemoteInput.Key.tapOrNull(vk, armed + modifiers)?.let(send)
         armed = emptySet()
     }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (keyboard) {
-            var text by remember { mutableStateOf("") }
             val focus = remember { FocusRequester() }
             LaunchedEffect(Unit) { focus.requestFocus() }
-            fun submit() {
-                if (RemoteInput.Text.allowed(text)) {
-                    send(RemoteInput.Text(text))
-                    armed = emptySet()
-                    text = ""
-                }
-            }
             Surface(shape = RoundedCornerShape(16.dp), color = panel) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextField(text, { if (it.isEmpty() || RemoteInput.Text.allowed(it)) text = it },
-                        Modifier.weight(1f).focusRequester(focus), singleLine = true,
+                Column {
+                    TextField(draft.value, draft::edit, Modifier.fillMaxWidth().focusRequester(focus), singleLine = true,
                         placeholder = { Text(stringResource(R.string.remote_type)) },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { submit() }))
-                    TextButton({ tap(8) }) { Text(stringResource(R.string.remote_backspace)) }
-                    TextButton({ tap(13) }) { Text(stringResource(R.string.remote_enter)) }
-                    TextButton({ submit() }, enabled = text.isNotEmpty()) { Text(stringResource(R.string.remote_send)) }
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done))
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton({ tap(8) }, enabled = draft.value.text.isEmpty()) {
+                            Text(stringResource(R.string.remote_backspace))
+                        }
+                        TextButton({ tap(13) }, enabled = draft.value.text.isEmpty()) {
+                            Text(stringResource(R.string.remote_enter))
+                        }
+                        TextButton({ draft.submit(false, send) }, enabled = draft.ready) {
+                            Text(stringResource(R.string.remote_send))
+                        }
+                        TextButton({ draft.submit(true, send) }, enabled = draft.ready) {
+                            Text(stringResource(R.string.remote_send_enter))
+                        }
+                    }
                 }
             }
         }

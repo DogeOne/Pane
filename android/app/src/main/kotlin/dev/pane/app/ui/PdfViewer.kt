@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.*
@@ -39,21 +40,36 @@ private suspend fun <T> File.pdf(read: (PdfRenderer) -> T): T? = withContext(Dis
     } catch (_: Exception) { null }
 }
 
+internal data class PdfSource(val file: File?, val pager: PagerState, val failed: Boolean)
+
+@Composable internal fun rememberPdfSource(
+    vm: LanViewModel, item: Selection, pageCount: suspend (File) -> Int? = { file -> file.pdf { it.pageCount } }
+): PdfSource {
+    val generation = vm.previewGeneration
+    var file by remember(item, generation) { mutableStateOf<File?>(null) }
+    var pages by remember { mutableIntStateOf(0) }
+    var failed by remember(item, generation) { mutableStateOf(false) }
+    // Keep the pager and its last page count alive while the private copy is being replaced.
+    val pager = rememberPagerState { pages }
+    LaunchedEffect(item, generation) {
+        val staged = vm.temporary.stage(vm, item)
+        val count = staged?.let { pageCount(it) } ?: 0
+        if (count <= 0) {
+            withContext(Dispatchers.IO) { staged?.delete() }
+            failed = true
+        } else {
+            pages = count
+            file = staged
+        }
+    }
+    return PdfSource(file, pager, failed)
+}
+
 @Composable internal fun PdfViewer(vm: LanViewModel, item: Selection) {
     if (item.entry.version.size > PDF_LIMIT) return ReaderStatus(true, R.string.pdf_too_large)
-    var file by remember { mutableStateOf<File?>(null) }
-    var pages by remember { mutableIntStateOf(0) }
-    var failed by remember { mutableStateOf(false) }
-    LaunchedEffect(item) {
-        val staged = vm.temporary.stage(vm, item)
-        pages = staged?.pdf { it.pageCount } ?: 0
-        if (pages <= 0) {
-            staged?.delete()
-            failed = true
-        } else file = staged
-    }
+    val (file, pager, failed) = rememberPdfSource(vm, item)
     val source = file ?: return ReaderStatus(failed)
-    val pager = rememberPagerState { pages }
+    val pages = pager.pageCount
     val scope = rememberCoroutineScope()
     Box(Modifier.fillMaxSize().background(Color(0xffdce5e4))) {
         VerticalPager(pager, Modifier.fillMaxSize().padding(bottom = 56.dp), pageSpacing = 8.dp) {
