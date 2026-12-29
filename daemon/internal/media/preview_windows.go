@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image/jpeg"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -23,8 +24,27 @@ type ThumbnailRequest struct {
 
 type FilmstripRequest struct {
 	Source
-	FrameCount int `json:"frameCount,omitzero"`
-	FrameWidth int `json:"frameWidth,omitzero"`
+	FrameCount int    `json:"frameCount,omitzero"`
+	FrameWidth int    `json:"frameWidth,omitzero"`
+	StartMs    *int64 `json:"startMs,omitzero"`
+	EndMs      *int64 `json:"endMs,omitzero"`
+}
+
+func (r FilmstripRequest) valid() bool {
+	return (r.FrameCount == 0 || r.FrameCount >= 4 && r.FrameCount <= 120) &&
+		(r.FrameWidth == 0 || r.FrameWidth >= 80 && r.FrameWidth <= 240) &&
+		(r.StartMs == nil && r.EndMs == nil ||
+			r.StartMs != nil && r.EndMs != nil && *r.StartMs >= 0 && *r.EndMs > *r.StartMs)
+}
+
+func (r *FilmstripRequest) UnmarshalJSON(data []byte) error {
+	type wire FilmstripRequest
+	value, err := crypto.DecodeWire[wire](data)
+	if err != nil || !FilmstripRequest(value).valid() {
+		return crypto.ErrWire
+	}
+	*r = FilmstripRequest(value)
+	return nil
 }
 
 type Preview struct {
@@ -50,23 +70,23 @@ func (p *Peer) Thumbnail(ctx context.Context, req ThumbnailRequest) (Preview, er
 	if req.MaxSize < 64 || req.MaxSize > 512 {
 		return Preview{}, crypto.ErrWire
 	}
-	return p.preview(ctx, req.Source, req.MaxSize, 0, p.engine.thumbnails)
+	return p.preview(ctx, req.Source, previewKey{thumbnailSize: req.MaxSize})
 }
 
 func (p *Peer) Filmstrip(ctx context.Context, req FilmstripRequest) (Preview, error) {
-	if req.FrameCount == 0 {
-		req.FrameCount = 24
-	}
-	if req.FrameWidth == 0 {
-		req.FrameWidth = 160
-	}
-	if req.FrameCount < 4 || req.FrameCount > 40 || req.FrameWidth < 80 || req.FrameWidth > 240 {
+	if !req.valid() {
 		return Preview{}, crypto.ErrWire
 	}
-	return p.preview(ctx, req.Source, req.FrameWidth, req.FrameCount, p.engine.filmstrips)
+	// Key by requested options so repeated automatic and clamped ranges
+	// can hit the cache without even probing the file.
+	key := previewKey{width: req.FrameWidth, count: req.FrameCount, hasWindow: req.StartMs != nil}
+	if key.hasWindow {
+		key.startMs, key.endMs = *req.StartMs, *req.EndMs
+	}
+	return p.preview(ctx, req.Source, key)
 }
 
-func (p *Peer) preview(parent context.Context, ref Source, width, count int, cache *previewCache) (Preview, error) {
+func (p *Peer) preview(parent context.Context, ref Source, key previewKey) (Preview, error) {
 	if !crypto.ValidID(ref.FileID) || !crypto.ValidID(ref.Version.FileID) || ref.Version.Size < 0 {
 		return Preview{}, crypto.ErrWire
 	}
@@ -83,11 +103,15 @@ func (p *Peer) preview(parent context.Context, ref Source, width, count int, cac
 	}
 	defer reader.Close()
 
-	key := previewKey{reader.Version(), reader.ChangeTime(), width, count}
+	key.version, key.changeTime = reader.Version(), reader.ChangeTime()
+	cache := p.engine.filmstrips
+	if key.thumbnailSize != 0 {
+		cache = p.engine.thumbnails
+	}
 	result, hit := cache.get(key)
-	if !hit && count == 0 && zipHeader(reader) {
+	if !hit && key.thumbnailSize != 0 && zipHeader(reader) {
 		// Keep archives on the verified pin, including unsupported ZIPs.
-		result, err = apkThumbnail(reader, key.version.Size, width)
+		result, err = apkThumbnail(reader, key.version.Size, key.thumbnailSize)
 	} else if !hit {
 		// Expiry and policy changes also terminate tools blocked in a decoder,
 		// even when it is not currently requesting bytes over HTTP.
@@ -105,12 +129,10 @@ func (p *Peer) preview(parent context.Context, ref Source, width, count int, cac
 			if err != nil {
 				return err
 			}
-			if count == 0 {
-				result, err = p.engine.thumbnail(work, f, meta, width)
-			} else if meta.duration > 0 {
-				result, err = p.engine.filmstrip(work, f, meta, width, count)
+			if key.thumbnailSize != 0 {
+				result, err = p.engine.thumbnail(work, f, meta, key.thumbnailSize)
 			} else {
-				return ErrMedia
+				result, err = p.engine.filmstrip(work, f, meta, key)
 			}
 			return err
 		})
@@ -147,12 +169,28 @@ type previewMeta struct {
 	transport     bool
 }
 
+var matroskaClock = regexp.MustCompile(`^(\d{2,}):([0-5]\d):([0-5]\d(?:\.\d{1,9})?)$`)
+
+// Matroska DURATION tags are end timestamps, including any leading
+// offset. Ignore malformed tags and retain the container fallback.
+func matroskaDurationMs(tag string, offset int64) int64 {
+	parts := matroskaClock.FindStringSubmatch(tag)
+	if parts == nil {
+		return 0
+	}
+	end, err := time.ParseDuration(parts[1] + "h" + parts[2] + "m" + parts[3] + "s")
+	if err != nil {
+		return 0
+	}
+	return max(0, end.Round(time.Millisecond).Milliseconds()-offset)
+}
+
 // Probe the container, not the filename. No packet scan or playback slot is
 // needed. Use display geometry (including rotation) for the sprite cells.
 func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error) {
 	var data []byte
 	args := []string{"-threads", "1", "-show_entries",
-		"format=format_name,duration,start_time:format_tags=major_brand:stream=index,codec_type,width,height,duration,sample_aspect_ratio:stream_disposition=attached_pic:stream_side_data=rotation", "-of", "json"}
+		"format=format_name,duration,start_time:format_tags=major_brand:stream=index,codec_type,width,height,duration,sample_aspect_ratio:stream_tags=DURATION:stream_disposition=attached_pic:stream_side_data=rotation", "-of", "json"}
 	if err := e.run(ctx, "ffprobe", f.args(previewFormats, args, nil), collect(&data, 1<<20)); err != nil {
 		return previewMeta{}, err
 	}
@@ -176,6 +214,8 @@ func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error
 	}
 	format := probe.Format
 	meta := previewMeta{transport: format.Name == "mpegts"}
+	matroska := strings.Contains(format.Name, "matroska")
+	var offset int64
 	switch format.Name {
 	case "jpeg_pipe", "png_pipe", "webp_pipe", "webp_anim", "bmp_pipe", "gif", "gif_pipe":
 	default:
@@ -184,8 +224,9 @@ func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error
 		default:
 			meta.duration, _ = millis(format.Duration)
 			start, _ := millis(format.Start)
-			if strings.Contains(format.Name, "matroska") && start > 0 && meta.duration > start {
-				meta.duration -= start
+			if matroska && start > 0 && meta.duration > start {
+				offset = start
+				meta.duration -= offset
 			}
 			if meta.duration <= 0 {
 				return previewMeta{}, ErrMedia
@@ -198,6 +239,9 @@ func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error
 		}
 		meta.stream = stream.ID()
 		meta.videoDuration, _ = millis(stream.Duration)
+		if matroska && meta.videoDuration <= 0 {
+			meta.videoDuration = matroskaDurationMs(stream.Tags.Duration, offset)
+		}
 		meta.aspect = float64(stream.Width) / float64(stream.Height)
 		if sar := rate(strings.Replace(stream.SAR, ":", "/", 1)); sar > 0 && !math.IsInf(sar, 0) {
 			meta.aspect *= sar

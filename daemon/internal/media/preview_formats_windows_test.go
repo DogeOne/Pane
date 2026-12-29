@@ -37,7 +37,7 @@ func TestPreviewFormats(t *testing.T) {
 			}
 			checkJPEG(t, p, 160, 90)
 			if !tc.image {
-				strip, err := b.Filmstrip(t.Context(), FilmstripRequest{b.src, 4, 80})
+				strip, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src, FrameCount: 4, FrameWidth: 80})
 				must(t, err)
 				checkJPEG(t, strip, 320, 46)
 			}

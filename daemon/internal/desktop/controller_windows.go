@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"pane/daemon/internal/admin"
-	"pane/daemon/internal/agent"
 	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/lifecycle"
@@ -28,7 +27,6 @@ import (
 )
 
 type Config struct {
-	orcaRunner                             agent.Runner
 	openRunKey                             openRunKey
 	DataDir, MTLSAddr, PairAddr, FFmpegDir string
 	DisableMDNS, StartMinimized            bool
@@ -60,7 +58,6 @@ var (
 )
 
 type Controller struct {
-	agents                 *agent.Manager
 	autostart              autostart
 	host                   *server.Server
 	client                 *admin.Client
@@ -121,8 +118,7 @@ func Start(cfg Config) (*Controller, error) {
 	}
 	dir, found := mediaDir(cfg.FFmpegDir, exe)
 	host, err := server.Start(server.Config{
-		OrcaRunner: cfg.orcaRunner,
-		DataDir:    cfg.DataDir, MTLSAddr: cfg.MTLSAddr, PairAddr: cfg.PairAddr,
+		DataDir: cfg.DataDir, MTLSAddr: cfg.MTLSAddr, PairAddr: cfg.PairAddr,
 		AdminAddr: "127.0.0.1:0", DisableMDNS: cfg.DisableMDNS, FFmpegDir: dir,
 	})
 	if err != nil {
@@ -135,7 +131,6 @@ func Start(cfg Config) (*Controller, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Controller{
-		agents:    host.Agents(),
 		autostart: autostart{exe: exe, open: cfg.openRunKey},
 		host:      host, client: client, ctx: ctx, cancel: cancel,
 		pairAddr: cfg.PairAddr, businessAddr: cfg.MTLSAddr, ffmpeg: found,
@@ -164,37 +159,6 @@ func Start(cfg Config) (*Controller, error) {
 
 func (c *Controller) Close() error { return c.close() }
 
-func (c *Controller) AgentOverview() (agent.Dashboard, error) {
-	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
-	defer cancel()
-	d := c.agents.Dashboard(ctx)
-	if ctx.Err() != nil {
-		return agent.Dashboard{}, errAdmin
-	}
-	return d, nil
-}
-
-func (c *Controller) AgentSession(id string) (agent.Detail, error) {
-	ctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
-	defer cancel()
-	d, err := c.agents.SessionContext(ctx, id)
-	if err != nil {
-		return agent.Detail{}, errAdmin
-	}
-	return d, nil
-}
-
-func (c *Controller) DecideAgent(id, decision string) (agent.Decision, error) {
-	d, err := c.agents.Decide(c.ctx, "desktop", agent.DecisionRequest{ApprovalID: id, Decision: decision, IdempotencyKey: crypto.Nonce()})
-	if errors.Is(err, agent.ErrApprovalClosed) {
-		return agent.Decision{}, errors.New("approvalClosed")
-	}
-	if err != nil {
-		return agent.Decision{}, errAdmin
-	}
-	return d, nil
-}
-
 func (c *Controller) call(method string, input, output any) error {
 	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 	defer cancel()
@@ -205,30 +169,28 @@ func (c *Controller) call(method string, input, output any) error {
 }
 
 type Status struct {
-	HostDeviceID        string               `json:"hostDeviceId"`
-	Fingerprint         string               `json:"hostKeyFingerprint"`
-	ShortFingerprint    string               `json:"shortFingerprint"`
-	PairPort            uint16               `json:"pairPort"`
-	MTLSPort            uint16               `json:"mtlsPort"`
-	LAN                 []string             `json:"lan"`
-	LANHint             string               `json:"lanHint"`
-	BusinessAddress     string               `json:"businessAddress"`
-	PairedDevices       int                  `json:"pairedDevices"`
-	ActiveShares        int                  `json:"activeShares"`
-	TrashCount          int                  `json:"trashCount"`
-	ActiveAgentSessions int                  `json:"activeAgentSessions"`
-	PendingApprovals    int                  `json:"pendingApprovals"`
-	SunshineRunning     bool                 `json:"sunshineRunning"`
-	ActiveConnections   int                  `json:"activeConnections"`
-	MDNS                bool                 `json:"mdns"`
-	Autostart           bool                 `json:"autostart"`
-	AutostartAvailable  bool                 `json:"autostartAvailable"`
-	PowerLeases         int                  `json:"powerLeases"`
-	Lifecycle           lifecycle.Diagnostic `json:"lifecycle"`
-	Netguard            string               `json:"netguard"`
-	Direct              bool                 `json:"direct"`
-	FFmpeg              bool                 `json:"ffmpeg"`
-	NVENC               *encoderStatus       `json:"nvenc"`
+	HostDeviceID       string               `json:"hostDeviceId"`
+	Fingerprint        string               `json:"hostKeyFingerprint"`
+	ShortFingerprint   string               `json:"shortFingerprint"`
+	PairPort           uint16               `json:"pairPort"`
+	MTLSPort           uint16               `json:"mtlsPort"`
+	LAN                []string             `json:"lan"`
+	LANHint            string               `json:"lanHint"`
+	BusinessAddress    string               `json:"businessAddress"`
+	PairedDevices      int                  `json:"pairedDevices"`
+	ActiveShares       int                  `json:"activeShares"`
+	TrashCount         int                  `json:"trashCount"`
+	SunshineRunning    bool                 `json:"sunshineRunning"`
+	ActiveConnections  int                  `json:"activeConnections"`
+	MDNS               bool                 `json:"mdns"`
+	Autostart          bool                 `json:"autostart"`
+	AutostartAvailable bool                 `json:"autostartAvailable"`
+	PowerLeases        int                  `json:"powerLeases"`
+	Lifecycle          lifecycle.Diagnostic `json:"lifecycle"`
+	Netguard           string               `json:"netguard"`
+	Direct             bool                 `json:"direct"`
+	FFmpeg             bool                 `json:"ffmpeg"`
+	NVENC              *encoderStatus       `json:"nvenc"`
 }
 
 func (c *Controller) Status() (Status, error) {

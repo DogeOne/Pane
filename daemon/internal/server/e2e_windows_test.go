@@ -43,8 +43,7 @@ func launch(t *testing.T, dir string) (*Server, *admin.Client) {
 	t.Helper()
 	tool, err := exec.LookPath("ffmpeg.exe")
 	must(t, err)
-	s, err := Start(Config{DataDir: dir, PairAddr: "127.0.0.1:0", MTLSAddr: "127.0.0.1:0", DisableMDNS: true, FFmpegDir: filepath.Dir(tool),
-		AgentRunner: func(context.Context, string, ...string) ([]byte, error) { return nil, io.EOF }})
+	s, err := Start(Config{DataDir: dir, PairAddr: "127.0.0.1:0", MTLSAddr: "127.0.0.1:0", DisableMDNS: true, FFmpegDir: filepath.Dir(tool)})
 	must(t, err)
 	t.Cleanup(func() { must(t, s.Close()) })
 	c, err := admin.Dial(dir)
@@ -417,7 +416,7 @@ func TestOfflineLAN(t *testing.T) {
 	p := connect(t, s.businessListener, key, pin)
 	var diag map[string]any
 	p.raw("GET", "diagnostics", nil, &diag, 200)
-	if diag["hostKeyFingerprint"] != pin || diag["capabilities"] == nil || diag["lifecycle"] == nil || diag["netguard"] == nil {
+	if diag["hostKeyFingerprint"] != pin || diag["remoteAccess"] == nil || diag["lifecycle"] == nil || diag["netguard"] == nil {
 		t.Fatal("diagnostics incomplete")
 	}
 	var shares []files.Share

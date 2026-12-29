@@ -77,30 +77,6 @@ article,.counts button,dialog { background:var(--surface); border:1px solid var(
 .counts { grid-template-columns:repeat(3,minmax(0,1fr)) }
 .counts button { justify-content:start; padding:14px 16px; white-space:normal; text-align:left }
 .counts strong { margin-left:auto; font-size:22px }
-.agents { margin-top:15px; padding:12px 16px; flex-wrap:wrap; justify-content:space-between; font-size:13px }
-.agents > span { color:var(--muted); white-space:nowrap }
-.agents strong { color:var(--teal); margin-left:4px; font-variant-numeric:tabular-nums }
-#agentCenter > h2 { margin:22px 0 12px }
-#agentApprovals article { margin-top:12px; border-left:4px solid var(--accent); overflow-wrap:anywhere }
-#agentApprovals h2 { margin-top:6px }
-#agentApprovals .row { justify-content:end }
-#agentApprovals pre,.message pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:8px 0 14px; font:13px/1.55 Consolas,monospace }
-#agentApprovals pre,.message.tool pre,.patch { padding:12px; border-radius:8px; background:var(--bg); max-height:35vh; overflow:auto }
-#agentList { display:grid; gap:9px; grid-template-columns:minmax(0,1fr) }
-#agentList button { text-align:left; padding:14px 16px; color:var(--ink); justify-content:space-between; border-radius:14px }
-#agentList button > div { min-width:0 }
-#agentList b,#agentList p,#agentList small { display:block; overflow:hidden; text-overflow:ellipsis }
-#agentList b { margin:3px 0 }
-#agentList p,#agentList small { font-weight:400 }
-#agentList small,.message small { color:var(--teal); font-size:12px }
-#transcript { width:min(760px,90vw); padding:22px; overflow-wrap:anywhere }
-#transcript header { margin-bottom:6px }
-#transcript button { flex:none }
-#messageList { overflow:auto; margin-top:16px; max-height:60vh; border-top:1px solid var(--line) }
-.message { padding:14px 10px 6px; border-bottom:1px solid var(--line) }
-.message b { display:block; margin-top:4px }
-.message.text pre,.message.thinking pre,.message.system pre { font:inherit }
-.message.thinking { color:var(--muted) }
 dl { margin:16px 0 0; display:grid; grid-template-columns:auto minmax(0,1fr); gap:12px 8px }
 dd { font-weight:550; margin:0; text-align:right; font-size:13px; white-space:pre-line; overflow-wrap:anywhere }
 .fingerprint { justify-content:center; gap:12px; padding-top:14px; flex-wrap:wrap }

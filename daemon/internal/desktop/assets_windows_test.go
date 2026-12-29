@@ -33,7 +33,12 @@ func TestEmbeddedPageAndBridge(t *testing.T) {
 		if strings.Contains(data, `<html lang="zh-CN">`) != zh || !strings.Contains(data, "确认配对") || !strings.Contains(data, "Confirm Pairing") {
 			t.Fatal("missing localization")
 		}
-		for _, label := range []string{"智能体中心", "Agent Center", "待审批", "Pending approvals", "Sunshine"} {
+		for _, retired := range []string{"智能体中心", "Agent Center", "agentCenter", "agents.", "待审批", "Pending approvals", "activeAgentSessions", "pendingApprovals", "orcaBadge", "agentList"} {
+			if strings.Contains(data, retired) {
+				t.Errorf("retired desktop asset %q", retired)
+			}
+		}
+		for _, label := range []string{"共享目录", "Shared Folders", "已配对设备", "Paired Devices", "外网直连", "Remote Access", "常规设置", "General", "Sunshine", "sunshineRunning"} {
 			if !strings.Contains(data, label) {
 				t.Errorf("missing overview label %s", label)
 			}
@@ -49,7 +54,7 @@ func TestEmbeddedPageAndBridge(t *testing.T) {
 		}
 	}
 	c := &Controller{state: PairState{State: "idle"}}
-	for _, method := range []string{"pair/decide", "approve", "unknown", "pair/invite", "reject"} {
+	for _, method := range []string{"pair/decide", "approve", "unknown", "pair/invite", "reject", "agents.overview", "agents.session", "agents.approve", "agents.reject"} {
 		if _, err := c.handle(request{Method: method}); err == nil {
 			t.Fatal("unsafe call accepted")
 		}
@@ -232,13 +237,13 @@ func TestBridgePublicFields(t *testing.T) {
 		raw, err := json.Marshal(answer(1, value, nil))
 		check(t, err)
 		if method == "status" {
-			for _, field := range []string{`"activeAgentSessions":0`, `"pendingApprovals":0`, `"sunshineRunning":`} {
+			for _, field := range []string{`"autostart":`, `"autostartAvailable":`, `"sunshineRunning":`} {
 				if !bytes.Contains(raw, []byte(field)) {
 					t.Errorf("missing desktop status %s", field)
 				}
 			}
 		}
-		for _, s := range []string{"token", "bearer", "secret", "dpapi", "private", "grant", "admin.json"} {
+		for _, s := range []string{"activeagentsessions", "pendingapprovals", "token", "bearer", "secret", "dpapi", "private", "grant", "admin.json"} {
 			if strings.Contains(strings.ToLower(string(raw)), `"`+s+`":`) {
 				t.Fatal("unsafe response field")
 			}
@@ -278,7 +283,6 @@ func TestNativeWebView(t *testing.T) {
 	runKey := new(fakeRunKey)
 	cfg.openRunKey = runKey.open
 	cfg.StartMinimized = true
-	cfg.orcaRunner = desktopOrca
 	seed := launch(t, cfg.DataDir)
 	check(t, seed.AddShare("sample", t.TempDir(), files.Permissions{Preview: true}))
 	check(t, seed.Close())
@@ -288,14 +292,23 @@ func TestNativeWebView(t *testing.T) {
 	defer func() { javascript = original }()
 	// Exercise actual DOM events, both languages, status and the QR renderer.
 	// Never trigger an approval or open an interactive dialog in a test.
-	javascript += `
+	javascript = `
+ let scriptFailed = false;
+ const markFailure = () => { scriptFailed = true; };
+ window.addEventListener('error', markFailure);
+ window.addEventListener('unhandledrejection', markFailure);
+ console.error = markFailure;
+` + original + `
  const testTimer = setInterval(async () => {
    if (!document.querySelector('#ports').textContent.includes('/')) return;
    clearInterval(testTimer);
    const find = selector => document.querySelector(selector);
    const pause = () => new Promise(resolve => setTimeout(resolve, 100));
    document.querySelector('.langs button[lang="zh-CN"]').click();
-   if (document.querySelector('#title').textContent !== '概览') return;
+   if (find('#title').textContent !== '概览' || find('[data-tab="agentCenter"], #agentCenter, #transcript') ||
+       !find('#sunshineRunning').getClientRects().length ||
+       !['已开启', '未开启'].includes(find('#sunshineRunning').textContent) ||
+       find('#shareCount').textContent !== '1' || find('#deviceCount').textContent !== '0') return;
    const toggle = find('#autostart');
    if (toggle.disabled || toggle.checked || !toggle.getClientRects().length ||
        find('.general h2').textContent !== '常规设置' ||
@@ -305,7 +318,7 @@ func TestNativeWebView(t *testing.T) {
    while (toggle.disabled) await pause();
    if (!toggle.checked) return;
    find('.langs button[lang="en"]').click();
-   if (find('.general h2').textContent !== 'General' ||
+   if (!['On', 'Off'].includes(find('#sunshineRunning').textContent) || find('.general h2').textContent !== 'General' ||
        find('[data-t="autostart"]').textContent !== 'Start minimized in tray on Windows sign-in' ||
        find('#autostartHelp').textContent !== 'Off by default; runs quietly in the tray without opening a window' ||
        !toggle.checked) return;
@@ -351,17 +364,11 @@ func TestNativeWebView(t *testing.T) {
    while (find('#wanEnabled').disabled || find('#wanEndpoints code')) await pause();
    if (find('#wanEnabled').checked || !find('#wanOverlay').disabled) return;
    find('.langs button[lang="en"]').click();
-   find('[data-tab="agentCenter"]').click();
-   while (!find('#agentList button')) await pause();
-   if (find('#orcaBadge').textContent !== 'Connected to local Orca') return;
+   find('[data-tab="devices"]').click();
+   while (!find('#deviceList .empty')) await pause();
+   if (find('#title').textContent !== 'Paired Devices') return;
    find('.langs button[lang="zh-CN"]').click();
-   if (find('#orcaBadge').textContent !== '已连接本机 Orca') return;
-   const session = [...document.querySelectorAll('#agentList button')].find(b => b.textContent.includes('Test chat'));
-   if (!session) return;
-   session.click();
-   while (!find('#messageList pre')) await pause();
-   if (!find('#transcript').open || find('#messageList pre').textContent !== '<test>' || find('#messageList test')) return;
-   find('#closeTranscript').click();
+   if (find('#title').textContent !== '已配对设备') return;
    find('.langs button[lang="en"]').click();
    find('[data-tab="shares"]').click();
    while (!find('#shareList article button')) await pause();
@@ -388,7 +395,7 @@ func TestNativeWebView(t *testing.T) {
    document.querySelector('[data-tab="pair"]').click();
    document.querySelector('#qr').onload = () => {
      if (document.querySelector('#uri').value.startsWith('pane://pair?invite=')) {
-       setTimeout(() => document.querySelector('#cancel').click(), 300);
+       setTimeout(() => { if (!scriptFailed) find('#cancel').click(); }, 300);
      }
    };
    document.querySelector('#generate').click();

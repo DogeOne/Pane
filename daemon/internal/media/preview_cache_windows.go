@@ -10,9 +10,12 @@ import (
 // Cache only the rendition. Opaque IDs belong to individual grants and
 // must always come from the current, independently verified request.
 type previewKey struct {
-	version      files.FileVersion
-	changeTime   int64
-	width, count int
+	version        files.FileVersion
+	changeTime     int64
+	thumbnailSize  int
+	width, count   int
+	hasWindow      bool
+	startMs, endMs int64
 }
 
 type cachedPreview struct {
