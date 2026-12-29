@@ -381,8 +381,8 @@
     - 新增零依赖单二进制自托管信令服务 `daemon/cmd/pane-signal`（零数据库、严格包大小/速率限制、TTL 过期、盲转 A1 轮换频道签名载荷）与自托管部署文档 `docs/p6/SIGNALING-SELF-HOST.md`。
     - 电脑端 `paned` / `pane-desktop.exe` 接入信令 URL 配置、RFC 5389 STUN 公网地址/NAT 类型探测、AES-256-GCM + Ed25519 签名 A1 轮换频道动态地址发布（零 DDNS 自动同步最新 IPv6/STUN IPv4），以及基于已有 `pion/webrtc/v4` + `internal/signaling` + `internal/scheduler` 的零 TURN 纯 P2P DataChannel 业务桥接（严格 `netguard.Guard` 拒绝 `relay`）。
 
-- [ ] **T33｜P6.5 手机端接入 `pane-signal` A1 动态寻址、STUN/NAT 诊断与手机开 VPN 时物理网卡直连外网修复**
-  - **Worker 配置**：Dev `antigravity / gemini-4-neon (high)` ｜ Review `codex / gpt-6.3-astra (high)`
+- [x] **T33｜P6.5 手机端接入 `pane-signal` A1 动态寻址、STUN/NAT 诊断与手机开 VPN 时物理网卡直连外网修复**（已在 `2963174` 合并 `e1d7550` 并完成 Neon/Astra 交叉复审 PASS）
+  - **Worker 配置**：Dev `antigravity / gemini-4-neon (high)` + `codex / gpt-6.3-astra (high)` ｜ Review `codex / gpt-6.3-astra (high)` / `antigravity / gemini-4-neon (high)`
   - **目标与交付物**：
     - 修复手机同时开着代理/VPN 时外网直连被本地 `collectRemote()` 误判为「无法验证直连」的问题：非组网外网模式自动从 `allNetworks` 选择底层物理 5G/Wi-Fi 网卡并通过 `bindSocket` 直连绕过代理（与局域网模式保持一致的代理/VPN 共存体验），并在被拦截时给出清晰的中文/英文诊断提示。
     - 同步保存电脑 `/v1/diagnostics` 下发或手动配置的 `pane-signal` URL 与 STUN 服务器列表；外网直连失败时自动通过 A1 轮换频道（`epochSeconds = 300`）拉取并解密验签电脑最新 `endpoint_announce`（AES-256-GCM `Box` + Ed25519 签名 + 防重放，逐字节匹配 `TestBoxVector`），动态刷新 IPv6/IPv4 并静默重试连接，展示 NAT 类型与信令状态。零新增外部依赖、零 Room 架构改动。
