@@ -111,19 +111,24 @@ type ID struct {
 
 type AdminTrashItem struct {
 	store.TrashTag
-	FullPath       string `json:"fullPath"`
-	Exists         bool   `json:"exists"`
-	VersionMatches bool   `json:"versionMatches"`
+	FullPath             string `json:"fullPath"`
+	Exists               bool   `json:"exists"`
+	VersionMatches       bool   `json:"versionMatches"`
+	CurrentSize          int64  `json:"currentSize,string"`
+	CurrentMtimeUnixNano int64  `json:"currentMtimeUnixNano,string"`
+	ReviewRef            string `json:"reviewRef"`
 }
 
 type RecycleRequest struct {
-	IDs []string `json:"ids"`
+	IDs        []string          `json:"ids"`
+	ReviewRefs map[string]string `json:"reviewRefs,omitzero"`
 }
 
 type RecycleResult struct {
 	Recycled []string `json:"recycled"`
 	Missing  []string `json:"missing"`
 	Failed   []string `json:"failed"`
+	Code     string   `json:"code,omitempty"`
 }
 
 type PruneResult struct {
@@ -184,7 +189,7 @@ func Listen(dir, addr string, handler http.Handler) (*Server, error) {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			method := http.MethodPost
-			if r.URL.Path == "/wan/status" || r.URL.Path == "/update/status" {
+			if r.URL.Path == "/trash" || r.URL.Path == "/wan/status" || r.URL.Path == "/update/status" {
 				method = http.MethodGet
 			}
 			if r.TLS == nil || r.Method != method || !loopback(r.RemoteAddr) || r.Host != record.Address ||
@@ -279,6 +284,9 @@ func (c *Client) PatchWAN(ctx context.Context, req WANUpdate) (WANStatus, error)
 }
 
 func (c *Client) Call(ctx context.Context, cmd string, in, out any) error {
+	if cmd == "trash" {
+		return c.request(ctx, http.MethodGet, cmd, nil, out)
+	}
 	if in == nil {
 		in = struct{}{}
 	}

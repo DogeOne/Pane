@@ -20,15 +20,16 @@ import (
 // name is excluded from every Registry operation, including via short aliases.
 // Share changes and revocation of this device invalidate the original grant.
 type UploadStage struct {
-	mu      sync.Mutex
-	v       *view
-	dest    Target
-	parent  state
-	tmp     *node
-	replace *state
-	grant   context.Context
-	cancel  context.CancelFunc
-	stop    func() bool
+	mu          sync.Mutex
+	v           *view
+	dest        Target
+	parent      state
+	tmp         *node
+	replace     *state
+	publishedID string
+	grant       context.Context
+	cancel      context.CancelFunc
+	stop        func() bool
 }
 
 func (r *Registry) BeginUpload(device string, dest Target, overwrite bool) (*UploadStage, error) {
@@ -211,10 +212,19 @@ func (u *UploadStage) Publish(ctx context.Context, size int64, expected [32]byte
 		if err := u.overwrite(ctx, v, size, expected, confirm); err != nil {
 			return "", err
 		}
+		u.publishedID = u.replace.version.FileID
 		u.finishLocked(false)
 		return d.name, nil
 	}
 	return u.keepBoth(ctx, v, d, size)
+}
+
+// PublishedID is the committed Windows object identity, not a time-limited
+// read capability. Capture it from the exclusive handle before closing.
+func (u *UploadStage) PublishedID() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.publishedID
 }
 
 // Budget in UTF-16 units without cutting a surrogate pair. Treat a dotfile
@@ -289,6 +299,7 @@ func (u *UploadStage) keepBoth(ctx context.Context, v *view, d destination, size
 		if err != nil {
 			return "", err
 		}
+		u.publishedID = u.tmp.version.FileID
 		u.finishLocked(true)
 		return name, nil
 	}

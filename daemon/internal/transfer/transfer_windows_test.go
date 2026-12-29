@@ -75,6 +75,66 @@ func testUpload(t *testing.T, r *files.Registry, name, collision, data, key stri
 func chunk(id string, offset int64, data string) UploadChunk {
 	return UploadChunk{"upload_chunk", id, offset, crypto.Encode([]byte(data)), crypto.SHA256([]byte(data))}
 }
+
+func TestUploadStatusWithoutPublication(t *testing.T) {
+	for _, outcome := range []idempotency.State{idempotency.Failed, idempotency.Uncertain} {
+		t.Run(string(outcome), func(t *testing.T) {
+			root, r := share(t)
+			s, l, c := setup(t, r, "keep_both", "test")
+			scope, err := crypto.Canonical(uploadScope{s.stage.ReceiptPath(), s.spec.Size, s.spec.SHA256, s.spec.Collision, s.id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := StatusQuery{c.Binding.IdempotencyKey, c.Binding.PayloadDigest, c.Binding.TTLSeconds}
+			checkStatus := func(want idempotency.State) {
+				t.Helper()
+				got, err := UploadStatus(t.Context(), l, r, "phone", q)
+				if err != nil || got != (CommitStatus{State: want}) {
+					t.Fatalf("want %v, got %+v %v", want, got, err)
+				}
+				if _, err := os.Stat(filepath.Join(root, "a.txt")); !os.IsNotExist(err) {
+					t.Fatal("unexpected publication", err)
+				}
+			}
+			_, err = l.ExecuteScoped(t.Context(), "phone", c.Binding, CommitBody(s.spec, s.id), scope, func(context.Context) (idempotency.State, error) {
+				checkStatus(idempotency.Pending)
+				return outcome, nil
+			})
+			if err != nil && !errors.Is(err, idempotency.ErrUnproven) {
+				t.Fatal(err)
+			}
+			checkStatus(outcome)
+			r.BlockDevice("phone")
+			if _, err = UploadStatus(t.Context(), l, r, "phone", q); !errors.Is(err, files.AccessDenied) {
+				t.Fatal("revoked receipt", err)
+			}
+		})
+	}
+}
+
+func TestLegacyUploadReceipt(t *testing.T) {
+	_, r := share(t)
+	s, l, c := setup(t, r, "keep_both", "test")
+	scope, err := crypto.Canonical(uploadScope{Destination: s.stage.ReceiptPath(), Size: s.spec.Size, SHA256: s.spec.SHA256, Collision: s.spec.Collision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = l.ExecuteScoped(t.Context(), "phone", c.Binding, CommitBody(s.spec, s.id), scope, func(context.Context) (idempotency.State, error) {
+		return idempotency.Succeeded, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, found, err := ReplayCommit(t.Context(), l, r, "phone", c)
+	if err != nil || !found || record.State != idempotency.Succeeded {
+		t.Fatal("legacy commit retry", record, found, err)
+	}
+	got, err := UploadStatus(t.Context(), l, r, "phone", StatusQuery{c.Binding.IdempotencyKey, c.Binding.PayloadDigest, c.Binding.TTLSeconds})
+	if err != nil || got != (CommitStatus{State: idempotency.Uncertain}) {
+		t.Fatal(got, err)
+	}
+}
+
 func TestResumablePrivateUploadKeepBoth(t *testing.T) {
 	root, r := share(t)
 	put(t, filepath.Join(root, "a.txt"), "old")

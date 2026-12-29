@@ -37,6 +37,7 @@ type request struct {
 	Digest        string                     `json:"digest"`
 	Target        string                     `json:"target"`
 	IDs           []string                   `json:"ids"`
+	ReviewRefs    map[string]string          `json:"reviewRefs"`
 	Path          string                     `json:"path"`
 	Permissions   files.Permissions          `json:"permissions"`
 	WAN           *admin.WANUpdate           `json:"wan"`
@@ -109,7 +110,7 @@ func (c *Controller) handle(r request) (any, error) {
 	case "restoreTrash":
 		return nil, c.RestoreTrash(r.Target)
 	case "recycleTrash":
-		return c.RecycleTrash(r.IDs)
+		return c.RecycleTrash(r.IDs, r.ReviewRefs)
 	case "pruneTrash":
 		return c.PruneTrash()
 	case "devices":

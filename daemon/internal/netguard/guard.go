@@ -95,12 +95,12 @@ func denied(reason string) Connection {
 
 func (g *Guard) stopLocked(c Connection) {
 	g.generation++
+	g.permit = nil
+	g.state = c
 	if g.stop != nil {
 		g.stop()
 		g.stop = nil
 	}
-	g.permit = nil
-	g.state = c
 }
 
 // Changed is also the callback for VPN and selected ICE pair changes.

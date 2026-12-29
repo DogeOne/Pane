@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"os"
+	"strings"
 
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/crypto"
@@ -153,7 +156,15 @@ func (s *Server) reviewTrash(ctx context.Context, device string, prune bool) ([]
 		if device != "" && (check != nil || !s.registry.CanBrowseTrash(device, files.Path(tag.ShareID, tag.RelativePath))) {
 			continue
 		}
-		item := admin.AdminTrashItem{TrashTag: tag, FullPath: full, Exists: check == nil, VersionMatches: check == nil && tag.Version == current}
+		item := admin.AdminTrashItem{TrashTag: tag, FullPath: full, Exists: check == nil, VersionMatches: check == nil && tag.Version == current.FileVersion}
+		if device == "" && (check == nil || errors.Is(check, os.ErrNotExist)) {
+			item.CurrentSize = current.Size
+			item.CurrentMtimeUnixNano = current.MtimeUnixNano
+			item.ReviewRef, err = trashReviewRef(tag, current)
+			if err != nil {
+				return nil, pruned, err
+			}
+		}
 		var wire any = item
 		if device != "" {
 			wire = tag
@@ -178,8 +189,50 @@ func (s *Server) reviewTrash(ctx context.Context, device string, prune bool) ([]
 	return items, pruned, nil
 }
 
-func (s *Server) recycleTrash(ctx context.Context, ids []string) (admin.RecycleResult, error) {
+// Keep the reviewed values in the reference so confirmation never substitutes
+// a newer stat. The identity must still be the tagged one. A zero snapshot
+// represents a verified missing item and only permits pruning its tag.
+func trashReviewRef(tag store.TrashTag, snapshot files.TrashSnapshot) (string, error) {
+	digest, err := crypto.Digest(struct {
+		Tag     store.TrashTag
+		Current files.TrashSnapshot
+	}{tag, snapshot})
+	if err != nil {
+		return "", err
+	}
+	b := binary.BigEndian.AppendUint64(nil, uint64(snapshot.Size))
+	b = binary.BigEndian.AppendUint64(b, uint64(snapshot.MtimeUnixNano))
+	b = binary.BigEndian.AppendUint64(b, uint64(snapshot.ChangeTime))
+	return base64.RawURLEncoding.EncodeToString(b) + "." + digest, nil
+}
+
+var errReviewStale = errors.New("review_stale")
+
+func reviewedSnapshot(tag store.TrashTag, ref string) (files.TrashSnapshot, error) {
+	var snapshot files.TrashSnapshot
+	values, _, ok := strings.Cut(ref, ".")
+	b, err := base64.RawURLEncoding.DecodeString(values)
+	if !ok || err != nil || len(b) != 24 {
+		return snapshot, errReviewStale
+	}
+	snapshot.ChangeTime = int64(binary.BigEndian.Uint64(b[16:]))
+	if snapshot.ChangeTime != 0 {
+		snapshot.FileVersion = tag.Version
+		snapshot.Size = int64(binary.BigEndian.Uint64(b))
+		snapshot.MtimeUnixNano = int64(binary.BigEndian.Uint64(b[8:]))
+	}
+	if want, err := trashReviewRef(tag, snapshot); err != nil || ref != want {
+		return snapshot, errReviewStale
+	}
+	return snapshot, nil
+}
+
+func (s *Server) recycleTrash(ctx context.Context, req admin.RecycleRequest) (admin.RecycleResult, error) {
+	ids := req.IDs
 	var result admin.RecycleResult
+	if len(ids) == 0 {
+		return result, crypto.ErrWire
+	}
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		if id == "" || seen[id] {
@@ -191,7 +244,10 @@ func (s *Server) recycleTrash(ctx context.Context, ids []string) (admin.RecycleR
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
-		missing, err := s.recycleOne(ctx, id)
+		missing, err := s.recycleOne(ctx, id, req.ReviewRefs[id])
+		if errors.Is(err, errReviewStale) || errors.Is(err, files.VersionMismatch) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
+			result.Code = errReviewStale.Error()
+		}
 		switch {
 		case err != nil:
 			result.Failed = append(result.Failed, id)
@@ -204,7 +260,7 @@ func (s *Server) recycleTrash(ctx context.Context, ids []string) (admin.RecycleR
 	return result, nil
 }
 
-func (s *Server) recycleOne(ctx context.Context, id string) (bool, error) {
+func (s *Server) recycleOne(ctx context.Context, id, ref string) (bool, error) {
 	s.policy.RLock()
 	defer s.policy.RUnlock()
 	s.trash.Lock()
@@ -217,22 +273,33 @@ func (s *Server) recycleOne(ctx context.Context, id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, live, err := files.InspectTrash(share.Path, share.Root, tag.RelativePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return true, s.db.DeleteTrash(id)
-	}
+	reviewed, err := reviewedSnapshot(tag, ref)
 	if err != nil {
 		return false, err
 	}
-	// Local review includes edits to the original. A replacement at the same
-	// name needs its own tag before the PC can act on it.
-	if live.VolumeSerial != tag.Version.VolumeSerial || live.FileID != tag.Version.FileID {
-		return false, files.VersionMismatch
+	_, current, check := files.InspectTrash(share.Path, share.Root, tag.RelativePath)
+	if reviewed.ChangeTime == 0 {
+		if !errors.Is(check, os.ErrNotExist) {
+			return false, errReviewStale
+		}
+		return true, s.db.DeleteTrash(id)
+	}
+	// Detect disappearance or a new hard link before the delete-capable
+	// open. The final guard independently checks the original review.
+	if check != nil || current != reviewed {
+		return false, errReviewStale
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	if err = recycle.MoveReviewedToWindowsBin(s.registry, files.Path(share.ID, tag.RelativePath), share.Root, live); err != nil {
+	move := s.recycleItem
+	if move == nil {
+		move = func(target *files.RecycleTarget) error {
+			_, err := recycle.Perform(target, nil)
+			return err
+		}
+	}
+	if err = s.registry.WithReviewedTrash(files.Path(share.ID, tag.RelativePath), share.Root, reviewed, move); err != nil {
 		return false, err
 	}
 	return false, s.db.DeleteTrash(id)

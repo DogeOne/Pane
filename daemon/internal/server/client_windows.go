@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/media"
+	"pane/daemon/internal/netguard"
 	"pane/daemon/internal/transfer"
 	"pane/daemon/internal/transport/mtls"
 )
@@ -53,6 +55,22 @@ func (s *Server) sessionClient(ctx, life context.Context, device string) *client
 		if _, err := s.db.Peer(device); err != nil {
 			return nil
 		}
+		// LAN admission validates each request. Keep the socket covered in
+		// between streams too, while playback and transfers can remain live.
+		// WAN already retains its own permit in admitWAN.
+		var stopLAN func()
+		if path, ok := ctx.Value(pathKey{}).(netguard.Connection); ok && path.State == netguard.LAN {
+			conn, _ := mtls.Link(ctx)
+			addr := conn.LocalAddr().(*net.TCPAddr).AddrPort().Addr()
+			valid, revoke := context.WithCancel(life)
+			unsubscribe, err := s.network.Subscribe(netguard.AddressFamily(addr), revoke)
+			if err != nil {
+				revoke()
+				return nil
+			}
+			context.AfterFunc(valid, func() { _ = conn.Close() })
+			stopLAN = func() { unsubscribe(); revoke() }
+		}
 		c = &client{server: s, device: device, media: s.engine.Connect(life, device, media.Client{}),
 			outputs:   make(map[string]*delivery),
 			downloads: make(map[string]*download), uploads: make(map[string]*upload)}
@@ -62,6 +80,9 @@ func (s *Server) sessionClient(ctx, life context.Context, device string) *client
 			s.mu.Lock()
 			c.closing = true
 			s.mu.Unlock()
+			if stopLAN != nil {
+				stopLAN()
+			}
 			c.media.Close()
 			close(stop)
 			<-drained

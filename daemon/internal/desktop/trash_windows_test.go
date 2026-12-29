@@ -53,7 +53,7 @@ func TestTrashBridgeAndController(t *testing.T) {
 	}
 	_, err = c.handle(request{Method: "restoreTrash", Target: tags[0].ID})
 	check(t, err)
-	req, ok := parseRequest(`{"key":"k","id":9,"method":"recycleTrash","ids":["`+tags[1].ID+`"]}`, "k")
+	req, ok := parseRequest(`{"key":"k","id":9,"method":"recycleTrash","ids":["`+tags[1].ID+`"],"reviewRefs":{"`+tags[1].ID+`":"`+items[1].ReviewRef+`"}}`, "k")
 	if !ok {
 		t.Fatal("cannot send confirmed IDs")
 	}

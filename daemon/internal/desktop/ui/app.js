@@ -97,7 +97,9 @@
     restoreTrash:['还原','Restore'], restored:['已还原，手机可重新浏览此项目。','Restored. Phones can browse this item again.'],
     pruneTrash:['清理失效标签','Prune missing'], pruned:['已清理失效标签','Missing tags pruned'],
     recycleOne:['移入系统回收站','Move to Recycle Bin'], recycleAll:['全部移入系统回收站','Move all to Recycle Bin'],
-    reviewDetail:['将移入原文件的当前版本及文件夹内的所有内容。原文件已不存在时只清理标签，无法安全移动时保留标签。','Windows will move the current version and all folder contents to the Recycle Bin. Missing items lose their tags. Items that cannot be moved safely keep theirs.'],
+    reviewStale:['文件或标签已更改。请刷新并重新复核后再试。','The file or tag changed. Refresh and review it again before retrying.'],
+    modifiedAt:['修改时间','Modified'],
+    reviewDetail:['将移入已复核的文件版本及文件夹内的所有内容。标记为不存在的项目只清理标签，已变更的项目需要重新复核。','Windows will move the reviewed version and all folder contents to the Recycle Bin. Items marked missing lose their tags. Changed items need a new review.'],
     reviewCount:['待复核项目','Items to review'], modifiedCount:['已修改','Modified'], recycled:['已移入系统回收站','Moved to Recycle Bin'],
     failed:['未能移动，已保留标签','Could not move, tags kept'], working:['正在处理…','Working…'],
     overlap:['目录重叠时，重叠部分按最严格的权限执行。','Overlapping folders use the strictest permissions.'],
@@ -563,17 +565,20 @@
     const summary = target + (changed ? ' · ' + t('modifiedCount') + ' ' + changed : '');
     if (!await confirmAction(bulk ? 'recycleAll' : 'recycleOne', summary, 'reviewDetail')) return;
     notice('working');
-    // Freeze the confirmed IDs and keep each bridge message under 64 KiB.
-    let moved = 0, missing = 0, failed = 0;
+    // Keep each batch of confirmed IDs and review references under 64 KiB.
+    let moved = 0, missing = 0, failed = 0, stale = false;
     for (let i = 0; i < items.length; i += 256) {
-      const ids = items.slice(i, i + 256).map(item => item.id);
-      const result = await call('recycleTrash', {ids});
+      const batch = items.slice(i, i + 256);
+      const ids = batch.map(item => item.id);
+      const reviewRefs = Object.fromEntries(batch.map(item => [item.id, item.reviewRef]));
+      const result = await call('recycleTrash', {ids, reviewRefs});
+      stale ||= result.code === 'review_stale';
       moved += result.recycled.length;
       missing += result.missing.length;
       failed += result.failed.length;
     }
     notice('recycled', ' ' + moved + ' · ' + t('pruned') + ' ' + missing +
-      (failed ? ' · ' + t('failed') + ' ' + failed : ''));
+      (failed ? ' · ' + t('failed') + ' ' + failed : '') + (stale ? ' · ' + t('reviewStale') : ''));
   }
   $('recycleAll').onclick = event => {
     if (event.isTrusted && trash?.length) trashAction(() => recycleItems(trash, true));
@@ -593,8 +598,12 @@
       title.append(node('bdi', item.name), node('span', t(state), 'badge ' + badge));
       const path = node('code', item.shareId + ' / ' + item.relativePath);
       path.title = item.fullPath;
-      const type = item.isDirectory ? t('directory') : t('file') + ' · ' + BigInt(item.fileVersion.size).toLocaleString(lang) + ' ' + t('bytes');
+      const type = item.isDirectory ? t('directory') : t('file') + ' · ' + BigInt(item.exists ? item.currentSize : item.fileVersion.size).toLocaleString(lang) + ' ' + t('bytes');
       info.append(title, path, node('p', type + ' · ' + t('taggedAt') + ' ' + new Date(item.taggedAt).toLocaleString(lang)));
+      if (item.exists) {
+        const modified = new Date(Number(BigInt(item.currentMtimeUnixNano) / 1000000n));
+        info.append(node('p', t('modifiedAt') + ' ' + modified.toLocaleString(lang)));
+      }
       const actions = node('div', null, 'row'), restore = node('button', t('restoreTrash'));
       restore.onclick = () => trashAction(async () => {
         await call('restoreTrash', {target:item.id});

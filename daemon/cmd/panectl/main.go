@@ -41,7 +41,7 @@ Use --stun= to clear all STUN servers. The same options are available under wan.
 panectl [--data-dir DIR] share list | remove SHARE
 panectl [--data-dir DIR] share add SHARE PATH [--browse --search --stat --preview --download --upload --organize --recycle]
 panectl [--data-dir DIR] share update SHARE [--browse --search --stat --preview --download --upload --organize --recycle]
-panectl [--data-dir DIR] trash list | restore ID | recycle ID | prune
+panectl [--data-dir DIR] trash list | restore ID | recycle ID [ID ...] | prune
 --recycle allows phone tags. Only trash recycle ID moves an item to the Windows Recycle Bin.
 Only named permissions are enabled. Pairing requires confirmation after comparing the six digits.`
 
@@ -120,8 +120,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			cmd = "trash/" + args[1]
 		case len(args) == 3 && args[1] == "restore" && args[2] != "":
 			cmd, body = "trash/restore", admin.ID{ID: args[2]}
-		case len(args) == 3 && args[1] == "recycle" && args[2] != "":
-			cmd, body = "trash/recycle-os", admin.RecycleRequest{IDs: []string{args[2]}}
+		case len(args) >= 3 && args[1] == "recycle":
+			cmd = "trash/confirm"
 		default:
 			return errors.New(usage)
 		}
@@ -173,6 +173,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return err
 	}
 	defer c.Close()
+	if cmd == "trash/confirm" {
+		return recycleTrash(ctx, c, args[2:], out)
+	}
 	if cmd == "update" {
 		return update(ctx, c, args[1], out)
 	}
@@ -196,6 +199,55 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	_, err = fmt.Fprintln(out, string(result))
 	return err
+}
+
+func recycleTrash(ctx context.Context, c *admin.Client, ids []string, out io.Writer) error {
+	var items []admin.AdminTrashItem
+	if err := c.Call(ctx, "trash/list", nil, &items); err != nil {
+		return err
+	}
+	refs := make(map[string]string, len(items))
+	for _, item := range items {
+		refs[item.ID] = item.ReviewRef
+	}
+	seen := make(map[string]bool)
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			return errors.New(usage)
+		}
+		seen[id] = true
+	}
+	var result admin.RecycleResult
+	// Use the same snapshot for all batches, including after partial failures.
+	for len(ids) > 0 {
+		batch := ids[:min(256, len(ids))]
+		req := admin.RecycleRequest{IDs: batch, ReviewRefs: make(map[string]string)}
+		for _, id := range batch {
+			req.ReviewRefs[id] = refs[id]
+		}
+		var r admin.RecycleResult
+		if err := c.Call(ctx, "trash/confirm", req, &r); err != nil {
+			return err
+		}
+		result.Recycled = append(result.Recycled, r.Recycled...)
+		result.Failed = append(result.Failed, r.Failed...)
+		result.Missing = append(result.Missing, r.Missing...)
+		if r.Code != "" {
+			result.Code = r.Code
+		}
+		ids = ids[len(batch):]
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	if _, err = fmt.Fprintln(out, string(data)); err != nil {
+		return err
+	}
+	if len(result.Failed) > 0 {
+		return fmt.Errorf("%d trash item(s) failed. Refresh and review the list before retrying.", len(result.Failed))
+	}
+	return nil
 }
 
 func update(ctx context.Context, c *admin.Client, action string, out io.Writer) error {

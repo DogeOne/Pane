@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -41,6 +43,90 @@ func (x *fixture) denyRemovedShare(t *testing.T, path string, req any) {
 	// Recreating the same name, path and permissions is a new host grant.
 	must(t, x.a.Call(t.Context(), "share/add", x.share, nil))
 	x.p.post("/v1/"+path, "control", req, &files.Rejection{}, 403, nil)
+}
+
+func TestUploadStatusReadOnly(t *testing.T) {
+	x := setupPhone(t, false)
+	const route = "files/upload/status"
+	data := []byte("receipt")
+	commit := beginUpload(t, x.p, data)
+	uploadBytes(t, x.p, commit.UploadID, 0, data)
+	q := transfer.StatusQuery{IdempotencyKey: commit.Binding.IdempotencyKey, PayloadDigest: commit.Binding.PayloadDigest, TTLSeconds: 3600}
+	status := func() transfer.CommitStatus {
+		t.Helper()
+		var got transfer.CommitStatus
+		x.p.raw("POST", route, q, &got, 200)
+		return got
+	}
+	x.p.raw("GET", route, nil, nil, 405)
+	x.p.raw("POST", route, map[string]any{"idempotencyKey": q.IdempotencyKey, "payloadDigest": q.PayloadDigest, "ttlSeconds": 3600, "deviceId": "phone"}, nil, 400)
+	bad := q
+	bad.TTLSeconds = 0
+	x.p.raw("POST", route, bad, nil, 400)
+	bad = q
+	bad.PayloadDigest = "bad"
+	x.p.raw("POST", route, bad, nil, 400)
+	if got := status(); got != (transfer.CommitStatus{State: "unknown"}) {
+		t.Fatal(got)
+	}
+	if _, err := x.s.ledger.Lookup(t.Context(), "phone", commit.Binding.Lookup()); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("status reserved key", err)
+	}
+	if _, err := os.Stat(filepath.Join(x.share.Path, "staged.bin")); !os.IsNotExist(err) {
+		t.Fatal("status published a file", err)
+	}
+
+	// Discard the response and lose the connection (and upload session).
+	x.p.post("/v1/files/upload/commit", "control", commit, nil, 200, nil)
+	x.reconnect(t, true)
+	got := status()
+	if got.State != idempotency.Succeeded || got.RelativePath != "staged.bin" || got.FileID != x.p.statFile("staged.bin").Version.FileID {
+		t.Fatal(got)
+	}
+	if retry := status(); retry != got {
+		t.Fatal(retry)
+	}
+	if _, err := os.Stat(filepath.Join(x.share.Path, "staged (1).bin")); !os.IsNotExist(err) {
+		t.Fatal("status duplicated the upload", err)
+	}
+	bad = q
+	bad.PayloadDigest = crypto.SHA256(nil)
+	var failure map[string]string
+	x.p.raw("POST", route, bad, &failure, 409)
+	if len(failure) != 1 || failure["code"] != "idempotency_conflict" {
+		t.Fatal(failure)
+	}
+
+	// A genuine second upload collides. The receipt must retain its actual
+	// published name even across a restart and a later rename on the PC.
+	second := beginUpload(t, x.p, data)
+	uploadBytes(t, x.p, second.UploadID, 0, data)
+	x.p.call("files/upload/commit", second, nil)
+	q.IdempotencyKey = second.Binding.IdempotencyKey
+	q.PayloadDigest = second.Binding.PayloadDigest
+	x.reconnect(t, true)
+	other := status()
+	if other.RelativePath != "staged (1).bin" || other.FileID == got.FileID || other.State != idempotency.Succeeded {
+		t.Fatal(other)
+	}
+	must(t, os.Rename(filepath.Join(x.share.Path, other.RelativePath), filepath.Join(x.share.Path, "moved")))
+	if got := status(); got != other {
+		t.Fatal("status followed a new path", got)
+	}
+	key, err := crypto.NewIdentity()
+	must(t, err)
+	pin, secret := pairPhone(t, x.s, x.a, "tablet", key, "")
+	clear(secret)
+	tablet := connect(t, x.s.businessListener, key, pin)
+	var hidden transfer.CommitStatus
+	tablet.raw("POST", route, q, &hidden, 200)
+	if hidden != (transfer.CommitStatus{State: "unknown"}) {
+		t.Fatal(hidden)
+	}
+	must(t, x.a.Call(t.Context(), "share/remove", admin.ID{ID: x.share.ID}, nil))
+	x.p.raw("POST", route, q, &files.Rejection{}, 403)
+	must(t, x.a.Call(t.Context(), "share/add", x.share, nil))
+	x.p.raw("POST", route, q, &files.Rejection{}, 403)
 }
 
 func TestUploadReceiptAcrossReconnectAndRestart(t *testing.T) {

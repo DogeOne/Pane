@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"pane/daemon/internal/discovery"
 	"pane/daemon/internal/netguard"
 	"pane/daemon/internal/p2p"
@@ -102,7 +103,7 @@ func (w *rendezvousWorker) run(ctx context.Context) {
 	var peers sync.WaitGroup
 	defer peers.Wait()
 	defer w.stop()
-	stop, err := netguard.WatchWindows(func() { trigger(w.changed) })
+	stop, err := w.server.network.Subscribe(windows.AF_UNSPEC, func() { trigger(w.changed) })
 	if err == nil {
 		defer stop()
 	}

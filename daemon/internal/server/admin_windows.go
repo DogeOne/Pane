@@ -148,6 +148,12 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 				result = shares
 			}
 		}
+	case "/trash":
+		if r.URL.RawQuery != "" {
+			err = admin.ErrAdmin
+		} else {
+			result, _, err = s.reviewTrash(r.Context(), "", false)
+		}
 	case "/trash/list", "/trash/prune":
 		if _, err = admin.Read[struct{}](r); err == nil {
 			var pruned int
@@ -161,10 +167,10 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		if req, err = admin.Read[admin.ID](r); err == nil {
 			err = s.restoreTrash("", req.ID)
 		}
-	case "/trash/recycle-os":
+	case "/trash/confirm", "/trash/recycle-os":
 		var req admin.RecycleRequest
 		if req, err = admin.Read[admin.RecycleRequest](r); err == nil {
-			result, err = s.recycleTrash(r.Context(), req.IDs)
+			result, err = s.recycleTrash(r.Context(), req)
 		}
 	case "/share/add":
 		var req admin.Share
