@@ -66,6 +66,52 @@ func TestAdaptiveFilmstripPlan(t *testing.T) {
 	}
 }
 
+func TestFilmstripTinySpans(t *testing.T) {
+	const duration = 12_000
+	for span := int64(1); span <= 120; span++ {
+		key := previewKey{hasWindow: true, startMs: duration - span, endMs: 300_000}
+		for _, count := range []int{0, 4, 8, 40, 120} {
+			key.count = count
+			plan, err := planFilmstrip(previewMeta{duration: duration}, key)
+			if int64(count) > span {
+				if !errors.Is(err, ErrMedia) {
+					t.Fatalf("span %d, explicit count %d: got %v, want ErrMedia", span, count, err)
+				}
+				continue
+			}
+			must(t, err)
+			want := count
+			if want == 0 {
+				want = min(8, int(span))
+			}
+			if len(plan.times) != want || plan.times[0] != key.startMs {
+				t.Fatalf("span %d, count %d: got %v", span, count, plan.times)
+			}
+			for i, ms := range plan.times {
+				if ms >= duration || i > 0 && ms <= plan.times[i-1] {
+					t.Fatalf("span %d, count %d: invalid timeline %v", span, count, plan.times)
+				}
+			}
+		}
+	}
+}
+
+func TestFilmstripMaxGeometryNoise(t *testing.T) {
+	b := newBench(t, func(t *testing.T, root string) string {
+		tool(t, "ffmpeg", "-nostdin", "-f", "lavfi", "-i", "nullsrc=s=240x480:r=1:d=1,geq=lum='if(gt(random(1),0.5),235,16)':cb=128:cr=128",
+			"-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", filepath.Join(root, "noisy.mp4"))
+		return "noisy.mp4"
+	}, Config{})
+	strip, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src, FrameCount: 120, FrameWidth: 240})
+	must(t, err)
+	raw := decode(t, strip.Data)
+	if len(raw) > maxPayload || strip.FrameWidth != 240 || strip.FrameHeight != 480 || len(strip.TimestampsMs) != 120 {
+		t.Fatalf("unexpected %dx%d cells, %d frames, %d bytes", strip.FrameWidth, strip.FrameHeight, len(strip.TimestampsMs), len(raw))
+	}
+	checkJPEG(t, strip, 2400, 5760)
+	t.Logf("maximum geometry JPEG: %d bytes", len(raw))
+}
+
 func TestFilmstripWire(t *testing.T) {
 	src := Source{FileID: "grant", Version: files.FileVersion{FileID: "file"}}
 	base, err := json.Marshal(src)

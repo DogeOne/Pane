@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image/jpeg"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -168,12 +169,28 @@ type previewMeta struct {
 	transport     bool
 }
 
+var matroskaClock = regexp.MustCompile(`^(\d{2,}):([0-5]\d):([0-5]\d(?:\.\d{1,9})?)$`)
+
+// Matroska DURATION tags are end timestamps, including any leading
+// offset. Ignore malformed tags and retain the container fallback.
+func matroskaDurationMs(tag string, offset int64) int64 {
+	parts := matroskaClock.FindStringSubmatch(tag)
+	if parts == nil {
+		return 0
+	}
+	end, err := time.ParseDuration(parts[1] + "h" + parts[2] + "m" + parts[3] + "s")
+	if err != nil {
+		return 0
+	}
+	return max(0, end.Round(time.Millisecond).Milliseconds()-offset)
+}
+
 // Probe the container, not the filename. No packet scan or playback slot is
 // needed. Use display geometry (including rotation) for the sprite cells.
 func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error) {
 	var data []byte
 	args := []string{"-threads", "1", "-show_entries",
-		"format=format_name,duration,start_time:format_tags=major_brand:stream=index,codec_type,width,height,duration,sample_aspect_ratio:stream_disposition=attached_pic:stream_side_data=rotation", "-of", "json"}
+		"format=format_name,duration,start_time:format_tags=major_brand:stream=index,codec_type,width,height,duration,sample_aspect_ratio:stream_tags=DURATION:stream_disposition=attached_pic:stream_side_data=rotation", "-of", "json"}
 	if err := e.run(ctx, "ffprobe", f.args(previewFormats, args, nil), collect(&data, 1<<20)); err != nil {
 		return previewMeta{}, err
 	}
@@ -197,6 +214,8 @@ func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error
 	}
 	format := probe.Format
 	meta := previewMeta{transport: format.Name == "mpegts"}
+	matroska := strings.Contains(format.Name, "matroska")
+	var offset int64
 	switch format.Name {
 	case "jpeg_pipe", "png_pipe", "webp_pipe", "webp_anim", "bmp_pipe", "gif", "gif_pipe":
 	default:
@@ -205,8 +224,9 @@ func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error
 		default:
 			meta.duration, _ = millis(format.Duration)
 			start, _ := millis(format.Start)
-			if strings.Contains(format.Name, "matroska") && start > 0 && meta.duration > start {
-				meta.duration -= start
+			if matroska && start > 0 && meta.duration > start {
+				offset = start
+				meta.duration -= offset
 			}
 			if meta.duration <= 0 {
 				return previewMeta{}, ErrMedia
@@ -219,6 +239,9 @@ func (e *Engine) previewInfo(ctx context.Context, f *feeder) (previewMeta, error
 		}
 		meta.stream = stream.ID()
 		meta.videoDuration, _ = millis(stream.Duration)
+		if matroska && meta.videoDuration <= 0 {
+			meta.videoDuration = matroskaDurationMs(stream.Tags.Duration, offset)
+		}
 		meta.aspect = float64(stream.Width) / float64(stream.Height)
 		if sar := rate(strings.Replace(stream.SAR, ":", "/", 1)); sar > 0 && !math.IsInf(sar, 0) {
 			meta.aspect *= sar

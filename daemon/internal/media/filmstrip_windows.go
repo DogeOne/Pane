@@ -67,8 +67,12 @@ func planFilmstrip(meta previewMeta, key previewKey) (filmstripPlan, error) {
 	}
 	span := end - key.startMs
 	count, width := key.count, key.width
+	// One distinct millisecond per tile is required after clipping to EOF.
+	// Only an automatic count can be reduced to fit.
 	if count == 0 {
-		count = autoFrameCount(span, key.hasWindow)
+		count = int(min(int64(autoFrameCount(span, key.hasWindow)), span))
+	} else if int64(count) > span {
+		return filmstripPlan{}, ErrMedia
 	}
 	if width == 0 {
 		width = 160
@@ -122,17 +126,19 @@ func (e *Engine) filmstrip(ctx context.Context, f *feeder, meta previewMeta, key
 	// demuxer seeks, grouping adjacent tiles per process.
 	rawVideo := []string{"-fps_mode", "passthrough", "-threads", "1", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"}
 	if plan.span <= 15_000 {
-		filter := fmt.Sprintf("fps=%d/%d:start_time=0:round=up,%s", count*1000, plan.span, scale)
 		before := []string{"-nostdin", "-threads", "1", "-filter_threads", "1"}
 		seek, preroll := meta.tileSeek(times[0])
 		if seek > 0 {
-			before = append(before, "-ss", seconds(seek))
+			// Keep frames from the preceding keyframe, including the one
+			// already on screen at time zero. The fps filter samples them
+			// in presentation order, unlike the single-frame seeks below.
+			before = append(before, "-ss", seconds(seek), "-noaccurate_seek")
 		}
-		if preroll > 0 {
-			offset := seconds(preroll)
-			filter = "trim=start=" + offset + ",setpts=PTS-" + offset + "/TB," + filter
-		}
-		before = append(before, "-t", seconds(preroll+plan.span))
+		// Round a frame's onset up to its first visible millisecond, then
+		// sample from zero. Bound the decode on the shifted timeline so the
+		// keyframe preroll does not consume the requested span.
+		filter := fmt.Sprintf("settb=AVTB,setpts=(ceil(PTS/1000)-%d)*1000,trim=end=%s,fps=%d/%d:start_time=0:round=up,%s",
+			preroll, seconds(plan.span), count*1000, plan.span, scale)
 		after := []string{"-map", "0:" + meta.stream, "-frames:v", strconv.Itoa(count), "-vf", filter}
 		args := f.args(previewFormats, before, append(after, rawVideo...))
 		if err := e.run(ctx, "ffmpeg", args, readTiles(0, count)); err != nil {
@@ -176,11 +182,21 @@ func (e *Engine) filmstrip(ctx context.Context, f *feeder, meta previewMeta, key
 	if count > 40 {
 		quality = 75
 	}
-	if ctx.Err() != nil || jpeg.Encode(&buf, sheet, &jpeg.Options{Quality: quality}) != nil || buf.Len() > maxPayload {
-		return Preview{}, ErrMedia
+	// Keep the requested geometry even for high-entropy portrait sheets.
+	for _, q := range [...]int{quality, 55, 35, 20} {
+		if ctx.Err() != nil {
+			return Preview{}, ErrMedia
+		}
+		buf.Reset()
+		if err := jpeg.Encode(&buf, sheet, &jpeg.Options{Quality: q}); err != nil || ctx.Err() != nil {
+			return Preview{}, ErrMedia
+		}
+		if buf.Len() <= maxPayload {
+			return Preview{FrameWidth: width, FrameHeight: height, Cols: cols, Rows: rows, DurationMs: plan.duration,
+				TimestampsMs: times, Data: crypto.Encode(buf.Bytes())}, nil
+		}
 	}
-	return Preview{FrameWidth: width, FrameHeight: height, Cols: cols, Rows: rows, DurationMs: plan.duration,
-		TimestampsMs: times, Data: crypto.Encode(buf.Bytes())}, nil
+	return Preview{}, ErrMedia
 }
 
 // MPEG-TS lacks a keyframe index. A seek may land beyond the last

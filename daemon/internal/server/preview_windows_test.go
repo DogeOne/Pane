@@ -310,6 +310,66 @@ func TestMediaPreviewHTTP(t *testing.T) {
 	}
 }
 
+func TestFilmstripHTTPShortWindows(t *testing.T) {
+	x := setupPhone(t, false)
+	// At 1 fps the frame at 3 s stays black until the cut at 4 s. At
+	// 24 fps only the very last frame (11.958... s) is white.
+	makeVideo := func(name string, fps, cutFrame int) media.Source {
+		t.Helper()
+		filter := fmt.Sprintf("nullsrc=s=160x90:r=%d:d=12,geq=lum='if(lt(N,%d),16,235)':cb=128:cr=128", fps, cutFrame)
+		cmd := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", filter,
+			"-c:v", "libx264", "-preset", "ultrafast", "-g", "24", filepath.Join(x.share.Path, name))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+		return x.p.statFile(name)
+	}
+	slow := makeVideo("slow.mp4", 1, 4)
+	fast := makeVideo("fast.mp4", 24, 287)
+	for _, tc := range []struct {
+		src               media.Source
+		start, end, cutMs int64
+		wantCount         int
+	}{
+		{slow, 3100, 3900, 4000, 8},
+		{slow, 3999, 4007, 4000, 8},
+		{slow, 11500, 300000, 4000, 8},
+		{fast, 11990, 300000, 11959, 8},
+		{fast, 11950, 300000, 11959, 8},
+		// The third sample is at 11958 ms, just before the last frame,
+		// even though the unrounded sampling grid would give 11958.75.
+		{fast, 11950, 11985, 11959, 8},
+		{fast, 11999, 300000, 11959, 1},
+		{fast, 0, 1, 11959, 1},
+	} {
+		var strip media.Preview
+		req := media.FilmstripRequest{Source: tc.src, StartMs: &tc.start, EndMs: &tc.end}
+		x.p.raw("POST", "media/filmstrip", req, &strip, 200)
+		if strip.DurationMs != 12000 || len(strip.TimestampsMs) != tc.wantCount {
+			t.Fatalf("start %d: duration %d, times %v", tc.start, strip.DurationMs, strip.TimestampsMs)
+		}
+		raw, err := crypto.Decode(strip.Data)
+		must(t, err)
+		sheet, err := jpeg.Decode(bytes.NewReader(raw))
+		must(t, err)
+		span := min(tc.end, strip.DurationMs) - tc.start
+		for i, ms := range strip.TimestampsMs {
+			if ms != tc.start+span*int64(i)/int64(tc.wantCount) || i > 0 && ms <= strip.TimestampsMs[i-1] {
+				t.Fatalf("start %d: incorrect timestamps %v", tc.start, strip.TimestampsMs)
+			}
+			c := sheet.At(i*strip.FrameWidth+strip.FrameWidth/2, strip.FrameHeight/2)
+			gray := color.GrayModel.Convert(c).(color.Gray).Y
+			if ms < tc.cutMs && gray > 10 || ms >= tc.cutMs && gray < 245 {
+				t.Errorf("tile at %d ms has gray %d, expected black before %d ms and white thereafter", ms, gray, tc.cutMs)
+			}
+		}
+	}
+	for _, window := range [][2]int64{{0, 100}, {11950, 300000}} {
+		req := media.FilmstripRequest{Source: fast, StartMs: &window[0], EndMs: &window[1], FrameCount: 120}
+		x.p.raw("POST", "media/filmstrip", req, nil, 422)
+	}
+}
+
 func TestFilmstripHTTPVideoTail(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

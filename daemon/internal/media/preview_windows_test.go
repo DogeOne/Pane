@@ -151,19 +151,58 @@ func TestPreviewFramePositions(t *testing.T) {
 	}
 }
 
+func TestMatroskaDurationTag(t *testing.T) {
+	for _, tc := range []struct {
+		tag          string
+		offset, want int64
+	}{
+		{"00:00:03", 0, 3000},
+		{"00:00:33.000000000", 30000, 3000},
+		{"25:02:03.1235", 0, 90123124},
+		{"00:00:03", 4000, 0},
+		{"00:60:00", 0, 0},
+		{"00:00:60", 0, 0},
+		{"00:00:03.", 0, 0},
+		{"00:00:03.5s", 0, 0},
+		{"999999999999:01:00", 0, 0},
+		{"N/A", 0, 0},
+	} {
+		if got := matroskaDurationMs(tc.tag, tc.offset); got != tc.want {
+			t.Errorf("duration tag %q at offset %d: got %d, want %d", tc.tag, tc.offset, got, tc.want)
+		}
+	}
+}
+
 func TestFilmstripMissingStreamDuration(t *testing.T) {
-	// Matroska may only supply a container duration. Exercise the dense
-	// decoder's clean EOF when the video ends before the audio does.
-	b := newBench(t, func(t *testing.T, root string) string {
-		tool(t, "ffmpeg", "-nostdin", "-f", "lavfi", "-i", "color=white:s=160x90:r=30:d=3",
-			"-f", "lavfi", "-i", "anullsrc=r=48000:d=4", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le", filepath.Join(root, "tail.mkv"))
-		return "tail.mkv"
-	}, Config{})
-	strip, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src})
-	must(t, err)
-	im := checkJPEG(t, strip, 640, 90)
-	if len(strip.TimestampsMs) != 4 || color.GrayModel.Convert(im.At(560, 45)).(color.Gray).Y < 245 {
-		t.Fatal("missing final video frame on audio tail")
+	// Matroska tags include the leading timestamp offset. The audio-only
+	// tail must never be included in the filmstrip timeline.
+	for _, offset := range []string{"0", "30"} {
+		t.Run("offset"+offset, func(t *testing.T) {
+			b := newBench(t, func(t *testing.T, root string) string {
+				tool(t, "ffmpeg", "-nostdin", "-f", "lavfi", "-i", "color=white:s=160x90:r=30:d=3",
+					"-f", "lavfi", "-i", "anullsrc=r=48000:d=4", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le",
+					"-output_ts_offset", offset, filepath.Join(root, "tail.mkv"))
+				return "tail.mkv"
+			}, Config{})
+			strip, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src})
+			must(t, err)
+			im := checkJPEG(t, strip, 640, 90)
+			if strip.DurationMs != 3000 || len(strip.TimestampsMs) != 4 || strip.TimestampsMs[3] != 2250 ||
+				color.GrayModel.Convert(im.At(560, 45)).(color.Gray).Y < 245 {
+				t.Errorf("unexpected video tail: duration %d, times %v", strip.DurationMs, strip.TimestampsMs)
+			}
+			start, end := int64(2000), int64(5000)
+			window, err := b.Filmstrip(t.Context(), FilmstripRequest{Source: b.src, StartMs: &start, EndMs: &end})
+			must(t, err)
+			if window.DurationMs != 3000 || len(window.TimestampsMs) != 8 {
+				t.Fatalf("wrong clipped duration %d, times %v", window.DurationMs, window.TimestampsMs)
+			}
+			for i, ms := range window.TimestampsMs {
+				if ms != start+int64(i)*125 || ms >= 3000 {
+					t.Fatalf("incorrect window %v", window.TimestampsMs)
+				}
+			}
+		})
 	}
 }
 
