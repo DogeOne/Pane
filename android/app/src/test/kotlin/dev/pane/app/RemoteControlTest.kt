@@ -207,6 +207,50 @@ class RemoteControlTest {
         sender.cancelAndJoin()
     }
 
+    @Test fun backToBackUrgentEventsDuringMoveCoalescingNeverTriggerAnEarlyKeepalive() {
+        val main = shadowOf(Looper.getMainLooper())
+        val down = RemoteInput.Button("left", "down")
+        val move = RemoteInput.Move(VideoPoint(.5f, .5f))
+        val text = RemoteInput.Text("hello")
+        val enter = RemoteInput.Key(13)
+        for ((leaseMs, held) in listOf(0 to false, 4000 to false, 4000 to true)) {
+            val mode = "leaseMs=$leaseMs held=$held"
+            val queue = RemoteInputBatcher(android.os.SystemClock::elapsedRealtimeNanos)
+            val batches = mutableListOf<List<RemoteInput>>()
+            // Queue resumptions on the paused main looper so both urgent offers
+            // happen before the receiver resumes from the 12 ms move wait.
+            val sender = CoroutineScope(Dispatchers.Main).launch {
+                queue.sendBatches(leaseMs) { batches.add(it) }
+            }
+            try {
+                main.idle()
+                if (held) {
+                    queue.offer(down)
+                    main.idle()
+                    assertEquals(mode, listOf(listOf(down)), batches)
+                    batches.clear()
+                    main.idleFor(Duration.ofMillis(1000))
+                }
+                queue.offer(move)
+                main.idle()
+                assertTrue(mode, batches.isEmpty())
+                queue.offer(text)
+                queue.offer(enter)
+                main.idle()
+                val expected = mutableListOf(listOf(move, text, enter))
+                assertEquals(mode, expected, batches)
+                main.idleFor(Duration.ofMillis(1999))
+                assertEquals(mode, expected, batches)
+                main.idleFor(Duration.ofMillis(1))
+                if (held) expected.add(emptyList())
+                assertEquals(mode, expected, batches)
+            } finally {
+                sender.cancel()
+                main.idle()
+            }
+        }
+    }
+
     @Test fun optionalFieldsAreAbsentAndTextLimitsUseUtf16() {
         RemoteInput.Button("left", "down").json().exactly("kind", "button", "action")
         RemoteInput.Button("middle", "dblclick", VideoPoint(0f, 1f)).json().exactly("kind", "button", "action", "x", "y")

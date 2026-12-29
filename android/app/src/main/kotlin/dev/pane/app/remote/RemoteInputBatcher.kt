@@ -76,7 +76,7 @@ sealed class RemoteInput(private val kind: String) {
 }
 
 /** Main-thread queue. A single sender preserves down/move/up order even when an HTTP call stalls. */
-internal class RemoteInputBatcher {
+internal class RemoteInputBatcher(private val nanoTime: () -> Long = System::nanoTime) {
     private val pending = ArrayDeque<RemoteInput>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
@@ -120,22 +120,24 @@ internal class RemoteInputBatcher {
         var sentAt = 0L
         try {
             while (true) {
-                if (pending.isEmpty()) {
+                while (pending.isEmpty()) {
                     if (held?.any == true) {
-                        val wait = interval - (System.nanoTime() - sentAt) / 1_000_000
-                        withTimeoutOrNull(wait) { wake.receive() }
+                        val wait = interval - (nanoTime() - sentAt) / 1_000_000
+                        // A stale wake never renews the lease or resets its deadline.
                         // A release queued at the timeout boundary takes priority.
-                        if (pending.isEmpty()) {
-                            sentAt = System.nanoTime()
+                        if (withTimeoutOrNull(wait) { wake.receive() } == null && pending.isEmpty()) {
+                            sentAt = nanoTime()
                             send(emptyList())
                             continue
                         }
                     } else wake.receive()
-                    sentAt = System.nanoTime()
+                    if (pending.isNotEmpty()) sentAt = nanoTime()
                 }
                 wake.tryReceive()
-                val remaining = 12L - (System.nanoTime() - sentAt) / 1_000_000
+                val remaining = 12L - (nanoTime() - sentAt) / 1_000_000
                 if (remaining > 0 && pending.none { it.urgent }) withTimeoutOrNull(remaining) { wake.receive() }
+                // Back-to-back urgent offers can both resume the wait and leave a buffered wake.
+                wake.tryReceive()
                 // T43 accepts x/y on moves and buttons only. Keep a positioned wheel's
                 // absolute move and wheel together even at the 64-event boundary.
                 val batch = buildList {
@@ -148,7 +150,8 @@ internal class RemoteInputBatcher {
                         add(pending.removeFirst())
                     }
                 }
-                sentAt = System.nanoTime()
+                if (batch.isEmpty()) continue
+                sentAt = nanoTime()
                 send(batch)
                 if (held != null) batch.forEach(held::track)
             }
