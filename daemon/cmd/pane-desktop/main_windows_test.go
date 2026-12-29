@@ -23,7 +23,7 @@ func TestCLI(t *testing.T) {
 			t.Fatal(tc.arg, code)
 		}
 		if tc.arg == "--help" {
-			if !strings.Contains(out.String(), "-start-minimized") || !strings.Contains(out.String(), "-version") {
+			if !strings.Contains(out.String(), "-minimized") || !strings.Contains(out.String(), "-start-minimized") || !strings.Contains(out.String(), "-version") {
 				t.Fatal("missing help")
 			}
 		} else if out.String() != tc.want {
@@ -31,6 +31,24 @@ func TestCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestMinimized(t *testing.T) {
+	for _, args := range [][]string{nil, {"--minimized"}, {"--start-minimized"}} {
+		var out bytes.Buffer
+		var started bool
+		code := run(t.Context(), args, &out, &out, func(_ context.Context, cfg desktop.Config) error {
+			started = true
+			if cfg.StartMinimized != (args != nil) {
+				t.Fatalf("unexpected initial window state for %v", args)
+			}
+			return nil
+		})
+		if !started || code != 0 || out.Len() != 0 {
+			t.Fatalf("unexpected launch for %v", args)
+		}
+	}
+}
+
 func TestConfig(t *testing.T) {
 	for _, args := range [][]string{nil, {"--data-dir", "custom", "--pair-addr", "127.0.0.1:2", "--mtls-addr", "127.0.0.1:1", "--disable-mdns", "--ffmpeg-dir", "bin", "--start-minimized"}} {
 		var out bytes.Buffer

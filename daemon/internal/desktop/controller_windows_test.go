@@ -33,7 +33,7 @@ func check(t *testing.T, err error) {
 	}
 }
 func loopback(dir string) Config {
-	return Config{DataDir: dir, PairAddr: "127.0.0.1:0", MTLSAddr: "127.0.0.1:0", DisableMDNS: true}
+	return Config{DataDir: dir, PairAddr: "127.0.0.1:0", MTLSAddr: "127.0.0.1:0", DisableMDNS: true, openRunKey: new(fakeRunKey).open}
 }
 func launch(t *testing.T, dir string) *Controller {
 	t.Helper()

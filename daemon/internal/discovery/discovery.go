@@ -3,17 +3,15 @@
 package discovery
 
 import (
-	"errors"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	dns "golang.org/x/net/dns/dnsmessage"
-	"golang.org/x/net/ipv4"
-	"golang.org/x/net/ipv6"
 	"pane/daemon/internal/crypto"
 )
 
@@ -31,10 +29,19 @@ type Transport interface {
 }
 
 type Advertiser struct {
-	stop func() error
+	stop   func() error
+	active atomic.Bool
 }
 
-func (a *Advertiser) Close() error { return a.stop() }
+// Active reports whether discovery currently has a working socket. A Windows
+// advertiser can be waiting for a network at sign-in or after disconnect.
+func (a *Advertiser) Active() bool { return a != nil && a.active.Load() }
+
+func (a *Advertiser) Close() error {
+	err := a.stop()
+	a.active.Store(false)
+	return err
+}
 
 func (s ServiceInfo) records(ips []netip.Addr, ttl uint32) (dns.Message, error) {
 	if !crypto.ValidID(s.HostID) || !crypto.ValidDigest(s.Fingerprint) || s.PairPort == 0 || s.MTLSPort == 0 {
@@ -114,8 +121,11 @@ func StartOn(t Transport, group net.Addr, ips []netip.Addr, info ServiceInfo) (*
 	quit := make(chan struct{})
 	sent := make(chan struct{})
 	queries := make(chan struct{}, 1)
+	a := &Advertiser{}
+	a.active.Store(true)
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		defer a.active.Store(false)
 		b := make([]byte, 9000)
 		for {
 			n, _, err := t.ReadFrom(b)
@@ -146,86 +156,19 @@ func StartOn(t Transport, group net.Addr, ips []netip.Addr, info ServiceInfo) (*
 					continue
 				}
 			}
-			_, _ = t.WriteTo(hello, group)
+			if _, err := t.WriteTo(hello, group); err != nil {
+				a.active.Store(false)
+			}
 			next = time.Now().Add(250 * time.Millisecond)
 		}
 	})
 	// The goodbye is the final write. Close unblocks the reader.
-	return &Advertiser{stop: sync.OnceValue(func() error {
+	a.stop = sync.OnceValue(func() error {
 		close(quit)
 		<-sent
 		err := t.Close()
 		wg.Wait()
 		return err
-	})}, nil
-}
-
-// Start binds a socket per address family on each eligible interface. Never
-// publish an address from another NIC or an unbound service address.
-func Start(info ServiceInfo, pair, mtls netip.Addr) (*Advertiser, error) {
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-	var active []*Advertiser
-	for _, iface := range interfaces {
-		if iface.Flags&(net.FlagUp|net.FlagMulticast|net.FlagLoopback) != net.FlagUp|net.FlagMulticast {
-			continue
-		}
-		addrs, _ := iface.Addrs()
-		var ips []netip.Addr
-		for _, addr := range addrs {
-			prefix, err := netip.ParsePrefix(addr.String())
-			ip := prefix.Addr().Unmap()
-			if err != nil || !ip.IsPrivate() && !ip.IsLinkLocalUnicast() {
-				continue
-			}
-			if (!pair.IsUnspecified() && pair.Unmap() != ip) || (!mtls.IsUnspecified() && mtls.Unmap() != ip) {
-				continue
-			}
-			if ip.Is6() && (pair.Is4() || mtls.Is4()) {
-				continue
-			}
-			ips = append(ips, ip)
-			if len(ips) == 8 {
-				break
-			}
-		}
-		if len(ips) == 0 {
-			continue
-		}
-		for _, network := range []string{"udp4", "udp6"} {
-			group := &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
-			if network == "udp6" {
-				group.IP = net.ParseIP("ff02::fb")
-				group.Zone = iface.Name
-			}
-			c, err := net.ListenMulticastUDP(network, &iface, group)
-			if err != nil {
-				continue
-			}
-			if network == "udp4" {
-				err = ipv4.NewPacketConn(c).SetMulticastTTL(255)
-			} else {
-				err = ipv6.NewPacketConn(c).SetMulticastHopLimit(255)
-			}
-			if err != nil {
-				c.Close()
-				continue
-			}
-			if a, err := StartOn(c, group, ips, info); err == nil {
-				active = append(active, a)
-			}
-		}
-	}
-	if len(active) == 0 {
-		return nil, errors.New("mDNS unavailable")
-	}
-	return &Advertiser{stop: sync.OnceValue(func() error {
-		var err error
-		for _, a := range active {
-			err = errors.Join(err, a.Close())
-		}
-		return err
-	})}, nil
+	})
+	return a, nil
 }

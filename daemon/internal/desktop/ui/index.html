@@ -83,6 +83,12 @@
       </dl>
     </article>
   </div>
+  <article class="general">
+    <h2 data-t="general"></h2>
+    <label class="row setting-toggle"><span data-t="autostart"></span><input type="checkbox" role="switch" id="autostart" aria-describedby="autostartHelp" disabled></label>
+    <p id="autostartHelp" data-t="autostartHelp"></p>
+    <p id="autostartError" role="alert" data-t="autostartFailed" hidden></p>
+  </article>
   <div class="fingerprint row"><span data-t="pin"></span><code id="pin">—</code><button class="link" id="copyPin" data-t="full"></button></div>
 </section>
 <section id="pair" hidden>
@@ -118,9 +124,9 @@
 </section>
 <section id="wan" hidden>
   <article>
-    <label class="row wan-toggle"><span data-t="wanEnable"></span><input type="checkbox" role="switch" id="wanEnabled" disabled></label>
+    <label class="row setting-toggle"><span data-t="wanEnable"></span><input type="checkbox" role="switch" id="wanEnabled" disabled></label>
     <p data-t="wanSecurity"></p>
-    <label class="row wan-toggle"><span data-t="wanMesh"></span><input type="checkbox" role="switch" id="wanOverlay" disabled></label>
+    <label class="row setting-toggle"><span data-t="wanMesh"></span><input type="checkbox" role="switch" id="wanOverlay" disabled></label>
     <form class="row inputs" id="wanForm">
       <label><span data-t="wanCustom"></span><input id="wanEndpoint" class="mono" maxlength="259" placeholder="home.example.com:44771" spellcheck="false" autocomplete="off" disabled></label>
       <button class="primary" id="wanSave" data-t="save" disabled></button>

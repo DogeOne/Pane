@@ -106,16 +106,19 @@ dd { font-weight:550; margin:0; text-align:right; font-size:13px; white-space:pr
 .fingerprint { justify-content:center; gap:12px; padding-top:14px; flex-wrap:wrap }
 #wan { display:grid; grid-template-columns:minmax(0,1fr); gap:15px }
 #wan p:not(:empty) { margin-top:8px }
-.wan-toggle { justify-content:space-between; color:var(--ink); font-size:14px; font-weight:600; cursor:pointer }
-.wan-toggle + p { max-width:90% }
-.wan-toggle ~ .wan-toggle { border-top:1px solid var(--line); margin-top:16px; padding-top:16px }
-.wan-toggle input[type=checkbox] { flex:none; appearance:none; padding:3px; width:38px; height:22px; border:0; border-radius:16px; background:var(--muted); cursor:pointer }
-.wan-toggle input::before { content:""; display:block; width:16px; height:16px; background:white; border-radius:50% }
-.wan-toggle input:checked { background:#00806b }
-.wan-toggle input:checked::before { transform:translateX(16px) }
-.wan-toggle:has(:disabled) { opacity:.6; cursor:default }
+.general { margin-top:15px }
+.general h2 { margin-bottom:12px }
+.general p { margin-top:5px }
+.setting-toggle { justify-content:space-between; color:var(--ink); font-size:14px; font-weight:600; cursor:pointer }
+.setting-toggle + p { max-width:90% }
+.setting-toggle ~ .setting-toggle { border-top:1px solid var(--line); margin-top:16px; padding-top:16px }
+.setting-toggle input[type=checkbox] { flex:none; appearance:none; padding:3px; width:38px; height:22px; border:0; border-radius:16px; background:var(--muted); cursor:pointer }
+.setting-toggle input::before { content:""; display:block; width:16px; height:16px; background:white; border-radius:50% }
+.setting-toggle input:checked { background:#00806b }
+.setting-toggle input:checked::before { transform:translateX(16px) }
+.setting-toggle:has(:disabled) { opacity:.6; cursor:default }
 #wanForm { margin-top:18px }
-#wanError { color:var(--red) }
+#wanError,#autostartError { color:var(--red) }
 #wanEndpoints { display:flex; flex-wrap:wrap; gap:8px; margin:13px 0 6px }
 #wanEndpoints .row { padding:5px 7px 5px 12px; border-radius:10px; background:var(--bg); min-width:0 }
 #wanEndpoints small { font-weight:600; color:var(--teal) }

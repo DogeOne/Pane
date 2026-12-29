@@ -27,6 +27,10 @@
   });
 
   const labels = {
+    general:['常规设置','General'],
+    autostart:['随 Windows 登录静默托盘自启','Start minimized in tray on Windows sign-in'],
+    autostartHelp:['默认关闭；开启后开机直接后台常驻托盘，不弹出主窗口','Off by default; runs quietly in the tray without opening a window'],
+    autostartFailed:['无法访问 Windows 启动设置。','Could not access Windows startup settings.'],
     wan:['外网直连','Remote Access'],
     wanEnable:['开启外网直连 (仅已配对设备 mTLS)','Enable remote direct access (paired devices only)'],
     wanSecurity:['配对仍需连接同一局域网。关闭后会立即断开所有外网连接。','Pairing still requires the same LAN. Turning this off disconnects all remote devices immediately.'],
@@ -146,6 +150,7 @@
   }
 
   let tab = 'home', status, connected, shares, devices, trash;
+  let autostartBusy = false;
   let trashBusy = false;
   let state = {state:'idle'}, invite, polling = false, refreshing = false, refreshAgain = false;
   function navigate(next) {
@@ -177,6 +182,11 @@
     $('live').classList.toggle('off', !connected);
     if (!status) return;
     const s = status;
+    if (!autostartBusy) {
+      $('autostart').checked = s.autostart;
+      $('autostart').disabled = !connected || !s.autostartAvailable;
+      $('autostartError').hidden = s.autostartAvailable;
+    }
     set('address', s.lanHint || t('noLAN'));
     $('hint').placeholder = s.lanHint || '192.168.1.10:44772';
     $('copyAddress').disabled = !s.lanHint;
@@ -204,6 +214,21 @@
   $('copyAddress').onclick = () => copy(status?.lanHint);
   $('copyPin').onclick = () => copy(status?.hostKeyFingerprint);
   $('copyInvite').onclick = () => copy(invite?.inviteUri);
+
+  $('autostart').onchange = async event => {
+    const toggle = event.target;
+    if (!status || toggle.disabled) return;
+    autostartBusy = toggle.disabled = true;
+    try {
+      const enabled = await call('setAutostart', {enabled:toggle.checked});
+      status.autostart = enabled;
+    } catch (err) {
+      notice(err);
+    } finally {
+      autostartBusy = false;
+      renderStatus();
+    }
+  };
 
   let wan, wanBusy = false, endpointEdited = false;
   const endpoint = $('wanEndpoint');

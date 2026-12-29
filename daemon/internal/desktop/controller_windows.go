@@ -29,6 +29,7 @@ import (
 
 type Config struct {
 	orcaRunner                             agent.Runner
+	openRunKey                             openRunKey
 	DataDir, MTLSAddr, PairAddr, FFmpegDir string
 	DisableMDNS, StartMinimized            bool
 }
@@ -60,6 +61,7 @@ var (
 
 type Controller struct {
 	agents                 *agent.Manager
+	autostart              autostart
 	host                   *server.Server
 	client                 *admin.Client
 	ctx                    context.Context
@@ -114,6 +116,9 @@ func Start(cfg Config) (*Controller, error) {
 		return nil, err
 	}
 	exe, _ := os.Executable()
+	if cfg.openRunKey == nil {
+		cfg.openRunKey = currentUserRunKey
+	}
 	dir, found := mediaDir(cfg.FFmpegDir, exe)
 	host, err := server.Start(server.Config{
 		OrcaRunner: cfg.orcaRunner,
@@ -130,8 +135,9 @@ func Start(cfg Config) (*Controller, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Controller{
-		agents: host.Agents(),
-		host:   host, client: client, ctx: ctx, cancel: cancel,
+		agents:    host.Agents(),
+		autostart: autostart{exe: exe, open: cfg.openRunKey},
+		host:      host, client: client, ctx: ctx, cancel: cancel,
 		pairAddr: cfg.PairAddr, businessAddr: cfg.MTLSAddr, ffmpeg: found,
 		state: PairState{State: "idle"}, compare: make(chan struct{}, 1),
 	}
@@ -215,6 +221,8 @@ type Status struct {
 	SunshineRunning     bool                 `json:"sunshineRunning"`
 	ActiveConnections   int                  `json:"activeConnections"`
 	MDNS                bool                 `json:"mdns"`
+	Autostart           bool                 `json:"autostart"`
+	AutostartAvailable  bool                 `json:"autostartAvailable"`
 	PowerLeases         int                  `json:"powerLeases"`
 	Lifecycle           lifecycle.Diagnostic `json:"lifecycle"`
 	Netguard            string               `json:"netguard"`
@@ -248,7 +256,17 @@ func (c *Controller) Status() (Status, error) {
 	s.BusinessAddress = suggest(c.businessAddr, s.MTLSPort, s.LAN)
 	s.FFmpeg, s.NVENC = c.ffmpeg, c.encoder.Load()
 	s.ActiveConnections = c.host.ActiveConnections()
+	enabled, err := c.autostart.Enabled()
+	s.Autostart, s.AutostartAvailable = enabled, err == nil
 	return s, nil
+}
+
+func (c *Controller) SetAutostart(enabled bool) (bool, error) {
+	value, err := c.autostart.SetEnabled(enabled)
+	if err != nil {
+		return false, errors.New("autostartFailed")
+	}
+	return value, nil
 }
 
 func suggest(bind string, port uint16, lan []string) string {
