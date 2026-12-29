@@ -381,6 +381,11 @@ func TestNativeWebView(t *testing.T) {
        find('#shareCount').textContent !== '1' || find('#deviceCount').textContent !== '0') return;
    if (find('#checkUpdate').textContent !== '检查更新' || find('#installUpdate').textContent !== '下载并安装更新') return;
    const remote = find('#remoteEnabled'), input = find('#remoteInput'), clip = find('#remoteClipboard');
+   const audio = find('#remoteAudio');
+   if (audio.disabled || audio.checked || find('[data-t="remoteAudio"]').textContent !== '允许共享系统音频（默认关闭）') return;
+   audio.click();
+   while (audio.disabled) await pause();
+   if (!audio.checked || remote.checked) return;
    if (remote.disabled || remote.checked || !input.checked || !clip.checked || !find('#remoteSession').hidden ||
        find('[data-t="remoteEnabled"]').textContent !== '允许远程控制本机桌面' ||
        find('#remoteStop').textContent !== '停止远程控制') return;
@@ -400,7 +405,11 @@ func TestNativeWebView(t *testing.T) {
    find('.langs button[lang="en"]').click();
    if (find('#checkUpdate').textContent !== 'Check for updates' || find('#installUpdate').textContent !== 'Download & Install') return;
    if (find('[data-t="remoteEnabled"]').textContent !== 'Allow remote desktop control' ||
+       !audio.checked || find('[data-t="remoteAudio"]').textContent !== 'Share system audio (off by default)' ||
        find('#remoteStop').textContent !== 'Stop remote control') return;
+   audio.click();
+   while (audio.disabled) await pause();
+   if (audio.checked || !remote.checked) return;
    find('#remoteStop').click();
    while (find('#remoteStop').disabled) await pause();
    if (!remote.checked) return;

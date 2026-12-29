@@ -165,6 +165,7 @@ func Start(c Config) (*Server, error) {
 			Monitors: remotedesktop.EnumerateMonitors,
 			Operable: func() bool { return lifecycle.Probe().DesktopOperable },
 			Screen:   s.capture,
+			Audio:    remotedesktop.WASAPIAudioCapturer{Engine: s.engine},
 			Input:    remotedesktop.WindowsInput{}, Clipboard: remotedesktop.WindowsClipboard{},
 		}
 	}

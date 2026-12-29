@@ -68,10 +68,8 @@ func (r *Registry) ResolveSearchHit(ctx context.Context, device string, q Resolv
 		return "", VersionMismatch
 	}
 	// An overlapping share must not expose a tagged directory through an alias.
-	for id, other := range v.shares {
-		if within(o.path, other.root.path) && trash.Hidden(id, other.relative(o.path)) {
-			return "", AccessDenied
-		}
+	if v.hidden(trash, o.path) {
+		return "", AccessDenied
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

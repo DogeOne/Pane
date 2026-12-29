@@ -61,17 +61,25 @@ func (e *Engine) ToolVersion(ctx context.Context, program string) error {
 }
 
 // RunFFmpeg shares playback's suspended job launch and cancellation handling.
-func (e *Engine) RunFFmpeg(ctx context.Context, args []string, consume func(io.Reader) error) error {
-	return e.run(ctx, "ffmpeg", args, consume)
+// Optional stdin must be finite or an *os.File so Wait cannot hang copying
+// from a live source after the job is terminated.
+func (e *Engine) RunFFmpeg(ctx context.Context, args []string, consume func(io.Reader) error, stdin ...io.Reader) error {
+	return e.run(ctx, "ffmpeg", args, consume, stdin...)
 }
 
 // Never return stderr, the authenticated input URL or a local path to a peer.
 // All callbacks must stop on ctx cancellation, including under backpressure.
-func (e *Engine) run(ctx context.Context, program string, args []string, consume output) error {
+func (e *Engine) run(ctx context.Context, program string, args []string, consume output, stdin ...io.Reader) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	cmd := exec.Command(e.executable(program), args...)
+	if len(stdin) > 1 {
+		return ErrTool
+	}
+	if len(stdin) == 1 {
+		cmd.Stdin = stdin[0]
+	}
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(key) {

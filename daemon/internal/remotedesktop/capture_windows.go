@@ -92,6 +92,12 @@ func (c *WindowsCapture) remember(key captureKey, opt candidate) {
 
 type ffmpegRun func(context.Context, []string, func(io.Reader) error) error
 
+func videoRunner(engine *media.Engine) ffmpegRun {
+	return func(ctx context.Context, args []string, consume func(io.Reader) error) error {
+		return engine.RunFFmpeg(ctx, args, consume)
+	}
+}
+
 func listed(ctx context.Context, run ffmpegRun, option string) []string {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
@@ -194,7 +200,7 @@ func (c *WindowsCapture) Capture(ctx context.Context, s CaptureSpec, emit func(s
 	if err != nil {
 		return media.ErrTool
 	}
-	run := c.Engine.RunFFmpeg
+	run := videoRunner(c.Engine)
 	encoders := listed(ctx, run, "-encoders")
 	var filters []string
 	if s.Monitor.hasDXGI {
@@ -255,7 +261,7 @@ func (c *WindowsCapture) captureWith(ctx context.Context, s CaptureSpec, tool st
 // ProbeRemoteEncoders exercises the exact baseline encoder options without
 // accessing the interactive desktop. A listing alone cannot verify a driver.
 func ProbeRemoteEncoders(ctx context.Context, engine *media.Engine) []string {
-	run := engine.RunFFmpeg
+	run := videoRunner(engine)
 	encoders := listed(ctx, run, "-encoders")
 	var verified []string
 	for _, enc := range encoderOrder {

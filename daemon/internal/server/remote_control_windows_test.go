@@ -18,6 +18,7 @@ import (
 
 // The paired tests replace every interactive Windows operation at startup.
 type testDesktop struct {
+	audio               testAudio
 	mu                  sync.Mutex
 	text                string
 	noText              atomic.Bool
@@ -89,7 +90,7 @@ func remoteHost(t *testing.T) (*Server, *admin.Client, *testDesktop) {
 			}
 			return []rd.Monitor{{Name: name, Index: 0, Width: 1920, Height: 1080, Primary: true}}
 		},
-		Operable: func() bool { return !f.locked.Load() }, Screen: f, Input: f, Clipboard: f,
+		Operable: func() bool { return !f.locked.Load() }, Screen: f, Audio: &f.audio, Input: f, Clipboard: f,
 	}
 	s, err := Start(Config{DataDir: dir, MTLSAddr: "127.0.0.1:0", PairAddr: "127.0.0.1:0", AdminAddr: "127.0.0.1:0", DisableMDNS: true, desktop: desktop})
 	must(t, err)

@@ -55,6 +55,7 @@ type RemoteControlUpdate struct {
 	Enabled        *bool `json:"enabled,omitzero"`
 	AllowInput     *bool `json:"allowInput,omitzero"`
 	AllowClipboard *bool `json:"allowClipboard,omitzero"`
+	AllowAudio     *bool `json:"allowAudio,omitempty"`
 }
 
 func (u RemoteControlUpdate) Apply(v *store.RemoteControlSettings) {
@@ -66,6 +67,9 @@ func (u RemoteControlUpdate) Apply(v *store.RemoteControlSettings) {
 	}
 	if u.AllowClipboard != nil {
 		v.AllowClipboard = *u.AllowClipboard
+	}
+	if u.AllowAudio != nil {
+		v.AllowAudio = *u.AllowAudio
 	}
 }
 

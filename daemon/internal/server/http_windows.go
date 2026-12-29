@@ -63,8 +63,8 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case "files/resolve", "files/upload/status", "playback/progress", "trash/tag", "trash/list", "trash/restore":
-		case "remote-desktop/session", "remote-desktop/stop", "remote-desktop/stream", "remote-desktop/input", "remote-desktop/clipboard":
-		case "media/probe", "media/thumbnail", "media/filmstrip", "media/subtitle", "media/stop", "media/hls-playlist":
+		case "remote-desktop/session", "remote-desktop/stop", "remote-desktop/stream", "remote-desktop/audio", "remote-desktop/input", "remote-desktop/clipboard":
+		case "media/probe", "media/thumbnail", "media/filmstrip", "media/subtitle", "media/sidecars", "media/sidecar-vtt", "media/stop", "media/hls-playlist":
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -80,7 +80,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	case op == "files/upload/status": // read-only control request
 	case strings.HasPrefix(op, "files/download/") || strings.HasPrefix(op, "files/upload/") || op == "files/organize":
 		slots = c.server.bulk
-	case op == "media/thumbnail" || op == "media/subtitle":
+	case op == "media/thumbnail" || op == "media/subtitle" || op == "media/sidecars" || op == "media/sidecar-vtt":
 		slots = c.server.thumb
 	case op == "media/filmstrip":
 		slots = c.server.filmstrip
@@ -264,6 +264,8 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		var info media.Info
 		info, err = c.media.Inspect(ctx, src)
 		result = map[string]any{"container": info.Container, "durationMs": info.DurationMs, "bitrate": info.Bitrate, "tracks": info.ProbeTracks()}
+	case "media/sidecars", "media/sidecar-vtt":
+		result, err = c.sidecar(ctx, op, raw)
 	case "media/subtitle":
 		req, e := crypto.DecodeWire[subtitleRequest](raw)
 		if e != nil || !crypto.ValidID(req.FileID) || !crypto.ValidID(req.Version.FileID) || !crypto.ValidID(req.TrackID) {
@@ -310,6 +312,10 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	// the denial itself while the 403 is being written.
 	if output != nil && !errors.Is(err, files.VersionMismatch) {
 		if a := c.beginWrite(output); a != nil {
+			if op == "media/sidecars" || op == "media/sidecar-vtt" {
+				send(w, http.StatusConflict, files.Reject(files.VersionMismatch))
+				return
+			}
 			if op == "media/thumbnail" || op == "media/filmstrip" || op == "media/subtitle" {
 				failure(w, "", files.VersionMismatch)
 				return
@@ -322,6 +328,10 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	if err != nil {
+		if (op == "media/sidecars" || op == "media/sidecar-vtt") && errors.Is(err, files.VersionMismatch) {
+			send(w, http.StatusConflict, files.Reject(err))
+			return
+		}
 		if op == "files/resolve" && (errors.Is(err, files.VersionMismatch) || errors.Is(err, files.FileIDExpired)) {
 			status := http.StatusConflict
 			if errors.Is(err, files.FileIDExpired) {
@@ -336,6 +346,14 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		failure(w, m.RequestID, err)
+		return
+	}
+	if op == "media/sidecar-vtt" {
+		w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if _, err := w.Write(result.([]byte)); err == nil {
+			_ = controller.Flush()
+		}
 		return
 	}
 	if result == nil {
