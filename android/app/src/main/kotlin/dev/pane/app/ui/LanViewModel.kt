@@ -28,6 +28,7 @@ import dev.pane.app.netguard.networkAvailability
 import dev.pane.app.netguard.selectPhysicalWanNetwork
 import dev.pane.app.player.*
 import dev.pane.app.protocol.Channels
+import dev.pane.app.protocol.PendingPairing
 import dev.pane.app.protocol.RENDEZVOUS_EPOCH_SECONDS
 import dev.pane.app.protocol.Rendezvous
 import dev.pane.app.protocol.SignalBox
@@ -100,6 +101,9 @@ internal class LanViewModel @JvmOverloads constructor(
 
     var state by mutableStateOf(LanState())
         private set
+    var pendingPairing by mutableStateOf<PendingPairing?>(null)
+        private set
+    private var pairingExpiry: Job? = null
     var grant by mutableStateOf(permission.state)
         private set
     var discovered by mutableStateOf(listOf<DiscoveryHint>())
@@ -239,7 +243,7 @@ internal class LanViewModel @JvmOverloads constructor(
         val generation = routeGeneration
         viewModelScope.launch {
             local.await() ?: return@launch
-            if (generation != routeGeneration || !foreground || !autoConnect || suppressAutoConnect ||
+            if (generation != routeGeneration || !foreground || !autoConnect || suppressAutoConnect || pendingPairing != null ||
                 api != null || state.screen !in setOf(Screen.COMPUTERS, Screen.SHARES) || state.busy) return@launch
             val pc = state.computers.firstOrNull { it.id == (state.handoffHost ?: recentId) && !it.revoked } ?: return@launch
             if (state.handoffHost != null) scheduleHandoff(pc)
@@ -348,7 +352,10 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     private suspend fun reload(repository: PaneRepository) {
-        val (rows, settings) = withContext(Dispatchers.IO) { repository.hostsAndCleanRevoked() to repository.settings() }
+        val (rows, settings, pending) = withContext(Dispatchers.IO) {
+            Triple(repository.hostsAndCleanRevoked(), repository.settings(), repository.pendingPairing())
+        }
+        showPending(repository, pending)
         lockDelayMs = settings.autoLockSeconds * 1000L
         saved = rows.filter { it.status == HostStatus.PAIRED }.associate { row ->
             val address = row.lanHint?.let { runCatching { Endpoint.parse(it) }.getOrNull() }
@@ -362,6 +369,29 @@ internal class LanViewModel @JvmOverloads constructor(
         addresses = rows.filter { it.status == HostStatus.PAIRED }.associate { it.hostId to remoteStore.read(it.hostId) }
         state = state.copy(computers = rows.map { Computer(it.hostId, it.displayName, it.status == HostStatus.REVOKED) },
             lastSyncUtc = settings.lastSyncUtc)
+    }
+
+    private fun showPending(repository: PaneRepository, pending: PendingPairing?) {
+        pendingPairing = pending
+        pairingExpiry?.cancel()
+        pairingExpiry = pending?.let {
+            viewModelScope.launch {
+                delay((it.recoveryExpiresAtEpochSec * 1000 - System.currentTimeMillis()).coerceAtLeast(1L))
+                val current = try {
+                    withContext(Dispatchers.IO) { repository.pendingPairing() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    note(UiMessage(R.string.storage_unavailable))
+                    null
+                }
+                if (pendingPairing == it) {
+                    showPending(repository, current)
+                    if (current == null && state.message?.id == R.string.pairing_interrupted)
+                        note(UiMessage(R.string.pairing_recovery_denied))
+                }
+            }
+        }
     }
 
     fun note(message: UiMessage?) { state = state.copy(message = message) }
@@ -393,6 +423,9 @@ internal class LanViewModel @JvmOverloads constructor(
             e is HostKeyChangedException -> disconnect(Connection.UNVERIFIED, UiMessage(R.string.host_key_changed))
             e is ExpiredInvite -> note(UiMessage(R.string.invite_expired))
             e is PairingDeniedException -> note(UiMessage(R.string.pairing_denied))
+            e is PairingRecoveryDenied -> note(UiMessage(R.string.pairing_recovery_denied))
+            state.screen == Screen.PAIR && pendingPairing != null && route != null && !route.isVerified -> pathLost(route)
+            state.screen == Screen.PAIR && pendingPairing != null -> note(UiMessage(R.string.pairing_interrupted))
             e is MediaVersionMismatchException || (e is LanFailure && e.fileIdExpired) ->
                 note(UiMessage(R.string.source_changed))
             e is MutationFailure -> note(UiMessage(if (e.uncertain) R.string.operation_uncertain else R.string.operation_failed))
@@ -620,6 +653,7 @@ internal class LanViewModel @JvmOverloads constructor(
     }
 
     fun pair(text: String, address: String, name: String) = run { repository ->
+        if (pendingPairing != null) return@run
         val invite = try { parseInvite(text) }
             catch (expired: ExpiredInvite) { throw expired }
             catch (_: Exception) { throw IllegalArgumentException() }
@@ -631,30 +665,56 @@ internal class LanViewModel @JvmOverloads constructor(
                 runCatching { Endpoint.parse(it.asString) }.getOrNull()
             } ?: throw IllegalArgumentException()
         }
-        val path = verify(RemoteTarget.lan(peer))
-        var opened: PairingClient? = null
         try {
-            val exchange = withContext(Dispatchers.IO) {
-                PairingClient(repository, path.guard, invite).also { opened = it }
-            }
-            pairing = exchange
-            withContext(Dispatchers.IO) {
+            pairingOnLan(repository, peer, { PairingClient(repository, it.guard, invite) }) { exchange ->
                 exchange.pair(name.trim().ifBlank { app.getString(R.string.default_pc_name) }.take(48)) { code ->
                     app.mainExecutor.execute {
                         if (pairing === exchange) state = state.challenge(code)
                     }
                 }
             }
-            reload(repository)
-            suppressAutoConnect = false
             state = state.paired()
         } catch (e: Exception) {
-            if (Instant.parse(invite["expiresAt"].asString) <= Instant.now()) throw ExpiredInvite()
+            if (e !is CancellationException && pendingPairing == null &&
+                Instant.parse(invite["expiresAt"].asString) <= Instant.now()) throw ExpiredInvite()
             throw e
+        }
+    }
+
+    fun resumePairing() {
+        val pending = pendingPairing ?: return
+        if (state.busy) return
+        pairingScreen()
+        run { repository ->
+            pairingOnLan(repository, Endpoint.parse(pending.lanAuthority),
+                { PairingClient(repository, it.guard, pending) }, PairingClient::recover)
+            state = state.copy(screen = Screen.COMPUTERS, message = UiMessage(R.string.paired))
+        }
+    }
+
+    fun dismissPairing() = run { repository ->
+        val pending = pendingPairing ?: return@run
+        withContext(Dispatchers.IO) { repository.dismissPairing(pending) }
+        reload(repository)
+    }
+
+    private suspend fun pairingOnLan(repository: PaneRepository, peer: Endpoint,
+                                    open: (MonitoredPath) -> PairingClient, perform: (PairingClient) -> Unit) {
+        val path = verify(RemoteTarget.lan(peer))
+        var opened: PairingClient? = null
+        try {
+            val exchange = withContext(Dispatchers.IO) { open(path).also { opened = it } }
+            pairing = exchange
+            withContext(Dispatchers.IO) { perform(exchange) }
+            suppressAutoConnect = false
         } finally {
             if (pairing === opened) pairing = null
             opened?.close()
+            if (monitor === path) monitor = null
             path.close()
+            // A path change or background cancellation may interrupt the response or
+            // ACK after the seal or Room write. Refresh both even on that path.
+            withContext(NonCancellable) { reload(repository) }
         }
     }
 
@@ -1261,7 +1321,7 @@ internal class LanViewModel @JvmOverloads constructor(
             (desktop.monitors.isNotEmpty() && desktop.monitors.none { it.index == monitorIndex })) return
 
         val displayId = desktop.monitors.firstOrNull { it.index == monitorIndex }?.displayId
-        val target = client.remoteTarget(monitorIndex, quality, displayId)
+        val target = client.remoteTarget(monitorIndex, quality, displayId, desktop.holdLeaseSupported)
         authorize(gate, client, target) { token ->
             if (state.remoteDesktop !== desktop || state.remoteDesktopLoading || state.remoteSession !== current) return@authorize
             if (token == null) {
@@ -1281,7 +1341,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 // A PC allows only one live session. Finish the old stop before creating its replacement.
                 if (previous != null) withContext(NonCancellable) { previous.join() }
                 ensureActive()
-                controller.run(monitorIndex, quality, gate, token, displayId, onSession = { session ->
+                controller.run(monitorIndex, quality, gate, token, displayId, desktop.holdLeaseSupported, onSession = { session ->
                     if (remoteController === controller) state = state.copy(
                         remoteSession = session,
                         remoteDesktop = state.remoteDesktop?.copy(allowInput = session.allowInput, allowClipboard = session.allowClipboard)

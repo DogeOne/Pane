@@ -108,7 +108,7 @@ class LanMvpFlowTest {
         val app = RuntimeEnvironment.getApplication()
         val host = DeviceIdentity.generate()
         private val db = Room.inMemoryDatabaseBuilder(app, PaneDatabase::class.java).allowMainThreadQueries().build()
-        val repo = PaneRepository(db, testProtector())
+        val repo = PaneRepository(db, testProtector(), app.getSharedPreferences("pairing", 0))
         val saved = Computer("saved", "Desktop", false)
         val server = MockWebServer()
         val sockets = ConcurrentHashMap<Int, Socket>()
@@ -692,6 +692,38 @@ class LanMvpFlowTest {
             assertEquals(setOf(saved, Computer("pc", "Laptop", false)), vm.state.computers.toSet())
             assertEquals(2, server.requestCount)
         }
+    }
+
+    @Test fun interruptedPairingReturnsOnStartupUntilDismissedWithoutAnotherResponse() = Fixture().use { f ->
+        val qr = invite(f.host)
+        val expected = f.server.confirmPairing(f.host, f.repo.identity, qr)
+        val regular = f.server.dispatcher
+        f.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val response = regular.dispatch(request)
+                if (request.target != "/pair/response") return response
+                return MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.CloseStream(1)).build()
+            }
+        }
+        f.launch()
+        await { f.vm.state.computers.isNotEmpty() }
+        f.vm.pairingScreen()
+        f.vm.pair(Wire.canonical(qr).decodeToString(), "192.168.1.2:44772", "Office")
+        main.idleFor(Duration.ofMillis(400))
+        await { !f.vm.state.busy }
+        assertEquals(R.string.pairing_interrupted, f.vm.state.message?.id)
+        val pending = checkNotNull(f.vm.pendingPairing)
+        assertEquals("Office", pending.displayName)
+        assertEquals(expected.get().first, pending.sas)
+        f.launch()
+        await { f.vm.state.computers.isNotEmpty() }
+        assertEquals(pending, f.vm.pendingPairing)
+        f.vm.dismissPairing()
+        await { !f.vm.state.busy }
+        assertNull(f.vm.pendingPairing)
+        assertNull(f.repo.pendingPairing())
+        assertEquals(listOf(f.saved), f.vm.state.computers)
+        assertEquals(2, f.server.requestCount)
     }
 
     private fun playing(check: Fixture.() -> Unit) {

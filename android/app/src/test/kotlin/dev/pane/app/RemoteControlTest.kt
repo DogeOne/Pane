@@ -207,6 +207,50 @@ class RemoteControlTest {
         sender.cancelAndJoin()
     }
 
+    @Test fun backToBackUrgentEventsDuringMoveCoalescingNeverTriggerAnEarlyKeepalive() {
+        val main = shadowOf(Looper.getMainLooper())
+        val down = RemoteInput.Button("left", "down")
+        val move = RemoteInput.Move(VideoPoint(.5f, .5f))
+        val text = RemoteInput.Text("hello")
+        val enter = RemoteInput.Key(13)
+        for ((leaseMs, held) in listOf(0 to false, 4000 to false, 4000 to true)) {
+            val mode = "leaseMs=$leaseMs held=$held"
+            val queue = RemoteInputBatcher(android.os.SystemClock::elapsedRealtimeNanos)
+            val batches = mutableListOf<List<RemoteInput>>()
+            // Queue resumptions on the paused main looper so both urgent offers
+            // happen before the receiver resumes from the 12 ms move wait.
+            val sender = CoroutineScope(Dispatchers.Main).launch {
+                queue.sendBatches(leaseMs) { batches.add(it) }
+            }
+            try {
+                main.idle()
+                if (held) {
+                    queue.offer(down)
+                    main.idle()
+                    assertEquals(mode, listOf(listOf(down)), batches)
+                    batches.clear()
+                    main.idleFor(Duration.ofMillis(1000))
+                }
+                queue.offer(move)
+                main.idle()
+                assertTrue(mode, batches.isEmpty())
+                queue.offer(text)
+                queue.offer(enter)
+                main.idle()
+                val expected = mutableListOf(listOf(move, text, enter))
+                assertEquals(mode, expected, batches)
+                main.idleFor(Duration.ofMillis(1999))
+                assertEquals(mode, expected, batches)
+                main.idleFor(Duration.ofMillis(1))
+                if (held) expected.add(emptyList())
+                assertEquals(mode, expected, batches)
+            } finally {
+                sender.cancel()
+                main.idle()
+            }
+        }
+    }
+
     @Test fun optionalFieldsAreAbsentAndTextLimitsUseUtf16() {
         RemoteInput.Button("left", "down").json().exactly("kind", "button", "action")
         RemoteInput.Button("middle", "dblclick", VideoPoint(0f, 1f)).json().exactly("kind", "button", "action", "x", "y")
@@ -275,6 +319,7 @@ class RemoteControlTest {
             result(approve)
         }, { 10L }, openPolicy = Policy.STRONG_OR_CREDENTIAL, requireUnlock = false)
         @Volatile var status = DESKTOP
+        @Volatile var leaseMs: Int? = null
         @Volatile var viewOnly = false
         @Volatile var denial: Pair<String, MockResponse>? = null
         lateinit var vm: LanViewModel
@@ -299,9 +344,10 @@ class RemoteControlTest {
                         "" -> response.body(status).build()
                         "/session" -> {
                             val index = request.json().number("monitorIndex")
+                            val lease = leaseMs?.let { ""","holdLeaseMs":$it""" }.orEmpty()
                             response.body("""{"sessionId":"sid-$index","monitorIndex":$index,"sourceWidth":1920,
                                 "sourceHeight":1080,"streamWidth":1280,"streamHeight":720,"fps":30,
-                                "encoder":"libx264","allowInput":${!viewOnly},"allowClipboard":${!viewOnly}}""").build()
+                                "encoder":"libx264","allowInput":${!viewOnly},"allowClipboard":${!viewOnly}$lease}""").build()
                         }
                         "/stream" -> response.body(object : MockResponseBody {
                             private val first = packet(FLAG_KEYFRAME, 1234)
@@ -403,6 +449,85 @@ class RemoteControlTest {
     }
 
     private fun RecordedRequest.json() = Wire.parse(body!!.toByteArray()).asJsonObject
+
+    private fun Fixture.inputs() = requests.filter { it.target == "$REMOTE/input" }.map { it.json() }
+
+    private fun advanceMain(millis: Long) {
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(millis))
+        Thread.sleep(50)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test fun unsupportedAndUnnegotiatedLeasesNeverSendEmptyBatches() {
+        for (supported in listOf(false, true)) Fixture().use { f ->
+            f.status = DESKTOP.replaceFirst("{", """{"holdLeaseSupported":$supported,""")
+            f.connect()
+            f.start()
+            val options = f.requests.single { it.target == "$REMOTE/session" }.json()
+            assertEquals(supported, options.has("holdLeaseMs"))
+            assertEquals(0, f.vm.state.remoteSession!!.holdLeaseMs)
+            f.vm.remoteInput(RemoteInput.Button("left", "down"))
+            await { f.count("/input") == 1 }
+            advanceMain(100)
+            advanceMain(6000)
+            assertEquals(1, f.count("/input"))
+            f.vm.back()
+            await { f.count("/stop") == 1 }
+        }
+    }
+
+    @Test fun negotiatedLeaseRenewsMixedHoldsAndStopsOnReleaseOrExit() = Fixture().use { f ->
+        f.status = DESKTOP.replaceFirst("{", """{"holdLeaseSupported":true,""")
+        f.leaseMs = 4000
+        f.connect()
+        f.start()
+        assertEquals(4000, f.requests.single { it.target == "$REMOTE/session" }.json()["holdLeaseMs"].asInt)
+        assertEquals(4000, f.vm.state.remoteSession!!.holdLeaseMs)
+        f.vm.remoteInput(RemoteInput.Button("left", "down"))
+        await { f.inputs().size == 1 }
+        advanceMain(100)
+        advanceMain(1100)
+        f.vm.remoteInput(RemoteInput.Move(VideoPoint(.6f, .1f)))
+        await { f.inputs().size == 2 }
+        advanceMain(100)
+        advanceMain(1100)
+        assertEquals(2, f.inputs().size)
+        await { f.inputs().size >= 4 }
+        val renewal = Wire.parse("""{"sessionId":"sid-0","events":[],"keepalive":true}""".toByteArray())
+        assertEquals(listOf(renewal, renewal), f.inputs().drop(2))
+        f.vm.remoteInput(RemoteInput.Key(17, action = "down"))
+        f.vm.remoteInput(RemoteInput.Button("left", "up"))
+        f.vm.remoteInput(RemoteInput.Key(67, setOf("ctrl")))
+        await { f.inputs().count { it == renewal } == 3 }
+        f.vm.remoteInput(RemoteInput.Key(17, action = "up"))
+        await { f.inputs().last().getAsJsonArray("events").lastOrNull()?.asJsonObject?.get("action")?.asString == "up" }
+        advanceMain(100)
+        advanceMain(5000)
+        assertEquals(3, f.inputs().count { it == renewal })
+        f.vm.remoteInput(RemoteInput.Key(16, action = "down"))
+        await { f.inputs().count { it == renewal } == 4 }
+        f.vm.back()
+        await { f.count("/stop") == 1 }
+        advanceMain(5000)
+        assertEquals(4, f.inputs().count { it == renewal })
+    }
+
+    @Test fun deniedRenewalDowngradesInputAndCancelsTimer() = Fixture().use { f ->
+        f.status = DESKTOP.replaceFirst("{", """{"holdLeaseSupported":true,""")
+        f.leaseMs = 1000
+        f.connect()
+        f.start()
+        f.vm.remoteInput(RemoteInput.Key(17, action = "down"))
+        await { f.count("/input") == 1 }
+        f.denial = "/input" to MockResponse.Builder().code(403).body("remote_input_disabled").build()
+        await { f.vm.state.remoteSession?.allowInput == false }
+        advanceMain(5000)
+        assertEquals(2, f.count("/input"))
+        assertTrue(f.inputs().last()["keepalive"].asBoolean)
+        assertEquals("from PC 你好", f.clipboard(null))
+        f.vm.back()
+        await { f.count("/stop") == 1 }
+    }
 
     @Test fun legacyStatusDefaultsToUnsupportedAndExtendedStatusDecodesSignedMonitorOrigins() = Fixture().use { f ->
         f.status = """{"sunshineInstalled":true,"sunshineRunning":false,"hostAddress":"192.168.1.2"}"""

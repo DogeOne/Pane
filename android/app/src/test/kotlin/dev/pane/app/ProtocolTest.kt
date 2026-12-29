@@ -120,6 +120,19 @@ class ProtocolTest {
         }
     }
 
+    @Test fun approvalTimeoutUsesRemainingInviteLifetimeWithinBounds() = with(Transcript()) {
+        val issued = now
+        val fiveMinutes = qr.deepCopy().apply { addProperty("expiresAt", issued.plusSeconds(300).toString()) }
+        val live = PairingExchange(fiveMinutes, phone) { now }
+        assertEquals(300_000L, live.approvalTimeoutMs)
+        now = issued.plusSeconds(120)
+        assertEquals(180_000L, live.approvalTimeoutMs)
+        now = issued.plusSeconds(299)
+        assertEquals(15_000L, live.approvalTimeoutMs)
+        now = issued.minusSeconds(60)
+        assertEquals(330_000L, live.approvalTimeoutMs)
+    }
+
     @Test fun boundsInviteAndChallengeLifetime() = with(Transcript()) {
         val limit = now.plusSeconds(330)
         val extended = qr.deepCopy().apply { addProperty("expiresAt", limit.toString()) }

@@ -246,17 +246,19 @@ internal class DirectClient(
     }
 
     fun execute(method: String, path: String, body: JsonElement?, headers: Headers = Headers.EMPTY,
-                query: Map<String, String> = emptyMap(), mediaCall: MediaCall? = null): Reply {
+                query: Map<String, String> = emptyMap(), mediaCall: MediaCall? = null,
+                approvalTimeoutMs: Long? = null): Reply {
         var attempt = 0
         while (true) {
             val socketsBefore = socketCreationCount.get()
             var currentExchange: Exchange? = null
             try {
-                return exchange(method, path, body, headers, query, mediaCall, replaceCall = attempt > 0,
+                return exchange(method, path, body, headers, query, mediaCall, approvalTimeoutMs, replaceCall = attempt > 0,
                     onExchange = { currentExchange = it }) { response, exchange, _ ->
                     // A slow, oversized or malformed denial body must never turn a rejected
                     // pairing into a timeout that would trigger another connection attempt.
-                    if (response.rejectedProbe) return@exchange Reply(response.code, null, response.headers, null)
+                    if (response.rejectedProbe || path.startsWith("/pair/") && response.code == 403)
+                        return@exchange Reply(response.code, null, response.headers, null)
                     val limit = when {
                         path == "/v1/media/thumbnail" -> 3L shl 20
                         path == "/v1/media/filmstrip" -> 7L shl 20
@@ -330,7 +332,7 @@ internal class DirectClient(
         }
 
     private fun <T> exchange(method: String, path: String, body: JsonElement?, headers: Headers,
-                             query: Map<String, String>, mediaCall: MediaCall?,
+                             query: Map<String, String>, mediaCall: MediaCall?, approvalTimeoutMs: Long? = null,
                              replaceCall: Boolean = false, onExchange: (Exchange) -> Unit = {},
                              read: (Response, Exchange, Call) -> T): T {
         val verified = checkPath()
@@ -345,17 +347,30 @@ internal class DirectClient(
             query.forEach { (name, value) -> addQueryParameter(name, value) }
         }.build()
         val exchange = Exchange(verified).also(onExchange)
-        // An outer family race already occupies both dial slots. Do not start nested DNS races.
-        val dialer = if (claimDial != null && peer.mode != TransportPathMode.LAN)
-            http.newBuilder().fastFallback(false).build() else http
+        val dialer = when {
+            path == "/pair/response" -> http.newBuilder()
+                .readTimeout(checkNotNull(approvalTimeoutMs), TimeUnit.MILLISECONDS).build()
+            // An outer family race already occupies both dial slots. Do not start nested DNS races.
+            claimDial != null && peer.mode != TransportPathMode.LAN -> http.newBuilder().fastFallback(false).build()
+            else -> http
+        }
+        val requestBody = payload?.toRequestBody("application/json".toMediaType())
+        // Also suppress HTTP follow-ups such as 503 Retry-After: 0 on this single-use response.
+        val singleUse = if (path == "/pair/response" && requestBody != null) object : RequestBody() {
+            override fun contentType() = requestBody.contentType()
+            override fun contentLength() = requestBody.contentLength()
+            override fun writeTo(sink: okio.BufferedSink) = requestBody.writeTo(sink)
+            override fun isOneShot() = true
+        } else requestBody
         val call = dialer.newCall(Request.Builder().url(url).headers(headers)
             .tag(Exchange::class.java, exchange)
-            .method(method, payload?.toRequestBody("application/json".toMediaType())).build())
+            .method(method, singleUse).build())
         // Whole-call deadlines include socket setup, TLS and reading the response body.
         val deadlineMs = when (path) {
             "/v1/diagnostics" -> if (activeEndpoint != null) 4_000L
                 else if (peer.mode == TransportPathMode.LAN) 2_500L else 8_000L
             "/v1/shares", "/v1/media/probe" -> 8_000L
+            "/pair/ack", "/pair/recover" -> 15_000L
             "/v1/media/position", "/v1/playback/progress", "/v1/remote-desktop/clipboard" -> 3_000L
             "/v1/remote-desktop/input" -> 2_000L
             "/v1/remote-desktop/stop", "/v1/media/stop", "/v1/media/cancel" -> 1_500L

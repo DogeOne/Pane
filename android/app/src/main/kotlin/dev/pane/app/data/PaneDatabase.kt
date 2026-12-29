@@ -84,6 +84,12 @@ internal interface StateDao {
     @Query("SELECT * FROM IdempotencyLedgerEntity WHERE hostId=:host AND idempotencyKey=:key")
     fun ledger(host: String, key: String): IdempotencyLedgerEntity?
     @Update fun update(value: IdempotencyLedgerEntity)
+    @Query("UPDATE IdempotencyLedgerEntity SET state='UNCERTAIN' WHERE state='PENDING' AND issuedAtUtc<=:cutoffUtc")
+    fun retireAbandonedPending(cutoffUtc: Long): Int
+    @Query("DELETE FROM IdempotencyLedgerEntity WHERE rowid IN (" +
+        "SELECT rowid FROM IdempotencyLedgerEntity WHERE state IN ('SUCCEEDED','FAILED') " +
+        "AND expiresAtUtc<:expiredBeforeUtc ORDER BY expiresAtUtc, rowid LIMIT :maxRows)")
+    fun pruneResolvedLedger(expiredBeforeUtc: Long, maxRows: Int): Int
 }
 
 @Database(
