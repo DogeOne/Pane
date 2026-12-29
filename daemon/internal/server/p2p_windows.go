@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pane/daemon/internal/crypto"
@@ -91,23 +92,35 @@ func (s *Server) serveBridge(b *p2p.Bridge, device string) {
 type bridgeResponse struct {
 	b      *p2p.Bridge
 	header http.Header
+	// A media or download interrupt can race this request's writer.
+	// Like an HTTP/2 stream reset, it affects only this response.
+	aborted atomic.Bool
 }
 
 func (w *bridgeResponse) Header() http.Header { return w.header }
 func (w *bridgeResponse) WriteHeader(status int) {
+	if w.aborted.Load() {
+		return
+	}
 	if status != http.StatusNoContent && status != http.StatusOK && status != http.StatusForbidden && status != http.StatusConflict {
 		w.b.Cancel()
 	}
 }
 func (w *bridgeResponse) Flush() {}
 func (w *bridgeResponse) SetWriteDeadline(t time.Time) error {
-	if t.Before(time.Now()) {
-		w.b.Cancel()
+	if !t.IsZero() && t.Before(time.Now()) {
+		w.aborted.Store(true)
 	}
 	return nil
 }
 func (w *bridgeResponse) Write(p []byte) (int, error) {
+	if w.aborted.Load() {
+		return 0, context.Canceled
+	}
 	msg, err := scheduler.Decode(p)
+	if w.aborted.Load() {
+		return 0, context.Canceled
+	}
 	if err == nil {
 		err = w.b.Send(msg)
 	}
@@ -121,12 +134,13 @@ func (w *bridgeResponse) Write(p []byte) (int, error) {
 }
 
 func (c *client) bridgeRequest(b *p2p.Bridge, op string, m scheduler.Message) {
+	w := &bridgeResponse{b: b, header: make(http.Header)}
 	defer func() {
 		if err := recover(); err != nil {
 			if err != http.ErrAbortHandler {
 				panic(err)
 			}
-			b.Cancel()
+			w.aborted.Store(true)
 		}
 	}()
 	data, err := scheduler.Encode(m)
@@ -139,5 +153,5 @@ func (c *client) bridgeRequest(b *p2p.Bridge, op string, m scheduler.Message) {
 		b.Cancel()
 		return
 	}
-	c.handle(&bridgeResponse{b: b, header: make(http.Header)}, req)
+	c.handle(w, req)
 }

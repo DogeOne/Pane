@@ -111,7 +111,7 @@ func (w *rendezvousWorker) run(ctx context.Context) {
 					publish := active[id]
 					if publish == nil {
 						publish = make(chan struct{}, 1)
-						peers.Go(func() { w.peer(ctx, id, publish) })
+						peers.Go(func() { w.peer(ctx, id, publish, time.Now) })
 					}
 					next[id] = publish
 					trigger(publish)
@@ -135,7 +135,7 @@ func (w *rendezvousWorker) run(ctx context.Context) {
 	}
 }
 
-func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan struct{}) {
+func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan struct{}, clock func() time.Time) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	db := w.server.db
@@ -159,7 +159,7 @@ func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan 
 			case <-publish:
 				c := w.snapshot()
 				c.DeviceID = id
-				channel, err := m.Channel(db.LocalID(), time.Now())
+				channel, err := m.Channel(db.LocalID(), clock())
 				if err != nil {
 					continue
 				}
@@ -175,6 +175,7 @@ func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan 
 		}
 	})
 	var bridge *p2p.Bridge
+	var offerChannel string
 	defer func() {
 		if bridge != nil {
 			bridge.Close()
@@ -183,9 +184,12 @@ func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan 
 	var channel string
 	var after uint64
 	for ctx.Err() == nil {
-		now := time.Now()
+		now := clock()
 		next, err := m.Channel(db.LocalID(), now)
-		if next != channel {
+		if err == nil && next != channel {
+			if bridge != nil && channel == offerChannel {
+				drainCandidates(&tasks, bridge, m, channel, after)
+			}
 			channel, after = next, 0
 		}
 		var messages [][]byte
@@ -196,7 +200,7 @@ func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan 
 			messages, after, err = m.Poll(poll, channel, after, 25)
 			expired := poll.Err() != nil
 			stop()
-			if expired {
+			if expired && err != nil {
 				continue
 			}
 		}
@@ -255,9 +259,55 @@ func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan 
 				if bridge != nil {
 					bridge.Close()
 				}
-				bridge = b
+				bridge, offerChannel = b, channel
 				tasks.Go(func() { w.server.serveBridge(b, id) })
 			}
 		}
 	}
+}
+
+// The initiator cannot trickle ICE until it verifies the answer, which may
+// happen after A1 rotates. Keep the old cursor only for this negotiation.
+// New offers and queries always go through the current channel's reader.
+func drainCandidates(tasks *sync.WaitGroup, b *p2p.Bridge, m *signaling.Mailbox, channel string, after uint64) {
+	select {
+	case <-b.Ready():
+		return
+	case <-b.Context().Done():
+		return
+	default:
+	}
+	ctx, cancel := context.WithCancel(b.Context())
+	tasks.Go(func() {
+		select {
+		case <-b.Ready():
+			cancel() // interrupt even a blocked long poll
+		case <-ctx.Done():
+		}
+	})
+	tasks.Go(func() {
+		defer cancel()
+		for ctx.Err() == nil {
+			batch, next, err := m.Poll(ctx, channel, after, 25)
+			if err != nil {
+				after = 0
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+					continue
+				}
+			}
+			after = next
+			for _, wire := range batch {
+				if ctx.Err() != nil {
+					return
+				}
+				var sig signaling.SignedSignal
+				if json.Unmarshal(wire, &sig) == nil && sig.Kind == "signed_signal" && sig.Content.Kind == "candidate" {
+					_ = b.Handle(wire)
+				}
+			}
+		}
+	})
 }

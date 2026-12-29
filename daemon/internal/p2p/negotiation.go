@@ -113,9 +113,11 @@ func (b *Bridge) describe(desc webrtc.SessionDescription) error {
 	return b.cfg.Mailbox.Post(b.ctx, b.cfg.Channel, sig)
 }
 
-// Handle consumes verified responses and trickled ICE from the caller's
-// single mailbox reader. Offers go to Accept, never into a running session.
+// Handle serializes verification and application of trickled ICE across
+// mailbox rotations. Offers go to Accept, never into a running session.
 func (b *Bridge) Handle(wire []byte) error {
+	b.handleMu.Lock()
+	defer b.handleMu.Unlock()
 	sig, err := crypto.DecodeWire[signaling.SignedSignal](wire)
 	if err != nil || sig.Content.SessionID != b.session || b.ctx.Err() != nil || sig.Content.Kind == "offer" {
 		return signaling.ErrSession

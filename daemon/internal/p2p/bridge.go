@@ -60,8 +60,10 @@ type Bridge struct {
 	open                      sync.Once
 	queue                     *scheduler.Scheduler
 	pair                      route
-	// Handle is serialized. The candidate publisher reads these fields only
-	// after both descriptions have been signed and the answer posted.
+	// The current and previous A1 readers can overlap during a handshake.
+	handleMu sync.Mutex
+	// The candidate publisher reads these fields only after both
+	// descriptions have been signed and the answer posted.
 	offer, answer   signaling.SignedSignal
 	localCandidates chan webrtc.ICECandidateInit
 	negotiated      chan struct{}
