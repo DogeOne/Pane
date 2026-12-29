@@ -1,8 +1,13 @@
 package server
 
 import (
+	"context"
 	"net/http"
+	"net/url"
+	"strconv"
+	"time"
 
+	"pane/daemon/internal/crypto"
 	"pane/daemon/internal/remotedesktop"
 	"pane/daemon/internal/transport/mtls"
 )
@@ -16,9 +21,175 @@ func (c *client) remoteDesktop(w http.ResponseWriter, r *http.Request) {
 	}
 	// The business listener cancels the request on revocation or loss of
 	// path admission, including while the loopback probe is in flight.
-	info := remotedesktop.ProbeRemote(ctx)
+	info := c.server.remote.Describe(remotedesktop.ProbeRemote(ctx))
 	if ctx.Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
 	send(w, http.StatusOK, info)
+}
+
+func remoteError(w http.ResponseWriter, err error) {
+	var status int
+	switch err {
+	case remotedesktop.ErrDisabled, remotedesktop.ErrInput, remotedesktop.ErrClipboard:
+		status = http.StatusForbidden
+	case remotedesktop.ErrUnavailable, remotedesktop.ErrAttached:
+		status = http.StatusConflict
+	case remotedesktop.ErrSession:
+		status = http.StatusNotFound
+	case remotedesktop.ErrFFmpeg:
+		status = http.StatusServiceUnavailable
+	case crypto.ErrWire:
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	default:
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	send(w, status, map[string]string{"code": err.Error()})
+}
+
+func (c *client) remoteControl(w http.ResponseWriter, r *http.Request, op string, raw []byte) {
+	ctx := r.Context()
+	peer, ok := mtls.Peer(ctx)
+	if !ok || !peer.MutualVerification || peer.DeviceID != c.device || ctx.Err() != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	m := c.server.remote
+	if r.Method == http.MethodGet && (op == "remote-desktop/stream" || op == "remote-desktop/clipboard") {
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		id := q.Get("sessionId")
+		if err != nil || len(q) != 1 || len(q["sessionId"]) != 1 || !crypto.ValidID(id) {
+			remoteError(w, crypto.ErrWire)
+			return
+		}
+		if op == "remote-desktop/stream" {
+			stream, err := m.Attach(c.device, id)
+			if err != nil {
+				remoteError(w, err)
+				return
+			}
+			defer m.Stop(c.device, id)
+			writeStream(w, ctx, stream)
+			return
+		}
+		text, err := m.Clipboard(c.device, id, nil)
+		if err != nil {
+			remoteError(w, err)
+			return
+		}
+		send(w, http.StatusOK, map[string]string{"text": text})
+		return
+	}
+	if r.Method != http.MethodPost || op == "remote-desktop/stream" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		remoteError(w, crypto.ErrWire)
+		return
+	}
+	var err error
+	switch op {
+	case "remote-desktop/session":
+		req, e := crypto.DecodeWire[remotedesktop.Request](raw)
+		if e != nil {
+			remoteError(w, e)
+			return
+		}
+		_, link := mtls.Link(ctx)
+		info, e := m.Start(ctx, link, c.device, req)
+		if e != nil {
+			remoteError(w, e)
+			return
+		}
+		if ctx.Err() != nil || send(w, http.StatusOK, info) != nil {
+			_ = m.Stop(c.device, info.SessionID)
+		}
+		return
+	case "remote-desktop/input":
+		req, e := crypto.DecodeWire[struct {
+			SessionID string                `json:"sessionId"`
+			Events    []remotedesktop.Event `json:"events"`
+		}](raw)
+		if e != nil || !crypto.ValidID(req.SessionID) {
+			remoteError(w, crypto.ErrWire)
+			return
+		}
+		err = m.Input(c.device, req.SessionID, req.Events)
+	case "remote-desktop/clipboard":
+		req, e := crypto.DecodeWire[struct {
+			SessionID string `json:"sessionId"`
+			Text      string `json:"text"`
+		}](raw)
+		if e != nil || !crypto.ValidID(req.SessionID) {
+			remoteError(w, crypto.ErrWire)
+			return
+		}
+		_, err = m.Clipboard(c.device, req.SessionID, &req.Text)
+	case "remote-desktop/stop":
+		req, e := crypto.DecodeWire[struct {
+			SessionID string `json:"sessionId"`
+		}](raw)
+		if e != nil || !crypto.ValidID(req.SessionID) {
+			remoteError(w, crypto.ErrWire)
+			return
+		}
+		err = m.Stop(c.device, req.SessionID)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		remoteError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeStream(w http.ResponseWriter, ctx context.Context, stream remotedesktop.Stream) {
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Pane-Stream-Width", strconv.Itoa(stream.Info.StreamWidth))
+	h.Set("X-Pane-Stream-Height", strconv.Itoa(stream.Info.StreamHeight))
+	h.Set("X-Pane-Encoder", stream.Info.Encoder)
+	controller := http.NewResponseController(w)
+	// Interrupt a write already blocked on the peer's HTTP/2 receive window.
+	done := make(chan struct{})
+	stop := context.AfterFunc(stream.Context, func() {
+		_ = controller.SetWriteDeadline(time.Now().Add(-time.Second))
+		close(done)
+	})
+	defer func() {
+		if !stop() {
+			<-done
+		}
+	}()
+	start := time.Now()
+	heartbeat := time.NewTimer(2 * time.Second)
+	defer heartbeat.Stop()
+	var last uint64
+	for {
+		var frame remotedesktop.Frame
+		select {
+		case <-ctx.Done():
+			return
+		case <-stream.Context.Done():
+			return
+		case frame = <-stream.Frames:
+		case <-heartbeat.C:
+		}
+		_ = controller.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		if stream.Context.Err() != nil || ctx.Err() != nil {
+			return
+		}
+		frame.PTSUs = max(last+1, uint64(time.Since(start).Microseconds()))
+		last = frame.PTSUs
+		if remotedesktop.WritePacket(w, frame) != nil || controller.Flush() != nil {
+			return
+		}
+		heartbeat.Reset(2 * time.Second)
+	}
 }

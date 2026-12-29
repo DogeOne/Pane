@@ -1,6 +1,30 @@
 package remotedesktop
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+
+	"golang.org/x/sys/windows"
+	"pane/daemon/internal/lifecycle"
+)
+
+func TestMonitorMetadata(t *testing.T) {
+	// Read-only enumeration, with no capture or clipboard calls.
+	monitors := EnumerateMonitors()
+	if monitors == nil || len(monitors) == 0 && lifecycle.Probe().DesktopOperable {
+		t.Fatal("missing displays")
+	}
+	for i, m := range monitors {
+		if m.Index != i || m.Name == "" || m.Width <= 0 || m.Height <= 0 {
+			t.Fatal(m)
+		}
+	}
+	for _, proc := range []*windows.LazyProc{sendInput, globalAlloc, globalFree, globalSize, globalLock, globalUnlock, moveMemory} {
+		if err := proc.Find(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestRemoteInfo(t *testing.T) {
 	for _, tc := range []struct {
@@ -24,7 +48,8 @@ func TestRemoteInfo(t *testing.T) {
 			RemoteInfo{SunshineRunning: true, SunshinePort: 47984}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := remoteInfo(tc.installed, tc.hosts, tc.listens); got != tc.want {
+			tc.want.Monitors = []Monitor{}
+			if got := remoteInfo(tc.installed, tc.hosts, tc.listens); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
 		})

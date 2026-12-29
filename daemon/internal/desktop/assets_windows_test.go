@@ -38,7 +38,8 @@ func TestEmbeddedPageAndBridge(t *testing.T) {
 				t.Errorf("retired desktop asset %q", retired)
 			}
 		}
-		for _, label := range []string{"共享目录", "Shared Folders", "已配对设备", "Paired Devices", "外网直连", "Remote Access", "常规设置", "General", "Sunshine", "sunshineRunning"} {
+		for _, label := range []string{"共享目录", "Shared Folders", "已配对设备", "Paired Devices", "外网直连", "Remote Access", "常规设置", "General", "Sunshine", "sunshineRunning",
+			"允许远程控制本机桌面", "Allow remote desktop control", "停止远程控制", "Stop remote control", "remoteControl.update", "remoteControl.stop"} {
 			if !strings.Contains(data, label) {
 				t.Errorf("missing overview label %s", label)
 			}
@@ -309,6 +310,15 @@ func TestNativeWebView(t *testing.T) {
        !find('#sunshineRunning').getClientRects().length ||
        !['已开启', '未开启'].includes(find('#sunshineRunning').textContent) ||
        find('#shareCount').textContent !== '1' || find('#deviceCount').textContent !== '0') return;
+   const remote = find('#remoteEnabled'), input = find('#remoteInput'), clip = find('#remoteClipboard');
+   if (remote.disabled || remote.checked || !input.checked || !clip.checked || !find('#remoteSession').hidden ||
+       find('[data-t="remoteEnabled"]').textContent !== '允许远程控制本机桌面' ||
+       find('#remoteStop').textContent !== '停止远程控制') return;
+   input.click();
+   while (input.disabled) await pause();
+   remote.click();
+   while (remote.disabled) await pause();
+   if (!remote.checked || input.checked) return;
    const toggle = find('#autostart');
    if (toggle.disabled || toggle.checked || !toggle.getClientRects().length ||
        find('.general h2').textContent !== '常规设置' ||
@@ -318,6 +328,16 @@ func TestNativeWebView(t *testing.T) {
    while (toggle.disabled) await pause();
    if (!toggle.checked) return;
    find('.langs button[lang="en"]').click();
+   if (find('[data-t="remoteEnabled"]').textContent !== 'Allow remote desktop control' ||
+       find('#remoteStop').textContent !== 'Stop remote control') return;
+   find('#remoteStop').click();
+   while (find('#remoteStop').disabled) await pause();
+   if (!remote.checked) return;
+   clip.click();
+   while (clip.disabled) await pause();
+   remote.click();
+   while (remote.disabled) await pause();
+   if (remote.checked || input.checked || clip.checked) return;
    if (!['On', 'Off'].includes(find('#sunshineRunning').textContent) || find('.general h2').textContent !== 'General' ||
        find('[data-t="autostart"]').textContent !== 'Start minimized in tray on Windows sign-in' ||
        find('#autostartHelp').textContent !== 'Off by default; runs quietly in the tray without opening a window' ||

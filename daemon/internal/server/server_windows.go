@@ -22,6 +22,7 @@ import (
 	"pane/daemon/internal/media"
 	"pane/daemon/internal/netguard"
 	"pane/daemon/internal/pairing"
+	"pane/daemon/internal/remotedesktop"
 	"pane/daemon/internal/signaling"
 	"pane/daemon/internal/store"
 	"pane/daemon/internal/transport/mtls"
@@ -31,6 +32,7 @@ type Config struct {
 	DataDir, MTLSAddr, PairAddr, AdminAddr, FFmpegDir string
 	DisableMDNS                                       bool
 	wrapListener                                      func(net.Listener) net.Listener
+	desktop                                           *remotedesktop.Desktop
 }
 
 type Server struct {
@@ -41,6 +43,8 @@ type Server struct {
 	channels *signaling.Channels
 	power    *lifecycle.PowerGuard
 	engine   *media.Engine
+	remoteDB *store.RemoteControlStore
+	remote   *remotedesktop.Manager
 
 	pairing                        *admin.Pairing
 	pair                           *http.Server
@@ -147,6 +151,23 @@ func Start(c Config) (*Server, error) {
 		}
 		return func() { _ = lease.Release() }, nil
 	}})
+	s.remoteDB, err = store.OpenRemoteControl(dir)
+	if err != nil {
+		return nil, err
+	}
+	desktop := c.desktop
+	if desktop == nil {
+		desktop = &remotedesktop.Desktop{
+			Monitors: remotedesktop.EnumerateMonitors,
+			Operable: func() bool { return lifecycle.Probe().DesktopOperable },
+			Screen:   remotedesktop.WindowsCapture{Engine: s.engine},
+			Input:    remotedesktop.WindowsInput{}, Clipboard: remotedesktop.WindowsClipboard{},
+		}
+	}
+	s.remote, err = remotedesktop.NewManager(s.remoteDB, s.power, *desktop)
+	if err != nil {
+		return nil, err
+	}
 	s.pairing = admin.NewPairing(pairing.NewHost(s.db))
 	s.pair, err = s.pairing.Host.LANServerWithResult(s.pairing.Approve, s.pairing.Finished)
 	if err != nil {
@@ -252,6 +273,9 @@ func (s *Server) ActiveConnections() int {
 
 func (s *Server) close() error {
 	s.closed.Store(true)
+	if s.remote != nil {
+		s.remote.Close()
+	}
 	s.wanMu.Lock()
 	s.restartSignalsLocked()
 	s.wanMu.Unlock()
@@ -289,6 +313,9 @@ func (s *Server) close() error {
 	}
 	add(s.registry.Close())
 	add(s.power.Close())
+	if s.remoteDB != nil {
+		add(s.remoteDB.Close())
+	}
 	if s.db != nil {
 		add(s.db.Close())
 	}

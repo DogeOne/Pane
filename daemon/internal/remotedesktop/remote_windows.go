@@ -1,4 +1,4 @@
-// Package remotedesktop reports local Sunshine availability for Moonlight clients.
+// Package remotedesktop manages opt-in native sessions and Sunshine discovery.
 package remotedesktop
 
 import (
@@ -14,11 +14,18 @@ import (
 )
 
 type RemoteInfo struct {
-	SunshineInstalled bool   `json:"sunshineInstalled"`
-	SunshineRunning   bool   `json:"sunshineRunning"`
-	SunshinePort      int    `json:"sunshinePort"`
-	HostAddress       string `json:"hostAddress"`
-	MoonlightURI      string `json:"moonlightUri"`
+	SunshineInstalled bool      `json:"sunshineInstalled"`
+	SunshineRunning   bool      `json:"sunshineRunning"`
+	SunshinePort      int       `json:"sunshinePort"`
+	HostAddress       string    `json:"hostAddress"`
+	MoonlightURI      string    `json:"moonlightUri"`
+	NativeSupported   bool      `json:"nativeSupported"`
+	NativeEnabled     bool      `json:"nativeEnabled"`
+	DesktopOperable   bool      `json:"desktopOperable"`
+	AllowInput        bool      `json:"allowInput"`
+	AllowClipboard    bool      `json:"allowClipboard"`
+	ActiveSession     bool      `json:"activeSession"`
+	Monitors          []Monitor `json:"monitors"`
 }
 
 // ProbeRemote never starts a service, opens a URL or sends application data.
@@ -41,7 +48,7 @@ func ProbeRemote(ctx context.Context) RemoteInfo {
 }
 
 func remoteInfo(installed bool, hosts []string, listens func(int) bool) RemoteInfo {
-	r := RemoteInfo{SunshineInstalled: installed, SunshinePort: 47984}
+	r := RemoteInfo{SunshineInstalled: installed, SunshinePort: 47984, Monitors: []Monitor{}}
 	for _, port := range []int{47984, 47989} {
 		if listens(port) {
 			r.SunshineRunning = true

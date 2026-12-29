@@ -132,6 +132,13 @@ func (w *window) trayMenu() {
 	appendItem := user32.NewProc("AppendMenuW")
 	for i, label := range labels {
 		if i == 2 {
+			if w.c.host.RemoteControlActive() {
+				stop := "Stop remote control"
+				if w.chinese {
+					stop = "停止远程控制"
+				}
+				appendItem.Call(menu, 0, 4, uintptr(unsafe.Pointer(wide(stop))))
+			}
 			appendItem.Call(menu, 0x800, 0, 0)
 		}
 		appendItem.Call(menu, 0, uintptr(i+1), uintptr(unsafe.Pointer(wide(label))))
@@ -151,5 +158,7 @@ func (w *window) trayMenu() {
 		w.openPair()
 	case 3:
 		w.quit()
+	case 4:
+		w.c.host.StopRemoteControl()
 	}
 }

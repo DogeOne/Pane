@@ -63,6 +63,7 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case "playback/progress", "trash/tag", "trash/list", "trash/restore":
+		case "remote-desktop/session", "remote-desktop/stop", "remote-desktop/stream", "remote-desktop/input", "remote-desktop/clipboard":
 		case "media/probe", "media/thumbnail", "media/filmstrip", "media/subtitle", "media/stop", "media/hls-playlist":
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -97,6 +98,8 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	limit := int64(64 << 10)
 	if op == "files/upload/chunk" {
 		limit = 1500 << 10
+	} else if op == "remote-desktop/input" || op == "remote-desktop/clipboard" {
+		limit = 512 << 10 // UTF-16 input batches or 64 KiB of JSON-escaped clipboard text
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
@@ -105,6 +108,10 @@ func (c *client) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == "GET" && len(raw) != 0 {
 		w.WriteHeader(400)
+		return
+	}
+	if strings.HasPrefix(op, "remote-desktop/") {
+		c.remoteControl(w, r, op, raw)
 		return
 	}
 	var order files.BrowseOrder
