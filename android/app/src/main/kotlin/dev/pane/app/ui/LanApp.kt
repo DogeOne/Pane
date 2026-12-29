@@ -181,6 +181,22 @@ import java.util.Date
     }
 }
 
+@Composable internal fun PendingPairingCard(vm: LanViewModel) {
+    val pending = vm.pendingPairing ?: return
+    val enabled = !vm.state.busy
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(pending.displayName, style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.verification_code), style = MaterialTheme.typography.labelLarge)
+            Text(pending.sas, fontFamily = FontFamily.Monospace, fontSize = 28.sp, letterSpacing = 4.sp)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(vm::resumePairing, enabled = enabled) { Text(stringResource(R.string.resume_pairing)) }
+                TextButton(vm::dismissPairing, enabled = enabled) { Text(stringResource(R.string.dismiss_pairing)) }
+            }
+        }
+    }
+}
+
 @Composable private fun PairComputer(vm: LanViewModel, activity: MainActivity) {
     var invite by remember { mutableStateOf("") }
     var address by remember { mutableStateOf("") }
@@ -200,6 +216,10 @@ import java.util.Date
             Text(stringResource(R.string.compare_code))
             Text(stringResource(R.string.waiting_for_pc))
             OutlinedButton(vm::back) { Text(stringResource(R.string.cancel)) }
+            return@Column
+        }
+        if (vm.pendingPairing != null) {
+            PendingPairingCard(vm)
             return@Column
         }
         Text(stringResource(R.string.scan_instructions))

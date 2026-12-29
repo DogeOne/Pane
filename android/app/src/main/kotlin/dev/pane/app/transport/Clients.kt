@@ -16,40 +16,107 @@ import java.util.UUID
 import java.io.IOException
 
 class PairingDeniedException : IOException("Pairing denied or invite no longer available.")
+class PairingRecoveryDenied : IOException("Pairing recovery is no longer available.")
+private const val ACK_HEADER = "Pane-Pairing-Ack"
 
-/** One QR invitation per client. Only the verified, matching PC response can reach the store. */
-class PairingClient internal constructor(
+/** A new pinned LAN client per QR exchange or explicit recovery attempt. */
+class PairingClient private constructor(
     private val phone: DeviceIdentity,
     private val guard: DirectPathGuard,
-    invite: JsonObject,
-    repository: PaneRepository? = null,
-    private val save: (String, String, String, String, ByteArray) -> Unit
+    private val repository: PaneRepository?,
+    invite: JsonObject?,
+    private val recovery: PendingPairing?,
+    private val save: ((String, String, String, String, ByteArray) -> Unit)?
 ) : Closeable {
     constructor(repository: PaneRepository, guard: DirectPathGuard, invite: JsonObject) :
-        this(repository.identity, guard, invite, repository, repository.enrollment())
+        this(repository.identity, guard, repository, invite, null, null)
 
-    init { require(guard.mode == TransportPathMode.LAN) }
-    private val exchange = PairingExchange(invite, phone)
-    private val client = DirectClient(guard, phone, exchange.pin)
+    internal constructor(repository: PaneRepository, guard: DirectPathGuard, pending: PendingPairing) :
+        this(repository.identity, guard, repository, null, pending, null)
+
+    @androidx.annotation.VisibleForTesting
+    internal constructor(phone: DeviceIdentity, guard: DirectPathGuard, invite: JsonObject,
+                         save: (String, String, String, String, ByteArray) -> Unit) :
+        this(phone, guard, null, invite, null, save)
+
+    init {
+        require(guard.mode == TransportPathMode.LAN)
+        if (recovery != null) {
+            require(guard.peer.authority() == recovery.lanAuthority)
+            if (repository?.pendingPairing() != recovery) throw PairingRecoveryDenied()
+        }
+    }
+    private val invite = invite?.deepCopy()
+    private val enrollment = repository?.enrollment()
+    private val client = DirectClient(guard, phone, this.invite?.string("hostKeyFingerprint") ?: checkNotNull(recovery).hostPin)
     private val registration = repository?.trackPairing(phone, client)
     private var started = false
 
     @Synchronized fun pair(displayName: String, displaySas: (String) -> Unit) {
         check(!started)
         started = true
+        check(repository?.pendingPairing() == null)
+        val exchange = PairingExchange(checkNotNull(invite), phone)
+        try {
+            pair(exchange, displayName, displaySas)
+        } finally {
+            // A rejected or interrupted challenge never reaches the sealing step.
+            exchange.wipe()
+        }
+    }
+
+    private fun pair(exchange: PairingExchange, displayName: String, displaySas: (String) -> Unit) {
         val headers = Headers.Builder().add("Pane-Phone-Id", phone.id)
             .add("Pane-Phone-Nonce", exchange.phoneNonce).build()
         val (challenge, reply) = post("/pair/challenge", exchange.invite, headers)
         val signature = reply.values("Pane-Host-Signature").single()
         val response = exchange.respond(challenge, signature)
+        val authority = guard.peer.authority()
+        val pending = enrollment?.let { exchange.consume(displayName, authority, it::stage) }
         displaySas(exchange.sas)
-        val (confirmation, _) = post("/pair/response", response, Headers.Builder().build())
-        exchange.finish(confirmation) { host, secret ->
-            save(host, displayName, exchange.pin, guard.peer.authority(), secret)
+        val (confirmation, result) = post("/pair/response", response, Headers.Builder().add(ACK_HEADER, "1").build(),
+            exchange.approvalTimeoutMs, pending)
+        if (pending == null) {
+            exchange.finish(confirmation) { host, secret ->
+                checkNotNull(save)(host, displayName, exchange.pin, authority, secret)
+            }
+        } else {
+            exchange.checkLive()
+            checkNotNull(enrollment).confirm(pending, confirmation)
+        }
+        acknowledge(exchange.transcriptDigest, result)
+        if (pending != null) repository?.dismissPairing(pending)
+    }
+
+    @Synchronized fun recover() {
+        check(!started)
+        started = true
+        val pending = checkNotNull(recovery)
+        if (repository?.pendingPairing() != pending) throw PairingRecoveryDenied()
+        val (confirmation, result) = post("/pair/recover",
+            Pairing.signedRequest("recover", pending.transcriptDigest, phone), pending = pending)
+        checkNotNull(enrollment).confirm(pending, confirmation)
+        acknowledge(pending.transcriptDigest, result)
+        checkNotNull(repository).dismissPairing(pending)
+    }
+
+    // Only reached after Room has committed the verified pairing. A lost ACK, invalid
+    // receipt or ambiguous failure leaves the seal intact for another explicit recovery.
+    private fun acknowledge(digest: String, result: Headers) {
+        when (result.values(ACK_HEADER)) {
+            emptyList<String>(), listOf("committed") -> Unit
+            listOf("required") -> {
+                val (receipt, _) = post("/pair/ack", Pairing.signedRequest("ack", digest, phone))
+                receipt.exactly("kind", "transcriptDigest", "committed")
+                require(receipt.string("kind") == "pairing_ack_result" &&
+                    receipt.string("transcriptDigest") == digest && receipt["committed"] == JsonPrimitive(true))
+            }
+            else -> throw InvalidResponse("Unexpected pairing acknowledgement")
         }
     }
 
-    private fun post(path: String, value: JsonObject, headers: Headers): Pair<JsonObject, Headers> {
+    private fun post(path: String, value: JsonObject, headers: Headers = Headers.EMPTY,
+                     approvalTimeoutMs: Long? = null, pending: PendingPairing? = null): Pair<JsonObject, Headers> {
         val request = UUID.randomUUID().toString()
         val envelope = JsonObject().apply {
             addProperty("version", 1)
@@ -58,8 +125,13 @@ class PairingClient internal constructor(
             addProperty("lane", "control")
             add("payload", value)
         }
-        val reply = client.execute("POST", path, envelope, headers)
-        if (reply.status != 200) throw PairingDeniedException()
+        val reply = client.execute("POST", path, envelope, headers, approvalTimeoutMs = approvalTimeoutMs)
+        if (reply.status == 403 && path != "/pair/ack") {
+            if (pending != null) repository?.dismissPairing(pending)
+            if (path == "/pair/recover") throw PairingRecoveryDenied()
+            throw PairingDeniedException()
+        }
+        if (reply.status != 200) throw IOException("Pairing request failed")
         val message = requireNotNull(reply.body).asJsonObject
         message.exactly("version", "messageId", "requestId", "lane", "payload")
         require(message["version"] == JsonPrimitive(1) && message.string("messageId").matches(deviceIdFormat))

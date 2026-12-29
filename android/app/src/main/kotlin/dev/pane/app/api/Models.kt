@@ -34,7 +34,8 @@ data class RemoteDesktop(
     val hostAddress: String = "", val moonlightUri: String = "",
     val nativeSupported: Boolean = false, val nativeEnabled: Boolean = false, val desktopOperable: Boolean = false,
     val allowInput: Boolean = false, val allowClipboard: Boolean = false, val activeSession: Boolean = false,
-    val monitors: List<RemoteMonitor> = emptyList()
+    val monitors: List<RemoteMonitor> = emptyList(),
+    val holdLeaseSupported: Boolean = false
 ) {
     val nativeReady get() = nativeSupported && nativeEnabled && desktopOperable
     val defaultMonitor get() = (monitors.firstOrNull { it.primary } ?: monitors.firstOrNull())?.index ?: 0
@@ -53,7 +54,7 @@ enum class RemoteQuality(val maxWidth: Int, val fps: Int, val bitrateKbps: Int) 
 data class RemoteControlSession(
     val sessionId: String, val monitorIndex: Int, val sourceWidth: Int, val sourceHeight: Int,
     val streamWidth: Int, val streamHeight: Int, val fps: Int, val encoder: String,
-    val allowInput: Boolean, val allowClipboard: Boolean
+    val allowInput: Boolean, val allowClipboard: Boolean, val holdLeaseMs: Int = 0
 )
 
 data class Share(val id: String, val browse: Boolean, val stat: Boolean, val preview: Boolean,

@@ -220,6 +220,48 @@ class RoomTest {
         assertTrue(repo.channels("pc").none { it.channelId in previous })
     }
 
+    @Test fun startupRetiresOnlyPriorPendingAndPrunesStrictlyPastGrace() {
+        fun row(key: String, state: LedgerState, expiry: Long, issued: Long = expiry - 60) =
+            IdempotencyLedgerEntity("pc", key, "upload_commit", pin, state, issued, expiry)
+        val orphan = row("orphan", LedgerState.PENDING, now + 60, now)
+        val old = now - 86_401
+        val kept = listOf(
+            row("uncertain", LedgerState.UNCERTAIN, old),
+            row("boundary", LedgerState.SUCCEEDED, old + 1),
+            row("recent", LedgerState.FAILED, now - 1),
+            row("active", LedgerState.SUCCEEDED, now + 30),
+            row("future", LedgerState.PENDING, now + 100, now + 1)
+        )
+        val expired = listOf(row("done", LedgerState.SUCCEEDED, old), row("failed", LedgerState.FAILED, old))
+        (kept + expired + orphan).forEach { db.state().insert(it) }
+        db.close()
+        open()
+        kept.forEach { assertEquals(it, db.state().ledger("pc", it.idempotencyKey)) }
+        expired.forEach { assertNull(db.state().ledger("pc", it.idempotencyKey)) }
+        assertEquals(orphan.copy(state = LedgerState.UNCERTAIN), db.state().ledger("pc", "orphan"))
+        repo.reconcileUpload(orphan, LedgerState.SUCCEEDED)
+        assertEquals(LedgerState.SUCCEEDED, db.state().ledger("pc", "orphan")!!.state)
+    }
+
+    @Test fun boundedPruningNeverTakesUnresolvedOrRecentBindings() {
+        val dao = db.state()
+        val old = now - 86_401
+        fun insert(key: String, state: LedgerState, expiry: Long) =
+            dao.insert(IdempotencyLedgerEntity("pc", key, "mkdir", pin, state, expiry - 10, expiry))
+        insert("pending", LedgerState.PENDING, old - 3)
+        insert("uncertain", LedgerState.UNCERTAIN, old - 2)
+        insert("first", LedgerState.FAILED, old - 1)
+        insert("second", LedgerState.SUCCEEDED, old)
+        insert("boundary", LedgerState.FAILED, old + 1)
+        insert("live", LedgerState.FAILED, now + 1)
+        assertEquals(1, repo.pruneResolvedLedger(Long.MAX_VALUE, 1))
+        assertNull(dao.ledger("pc", "first"))
+        assertNotNull(dao.ledger("pc", "second"))
+        assertEquals(1, repo.pruneResolvedLedger(Long.MAX_VALUE, 10))
+        assertNull(dao.ledger("pc", "second"))
+        for (key in listOf("pending", "uncertain", "boundary", "live")) assertNotNull(dao.ledger("pc", key))
+    }
+
     @Test fun originalDigestAndExpiryAreImmutableAcrossRetries() {
         val target = JsonObject().apply { addProperty("fileId", "one") }
         val args = JsonObject().apply { addProperty("failClosed", true) }

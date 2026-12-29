@@ -6,10 +6,10 @@ import dev.pane.app.security.DeviceIdentity
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.params.HKDFParameters
-import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters
+import org.bouncycastle.math.ec.rfc7748.X25519
 import java.nio.ByteBuffer
 import java.security.SecureRandom
+import java.time.Duration
 import java.time.Instant
 
 object Pairing {
@@ -29,6 +29,36 @@ object Pairing {
         generator.init(HKDFParameters(shared, digest, "pane/v1/per_device_pairing_key".encodeToByteArray()))
         return ByteArray(32).also { generator.generateBytes(it, 0, it.size) }
     }
+
+    internal fun signedRequest(action: String, digest: String, phone: DeviceIdentity) = JsonObject().apply {
+        require(action == "recover" || action == "ack")
+        require(digest.matches(pinFormat))
+        addProperty("kind", "pairing_$action")
+        addProperty("transcriptDigest", digest)
+        addProperty("phoneSignature", phone.sign("pane/v1/pairing/$action\u0000$digest".encodeToByteArray()).base64Url())
+    }
+}
+
+/** Only non-secret fields leave the sealed store. The private scalar is used in a scoped callback. */
+internal data class PendingPairing(
+    val hostDeviceId: String, val hostPin: String, val hostNonce: String,
+    val transcriptDigest: String, val sas: String, val displayName: String, val lanAuthority: String,
+    val expiresAtEpochSec: Long, val recoveryExpiresAtEpochSec: Long
+) {
+    fun confirm(confirmation: JsonObject, privateKey: ByteArray, store: (String, ByteArray) -> Unit) {
+        confirmation.exactly("kind", "transcriptDigest", "sas", "sasMatched", "hostConfirmed")
+        require(confirmation.string("kind") == "sas_confirmation" && confirmation.string("sas") == sas)
+        require(confirmation.string("transcriptDigest") == transcriptDigest)
+        require(confirmation["sasMatched"] == JsonPrimitive(true) && confirmation["hostConfirmed"] == JsonPrimitive(true))
+        val digest = transcriptDigest.hexToByteArray()
+        require(Pairing.sas(digest) == sas)
+        val shared = ByteArray(32)
+        try {
+            require(X25519.calculateAgreement(privateKey, 0, hostNonce.decodeUrl(32), 0, shared, 0))
+            val secret = Pairing.derive(shared, digest)
+            try { store(hostDeviceId, secret) } finally { secret.fill(0) }
+        } finally { shared.fill(0) }
+    }
 }
 
 /** Only the pinned pairing transport can supply a PC confirmation for this live exchange. */
@@ -39,8 +69,9 @@ internal class PairingExchange(
 ) {
     val invite = invite.deepCopy()
     val pin = invite.string("hostKeyFingerprint")
-    private val ephemeral = X25519PrivateKeyParameters(SecureRandom())
-    val phoneNonce = ephemeral.generatePublicKey().encoded.base64Url()
+    init { validateInvite(this.invite, now()) }
+    private val ephemeral = ByteArray(32).also { X25519.generatePrivateKey(SecureRandom(), it) }
+    val phoneNonce = ByteArray(32).also { X25519.generatePublicKey(ephemeral, 0, it, 0) }.base64Url()
     private var challenge: JsonObject? = null
     private lateinit var digest: ByteArray
     private var finished = false
@@ -68,7 +99,8 @@ internal class PairingExchange(
         }
     }
 
-    init { validateInvite(this.invite, now()) }
+    val approvalTimeoutMs: Long get() =
+        Duration.between(now(), Instant.parse(invite.string("expiresAt"))).toMillis().coerceIn(15_000L, 330_000L)
 
     fun respond(value: JsonObject, signature: String): JsonObject {
         check(challenge == null)
@@ -100,23 +132,29 @@ internal class PairingExchange(
     }
 
     val sas get() = Pairing.sas(digest)
+    val transcriptDigest get() = digest.hex()
 
-    fun finish(confirmation: JsonObject, store: (String, ByteArray) -> Unit) {
+    fun checkLive() {
+        val at = now()
+        val inviteExpiry = checkExpiry(invite, at)
+        require(checkExpiry(checkNotNull(challenge), at) <= inviteExpiry)
+    }
+
+    fun consume(displayName: String, authority: String, save: (PendingPairing, ByteArray) -> Unit): PendingPairing {
         val verified = checkNotNull(challenge)
         check(!finished)
         finished = true
-        val at = now()
-        val inviteExpiry = checkExpiry(invite, at)
-        require(checkExpiry(verified, at) <= inviteExpiry)
-        confirmation.exactly("kind", "transcriptDigest", "sas", "sasMatched", "hostConfirmed")
-        require(confirmation.string("kind") == "sas_confirmation" && confirmation.string("sas") == sas)
-        require(confirmation.string("transcriptDigest") == digest.hex())
-        require(confirmation["sasMatched"] == JsonPrimitive(true) && confirmation["hostConfirmed"] == JsonPrimitive(true))
-        val shared = ByteArray(32)
         try {
-            ephemeral.generateSecret(X25519PublicKeyParameters(verified.string("hostNonce").decodeUrl(32), 0), shared, 0)
-            val secret = Pairing.derive(shared, digest)
-            try { store(verified.string("hostDeviceId"), secret) } finally { secret.fill(0) }
-        } finally { shared.fill(0) }
+            checkLive()
+            return PendingPairing(verified.string("hostDeviceId"), pin, verified.string("hostNonce"),
+                transcriptDigest, sas, displayName, authority, Instant.parse(invite.string("expiresAt")).epochSecond,
+                now().epochSecond + 600).also { save(it, ephemeral) }
+        } finally { wipe() }
     }
+
+    fun finish(confirmation: JsonObject, store: (String, ByteArray) -> Unit) {
+        consume("", "") { pending, key -> pending.confirm(confirmation, key, store) }
+    }
+
+    fun wipe() = ephemeral.fill(0)
 }

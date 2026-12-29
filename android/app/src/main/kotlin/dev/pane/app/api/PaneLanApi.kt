@@ -158,10 +158,12 @@ private fun JsonObject.coordinate(field: String): Int {
     return value.asString.toInt()
 }
 
-private fun remoteOptions(monitorIndex: Int, quality: RemoteQuality, displayId: String?) = JsonObject().apply {
+private fun remoteOptions(monitorIndex: Int, quality: RemoteQuality, displayId: String?,
+                          holdLeaseSupported: Boolean) = JsonObject().apply {
     require(monitorIndex >= 0)
     addProperty("monitorIndex", monitorIndex)
     if (!displayId.isNullOrBlank()) addProperty("displayId", displayId)
+    if (holdLeaseSupported) addProperty("holdLeaseMs", 4000)
     addProperty("maxWidth", quality.maxWidth)
     addProperty("fps", quality.fps)
     addProperty("bitrateKbps", quality.bitrateKbps)
@@ -240,6 +242,7 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
                     desktopOperable = optionalFlag("desktopOperable"),
                     allowInput = optionalFlag("allowInput"),
                     allowClipboard = optionalFlag("allowClipboard"),
+                    holdLeaseSupported = optionalFlag("holdLeaseSupported"),
                     activeSession = optionalFlag("activeSession"),
                     monitors = get("monitors")?.takeUnless { it.isJsonNull }?.asJsonArray?.map { el ->
                         with(el.asJsonObject) {
@@ -253,18 +256,21 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         }
     }
 
-    fun remoteTarget(monitorIndex: Int, quality: RemoteQuality, displayId: String? = null) =
-        client.remoteTarget(remoteOptions(monitorIndex, quality, displayId))
+    fun remoteTarget(monitorIndex: Int, quality: RemoteQuality, displayId: String? = null,
+                     holdLeaseSupported: Boolean = false) =
+        client.remoteTarget(remoteOptions(monitorIndex, quality, displayId, holdLeaseSupported))
 
     fun startRemoteControl(monitorIndex: Int, quality: RemoteQuality, gate: AuthGate, token: OperationAuthToken,
-                           call: MediaCall = MediaCall(), displayId: String? = null): RemoteControlSession {
-        val reply = client.startRemote(remoteOptions(monitorIndex, quality, displayId), gate, token, call)
+                           call: MediaCall = MediaCall(), displayId: String? = null,
+                           holdLeaseSupported: Boolean = false): RemoteControlSession {
+        val reply = client.startRemote(remoteOptions(monitorIndex, quality, displayId, holdLeaseSupported), gate, token, call)
         return decode {
             with(reply.remoteChecked()!!.asJsonObject) {
                 RemoteControlSession(id("sessionId"), Math.toIntExact(number("monitorIndex")),
                     positiveInt("sourceWidth"), positiveInt("sourceHeight"), positiveInt("streamWidth"),
                     positiveInt("streamHeight"), positiveInt("fps"), string("encoder"),
-                    flag("allowInput"), flag("allowClipboard"))
+                    flag("allowInput"), flag("allowClipboard"),
+                    if (holdLeaseSupported && has("holdLeaseMs")) Math.toIntExact(number("holdLeaseMs")) else 0)
             }
         }
     }
@@ -282,6 +288,14 @@ class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
         require(events.size in 1..64)
         client.remotePost("input", session(sessionId).apply {
             add("events", JsonArray().apply { events.forEach { add(it.json()) } })
+        }, call).remoteChecked(204)
+    }
+
+    internal fun keepRemoteInput(session: RemoteControlSession, call: MediaCall) {
+        require(session.allowInput && session.holdLeaseMs > 0)
+        client.remotePost("input", session(session.sessionId).apply {
+            add("events", JsonArray())
+            addProperty("keepalive", true)
         }, call).remoteChecked(204)
     }
 

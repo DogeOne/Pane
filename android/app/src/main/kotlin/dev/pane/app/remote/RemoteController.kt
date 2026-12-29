@@ -58,7 +58,8 @@ internal class RemoteController(private val client: PaneLanApi) {
 
     suspend fun run(
         monitor: Int, quality: RemoteQuality, gate: AuthGate, token: OperationAuthToken,
-        displayId: String?, onSession: (RemoteControlSession) -> Unit, failed: suspend (Exception) -> Unit
+        displayId: String?, holdLeaseSupported: Boolean,
+        onSession: (RemoteControlSession) -> Unit, failed: suspend (Exception) -> Unit
     ) {
         var created: RemoteControlSession? = null
         try {
@@ -66,12 +67,18 @@ internal class RemoteController(private val client: PaneLanApi) {
                 scope = this
                 session = withCall { call ->
                     // Keep the ID even when cancellation wins the dispatch back to Main.
-                    client.startRemoteControl(monitor, quality, gate, token, call, displayId).also { created = it }
+                    client.startRemoteControl(monitor, quality, gate, token, call, displayId, holdLeaseSupported)
+                        .also { created = it }
                 }
                 if (session.allowInput) input = RemoteInputBatcher()
                 onSession(session)
                 try {
-                    input?.sendBatches { events -> withCall { client.remoteInput(session.sessionId, events, it) } }
+                    input?.sendBatches(session.holdLeaseMs) { events ->
+                        withCall { call ->
+                            if (events.isEmpty()) client.keepRemoteInput(session, call)
+                            else client.remoteInput(session.sessionId, events, call)
+                        }
+                    }
                 } catch (e: LanFailure) {
                     if (!e.denied || e.code != "remote_input_disabled") throw e
                     // Discard queued gestures and publish the downgrade without cancelling video or clipboard.

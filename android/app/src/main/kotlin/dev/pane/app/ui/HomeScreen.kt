@@ -114,6 +114,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
     Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(top = 8.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (state.available) ConnectedCard(vm)
+        PendingPairingCard(vm)
         Text(stringResource(R.string.your_computers), style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp))
         if (state.failedHost != null || state.handoffHost != null || state.message != null) {

@@ -97,12 +97,40 @@ internal class RemoteInputBatcher {
 
     private val RemoteInput.urgent get() = this !is RemoteInput.Move && this !is RemoteInput.Relative
 
-    suspend fun sendBatches(send: suspend (List<RemoteInput>) -> Unit) {
+    // Only explicit downs persist. Clicks and taps end in an up, and the PC restores
+    // any temporary chord modifiers without releasing independently held keys.
+    private class Held {
+        private val buttons = mutableSetOf<String>()
+        private val keys = mutableSetOf<Int>()
+        val any get() = buttons.isNotEmpty() || keys.isNotEmpty()
+
+        fun track(event: RemoteInput) {
+            when (event) {
+                is RemoteInput.Button -> if (event.action == "down") buttons.add(event.button) else buttons.remove(event.button)
+                is RemoteInput.Key -> if (event.action == "down") keys.add(event.vk) else keys.remove(event.vk)
+                else -> Unit
+            }
+        }
+    }
+
+    /** An empty batch renews the lease. Use the same sender so a renewal can never overtake an up. */
+    suspend fun sendBatches(holdLeaseMs: Int = 0, send: suspend (List<RemoteInput>) -> Unit) {
+        val held = if (holdLeaseMs > 0) Held() else null
+        val interval = (holdLeaseMs / 2L).coerceAtLeast(1)
         var sentAt = 0L
         try {
             while (true) {
                 if (pending.isEmpty()) {
-                    wake.receive()
+                    if (held?.any == true) {
+                        val wait = interval - (System.nanoTime() - sentAt) / 1_000_000
+                        withTimeoutOrNull(wait) { wake.receive() }
+                        // A release queued at the timeout boundary takes priority.
+                        if (pending.isEmpty()) {
+                            sentAt = System.nanoTime()
+                            send(emptyList())
+                            continue
+                        }
+                    } else wake.receive()
                     sentAt = System.nanoTime()
                 }
                 wake.tryReceive()
@@ -122,6 +150,7 @@ internal class RemoteInputBatcher {
                 }
                 sentAt = System.nanoTime()
                 send(batch)
+                if (held != null) batch.forEach(held::track)
             }
         } finally {
             pending.clear()
