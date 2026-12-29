@@ -240,7 +240,7 @@ func TestBridgePublicFields(t *testing.T) {
 	c := launch(t, t.TempDir())
 	_, err := c.handle(request{Method: "add", Target: "media", Path: t.TempDir(), Permissions: files.Permissions{Browse: true}})
 	check(t, err)
-	for _, method := range []string{"devices", "shares", "state", "status"} {
+	for _, method := range []string{"devices", "shares", "state", "status", "update.status"} {
 		value, err := c.handle(request{Method: method})
 		check(t, err)
 		raw, err := json.Marshal(answer(1, value, nil))
@@ -298,9 +298,36 @@ func TestNativeWebView(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
 	original := javascript
-	defer func() { javascript = original }()
+	defer func(saved string) { javascript = saved }(original)
 	// Exercise actual DOM events, both languages, status and the QR renderer.
 	// Never trigger an approval or open an interactive dialog in a test.
+	// Exercise the update renderer and slug fallback without a network request,
+	// folder dialog or installer. Simulate a delayed, failed secondary panel.
+	original = strings.Replace(original, "  requestUpdate('status');", `
+ if (suggestedID('D:\\电影', []) !== 'share-1' ||
+     suggestedID('D:\\电影', [{shareId:'Share-1'}]) !== 'share-2') markFailure();
+ update = {state:'available', currentVersion:'1.1.0', availableVersion:'1.2.0', variant:'Full', notes:'<b>notes</b>'};
+ renderUpdate();
+ if ($('currentVersion').textContent !== 'v1.1.0' || $('installUpdate').hidden ||
+     !$('updateState').textContent.includes('v1.2.0 · Full') || $('releaseNotes').childElementCount) markFailure();
+ update = {...update, state:'downloading', downloadedBytes:3, totalBytes:4};
+ renderUpdate();
+ if ($('updateProgress').hidden || $('updateProgress').position !== 0.75) markFailure();
+ update = undefined;
+ requestUpdate('status');
+ const originalCall = call;
+ let failPanel;
+ call = (method, args) => method === 'trash' ? new Promise((_, reject) => {failPanel = reject;}) : originalCall(method, args);
+ navigate('trash');
+ window.finishPanel = async () => {
+   if (!connected) markFailure();
+   failPanel('adminFailed');
+   await Promise.resolve();
+   if (!connected) markFailure();
+   call = originalCall;
+   navigate('home');
+ };
+`, 1)
 	javascript = `
  let scriptFailed = false;
  const markFailure = () => { scriptFailed = true; };
@@ -311,6 +338,7 @@ func TestNativeWebView(t *testing.T) {
  const testTimer = setInterval(async () => {
    if (!document.querySelector('#ports').textContent.includes('/')) return;
    clearInterval(testTimer);
+   await window.finishPanel();
    const find = selector => document.querySelector(selector);
    const pause = () => new Promise(resolve => setTimeout(resolve, 100));
    document.querySelector('.langs button[lang="zh-CN"]').click();
@@ -318,6 +346,7 @@ func TestNativeWebView(t *testing.T) {
        !find('#sunshineRunning').getClientRects().length ||
        !['已开启', '未开启'].includes(find('#sunshineRunning').textContent) ||
        find('#shareCount').textContent !== '1' || find('#deviceCount').textContent !== '0') return;
+   if (find('#checkUpdate').textContent !== '检查更新' || find('#installUpdate').textContent !== '下载并安装更新') return;
    const remote = find('#remoteEnabled'), input = find('#remoteInput'), clip = find('#remoteClipboard');
    if (remote.disabled || remote.checked || !input.checked || !clip.checked || !find('#remoteSession').hidden ||
        find('[data-t="remoteEnabled"]').textContent !== '允许远程控制本机桌面' ||
@@ -336,6 +365,7 @@ func TestNativeWebView(t *testing.T) {
    while (toggle.disabled) await pause();
    if (!toggle.checked) return;
    find('.langs button[lang="en"]').click();
+   if (find('#checkUpdate').textContent !== 'Check for updates' || find('#installUpdate').textContent !== 'Download & Install') return;
    if (find('[data-t="remoteEnabled"]').textContent !== 'Allow remote desktop control' ||
        find('#remoteStop').textContent !== 'Stop remote control') return;
    find('#remoteStop').click();

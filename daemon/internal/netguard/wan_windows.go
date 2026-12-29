@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/windows"
+	"pane/daemon/internal/store"
 )
 
 type RemoteEndpoint struct {
@@ -36,7 +37,39 @@ func meshLabel(row *windows.MibIfRow2) string {
 }
 
 func globalIPv6(ip netip.Addr) bool {
-	return ip.Is6() && !ip.Is4In6() && ip.IsGlobalUnicast() && !ip.IsPrivate() && ip.Zone() == ""
+	return ip.Is6() && ip.As16()[0]&0xe0 == 0x20 && ip.Zone() == ""
+}
+
+// A STUN mapping never establishes consent to use an overlay.
+func PublicIPv4(ip netip.Addr) bool {
+	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() && !carrierNAT.Contains(ip) && ip.As4()[0] > 0 && ip.As4()[0] < 224
+}
+
+// Match the phone's authority and explicit mode checks. A single invalid
+// entry would cause it to discard the entire signed announcement.
+func ValidRemoteEndpoint(address, mode string) bool {
+	if address == "" || !store.ValidWANEndpoint(address) {
+		return false
+	}
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		host, _, _ := net.SplitHostPort(address)
+		label := strings.ToLower(host[strings.LastIndexByte(host, '.')+1:])
+		return (mode == IPv4 || mode == IPv6) && label != "local" && label != "localhost" && strings.ContainsAny(label, "abcdefghijklmnopqrstuvwxyz")
+	}
+	ip := ap.Addr()
+	if ip.Is6() && strings.Contains(address, ".") {
+		return false
+	}
+	switch mode {
+	case IPv4:
+		return PublicIPv4(ip)
+	case IPv6:
+		return globalIPv6(ip)
+	case Overlay:
+		return !ip.Is4In6() && (meshIP(ip) || ip.IsPrivate())
+	}
+	return false
 }
 
 func overlayAdapter(row *windows.MibIfRow2) bool {
@@ -92,7 +125,7 @@ func remoteEndpoints(adapters []LANAdapter, bind netip.AddrPort, allowOverlay bo
 				mode = IPv6
 			}
 		}
-		if mode == Overlay && !allowOverlay {
+		if mode == Overlay && !allowOverlay || !ValidRemoteEndpoint(custom, mode) {
 			custom = ""
 		} else {
 			out = append(out, RemoteEndpoint{custom, mode, port, "Custom"})
@@ -118,7 +151,7 @@ func remoteEndpoints(adapters []LANAdapter, bind netip.AddrPort, allowOverlay bo
 			}
 			switch {
 			case label != "" || meshIP(ip):
-				if !allowOverlay {
+				if !allowOverlay || !ValidRemoteEndpoint(address, Overlay) {
 					continue
 				}
 				source := label

@@ -26,6 +26,7 @@ import (
 	"pane/daemon/internal/signaling"
 	"pane/daemon/internal/store"
 	"pane/daemon/internal/transport/mtls"
+	"pane/daemon/internal/updater"
 )
 
 type Config struct {
@@ -45,6 +46,7 @@ type Server struct {
 	engine   *media.Engine
 	remoteDB *store.RemoteControlStore
 	remote   *remotedesktop.Manager
+	updates  *updater.Manager
 
 	pairing                        *admin.Pairing
 	pair                           *http.Server
@@ -65,6 +67,7 @@ type Server struct {
 	wanMu            sync.Mutex
 	wan              store.WANSettings
 	signals          *rendezvousWorker
+	resume           chan struct{}
 	signalWorkers    sync.WaitGroup
 	wanClients       map[net.Conn]*wanClient
 	feeds            map[string]*events.Ledger
@@ -100,6 +103,8 @@ func Start(c Config) (*Server, error) {
 		clients: make(map[context.Context]*client), wanClients: make(map[net.Conn]*wanClient), feeds: make(map[string]*events.Ledger),
 		playback: make(chan struct{}, 8), bulk: make(chan struct{}, 4),
 		thumb: make(chan struct{}, 4), filmstrip: make(chan struct{}, 2)}
+	s.updates = updater.New()
+	s.resume = make(chan struct{}, 1)
 	s.shutdown = sync.OnceValue(s.close)
 	ok := false
 	defer func() {
@@ -273,6 +278,7 @@ func (s *Server) ActiveConnections() int {
 
 func (s *Server) close() error {
 	s.closed.Store(true)
+	s.updates.Close()
 	if s.remote != nil {
 		s.remote.Close()
 	}

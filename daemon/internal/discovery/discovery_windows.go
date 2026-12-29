@@ -138,17 +138,17 @@ func monitor(info ServiceInfo, scan func() snapshot, listen func(link) (Transpor
 	if err != nil {
 		unsubscribe = func() {} // The periodic scan also covers missed notifications.
 	}
-	a := &Advertiser{}
+	a := &Advertiser{resume: make(chan struct{}, 1)}
 	type binding struct {
 		ips []netip.Addr
 		ad  *Advertiser
 	}
 	active := make(map[link]binding)
-	refresh := func() {
+	refresh := func(force bool) {
 		want := scan()
 		// Retire all stale records before any new cache-flush announcement.
 		for l, b := range active {
-			if !b.ad.Active() || !slices.Equal(b.ips, want[l]) {
+			if force || !b.ad.Active() || !slices.Equal(b.ips, want[l]) {
 				b.ad.Close()
 				delete(active, l)
 			}
@@ -167,20 +167,34 @@ func monitor(info ServiceInfo, scan func() snapshot, listen func(link) (Transpor
 		}
 		a.active.Store(len(active) > 0)
 	}
-	refresh()
+	refresh(false)
 	quit, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(15 * time.Second)
+		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		last := time.Now()
+		scanAt := last.Add(15 * time.Second)
 		for {
+			force := false
 			select {
 			case <-quit:
 				return
 			case <-ticker.C:
+				now := time.Now()
+				force = ResumeGap(last, now)
+				last = now
+				if !force && now.Before(scanAt) {
+					continue
+				}
+			case <-a.resume:
+				force = true
 			case <-changed:
+				force = ResumeGap(last, time.Now())
 			}
-			refresh()
+			last = time.Now()
+			scanAt = last.Add(15 * time.Second)
+			refresh(force)
 		}
 	}()
 	a.stop = sync.OnceValue(func() error {

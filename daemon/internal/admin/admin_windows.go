@@ -23,6 +23,7 @@ import (
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/netguard"
 	"pane/daemon/internal/store"
+	"pane/daemon/internal/updater"
 )
 
 type endpoint struct {
@@ -65,6 +66,33 @@ func (u RemoteControlUpdate) Apply(v *store.RemoteControlSettings) {
 	}
 	if u.AllowClipboard != nil {
 		v.AllowClipboard = *u.AllowClipboard
+	}
+}
+
+// Nil leaves a field unchanged. An explicit empty string or array clears it.
+type WANUpdate struct {
+	Enabled        *bool     `json:"enabled,omitzero"`
+	AllowOverlay   *bool     `json:"allowOverlay,omitzero"`
+	CustomEndpoint *string   `json:"customEndpoint,omitzero"`
+	SignalURL      *string   `json:"signalUrl,omitzero"`
+	STUNServers    *[]string `json:"stunServers,omitzero"`
+}
+
+func (u WANUpdate) Apply(v *store.WANSettings) {
+	if u.Enabled != nil {
+		v.Enabled = *u.Enabled
+	}
+	if u.AllowOverlay != nil {
+		v.AllowOverlay = *u.AllowOverlay
+	}
+	if u.CustomEndpoint != nil {
+		v.CustomEndpoint = *u.CustomEndpoint
+	}
+	if u.SignalURL != nil {
+		v.SignalURL = *u.SignalURL
+	}
+	if u.STUNServers != nil {
+		v.STUNServers = *u.STUNServers
 	}
 }
 
@@ -156,7 +184,7 @@ func Listen(dir, addr string, handler http.Handler) (*Server, error) {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			method := http.MethodPost
-			if r.URL.Path == "/wan/status" {
+			if r.URL.Path == "/wan/status" || r.URL.Path == "/update/status" {
 				method = http.MethodGet
 			}
 			if r.TLS == nil || r.Method != method || !loopback(r.RemoteAddr) || r.Host != record.Address ||
@@ -220,6 +248,20 @@ func (c *Client) UpdateShare(ctx context.Context, req ShareUpdateRequest) (store
 	return share, err
 }
 
+func (c *Client) Update(ctx context.Context, action string) (updater.Status, error) {
+	var status updater.Status
+	var err error
+	switch action {
+	case "status":
+		err = c.request(ctx, http.MethodGet, "update/status", nil, &status)
+	case "check", "install":
+		err = c.Call(ctx, "update/"+action, nil, &status)
+	default:
+		err = ErrAdmin
+	}
+	return status, err
+}
+
 func (c *Client) WANStatus(ctx context.Context) (WANStatus, error) {
 	var status WANStatus
 	err := c.request(ctx, http.MethodGet, "wan/status", nil, &status)
@@ -227,6 +269,10 @@ func (c *Client) WANStatus(ctx context.Context) (WANStatus, error) {
 }
 
 func (c *Client) UpdateWAN(ctx context.Context, req store.WANSettings) (WANStatus, error) {
+	return c.PatchWAN(ctx, WANUpdate{&req.Enabled, &req.AllowOverlay, &req.CustomEndpoint, &req.SignalURL, &req.STUNServers})
+}
+
+func (c *Client) PatchWAN(ctx context.Context, req WANUpdate) (WANStatus, error) {
 	var status WANStatus
 	err := c.Call(ctx, "wan/update", req, &status)
 	return status, err

@@ -30,12 +30,29 @@ type Transport interface {
 
 type Advertiser struct {
 	stop   func() error
+	resume chan struct{}
 	active atomic.Bool
 }
 
 // Active reports whether discovery currently has a working socket. A Windows
 // advertiser can be waiting for a network at sign-in or after disconnect.
 func (a *Advertiser) Active() bool { return a != nil && a.active.Load() }
+
+// Resume asks the monitor to replace even unchanged group memberships.
+func (a *Advertiser) Resume() {
+	if a != nil {
+		select {
+		case a.resume <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Wall time includes sleep even on systems whose monotonic clock pauses.
+func ResumeGap(previous, now time.Time) bool {
+	elapsed := now.Round(0).Sub(previous.Round(0))
+	return elapsed >= 4*time.Second || elapsed < 0
+}
 
 func (a *Advertiser) Close() error {
 	err := a.stop()

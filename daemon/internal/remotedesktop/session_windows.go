@@ -47,8 +47,13 @@ func (r Request) spec(monitors []Monitor) (CaptureSpec, error) {
 		slices.Contains([]int{15, 30, 60}, r.FPS) && r.BitrateKbps >= 500 && r.BitrateKbps <= 20000 {
 		for _, m := range monitors {
 			if m.Index == r.MonitorIndex && m.Width >= 64 && m.Height >= 64 {
-				w := min(r.MaxWidth, m.Width) &^ 1
-				h := max(64, 2*((w*m.Height+m.Width)/(2*m.Width)))
+				maxW, maxH := r.MaxWidth, r.MaxWidth*9/16
+				if m.Height > m.Width {
+					maxW, maxH = maxH, maxW
+				}
+				scale := min(1.0, float64(maxW)/float64(m.Width), float64(maxH)/float64(m.Height))
+				even := func(n int) int { return max(64, min(n, int(float64(n)*scale+1))&^1) }
+				w, h := even(m.Width), even(m.Height)
 				return CaptureSpec{m, w, h, r.FPS, r.BitrateKbps}, nil
 			}
 		}
@@ -72,7 +77,7 @@ type session struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	done            chan struct{}
-	frames          chan Frame
+	frames          *frameQueue
 	held            pressed
 	attached        bool
 	idle            *time.Timer
@@ -81,13 +86,15 @@ type session struct {
 // Manager serializes admission, settings changes and side effects. Capture
 // and network writes run outside the lock and observe the session context.
 type Manager struct {
-	mu       sync.Mutex
-	desktop  Desktop
-	db       *store.RemoteControlStore
-	power    *lifecycle.PowerGuard
-	settings store.RemoteControlSettings
-	active   *session
-	closed   bool
+	mu                  sync.Mutex
+	clipboardIO         sync.Mutex
+	clipboardGeneration uint64 // protected by mu, invalidates even a revoke followed by a new grant
+	desktop             Desktop
+	db                  *store.RemoteControlStore
+	power               *lifecycle.PowerGuard
+	settings            store.RemoteControlSettings
+	active              *session
+	closed              bool
 }
 
 func NewManager(db *store.RemoteControlStore, power *lifecycle.PowerGuard, desktop Desktop) (*Manager, error) {
@@ -124,6 +131,9 @@ func (m *Manager) Update(change func(*store.RemoteControlSettings)) error {
 	}
 	v := m.settings
 	change(&v)
+	if v.AllowClipboard != m.settings.AllowClipboard {
+		m.clipboardGeneration++
+	}
 	if !v.Enabled {
 		m.stopLocked()
 	} else if !v.AllowInput && m.active != nil {
@@ -210,7 +220,7 @@ func (m *Manager) begin(link context.Context, device string, r Request) (*sessio
 	ctx, cancel := context.WithCancel(link)
 	mon := spec.Monitor
 	s := &session{device: device, monitor: mon, bounds: virtualBounds(monitors), lease: lease,
-		ctx: ctx, cancel: cancel, done: make(chan struct{}), frames: make(chan Frame, 3),
+		ctx: ctx, cancel: cancel, done: make(chan struct{}), frames: newFrameQueue(),
 		info: SessionInfo{SessionID: crypto.Nonce(), MonitorIndex: mon.Index, SourceWidth: mon.Width, SourceHeight: mon.Height,
 			StreamWidth: spec.Width, StreamHeight: spec.Height, FPS: r.FPS, AllowInput: m.settings.AllowInput, AllowClipboard: m.settings.AllowClipboard}}
 	m.active = s
@@ -231,7 +241,9 @@ func (m *Manager) Start(ctx, link context.Context, device string, r Request) (Se
 			if s.ctx.Err() != nil {
 				return s.ctx.Err()
 			}
-			enqueue(s.frames, f)
+			if !s.frames.enqueue(f) {
+				return nil
+			}
 			if first {
 				ready <- encoder
 				first = false
@@ -295,7 +307,8 @@ func (m *Manager) owned(device, id string) bool {
 
 type Stream struct {
 	Info    SessionInfo
-	Frames  <-chan Frame
+	Ready   <-chan struct{}
+	Next    func() (Frame, bool)
 	Context context.Context
 }
 
@@ -311,7 +324,7 @@ func (m *Manager) Attach(device, id string) (Stream, error) {
 	}
 	s.attached = true
 	s.idle.Stop()
-	return Stream{s.info, s.frames, s.ctx}, nil
+	return Stream{s.info, s.frames.ready, s.frames.next, s.ctx}, nil
 }
 
 func (m *Manager) Input(device, id string, events []Event) error {
@@ -347,28 +360,76 @@ func (m *Manager) Input(device, id string, events []Event) error {
 }
 
 // A nil text reads the clipboard. An explicit empty string clears its text.
-func (m *Manager) Clipboard(device, id string, text *string) (string, error) {
+func (m *Manager) Clipboard(ctx context.Context, device, id string, text *string) (string, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !m.owned(device, id) {
+		m.mu.Unlock()
 		return "", ErrSession
 	}
-	if !m.settings.Enabled || !m.settings.AllowClipboard || !m.active.info.AllowClipboard {
+	s, generation := m.active, m.clipboardGeneration
+	allowed := m.settings.Enabled && m.settings.AllowClipboard && s.info.AllowClipboard
+	m.mu.Unlock()
+	if !allowed {
 		return "", ErrClipboard
 	}
-	if !m.desktop.Operable() {
-		m.stopLocked()
-		return "", ErrUnavailable
+	if text != nil && !validClipboard(*text) {
+		return "", crypto.ErrWire
 	}
-	if text != nil {
-		if !validClipboard(*text) {
-			return "", crypto.ErrWire
-		}
-		return "", m.desktop.Clipboard.Write(*text)
-	}
-	value, err := m.desktop.Clipboard.Read()
-	if !validClipboard(value) {
+
+	// A delayed-render owner can block GetClipboardData indefinitely. Neither
+	// session teardown nor another request should queue behind that owner.
+	if !m.clipboardIO.TryLock() {
 		return "", errClipboard
 	}
-	return value, err
+	check := func() error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if ctx.Err() != nil || m.active != s || !m.owned(device, id) {
+			return ErrSession
+		}
+		if generation != m.clipboardGeneration || !m.settings.Enabled || !m.settings.AllowClipboard {
+			return ErrClipboard
+		}
+		if !m.desktop.Operable() {
+			m.stopLocked()
+			return ErrUnavailable
+		}
+		return nil
+	}
+	// Device revocation drains outstanding HTTP handlers. Detach a stalled
+	// Windows call on cancellation, but keep the single slot until it exits.
+	type result struct {
+		value string
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var r result
+		if r.err = check(); r.err == nil {
+			if text != nil {
+				r.err = m.desktop.Clipboard.Write(*text, check)
+			} else {
+				r.value, r.err = m.desktop.Clipboard.Read()
+				if r.err == nil && !validClipboard(r.value) {
+					r.err = errClipboard
+				}
+			}
+		}
+		m.clipboardIO.Unlock()
+		done <- r
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ErrSession
+	case <-s.ctx.Done():
+		return "", ErrSession
+	case r := <-done:
+		if stale := check(); stale != nil {
+			return "", stale
+		}
+		if r.err != nil {
+			return "", r.err
+		}
+		return r.value, nil
+	}
 }

@@ -93,6 +93,16 @@
       <label class="row"><input type="checkbox" id="remoteClipboard" disabled><span data-t="remoteClipboard"></span></label>
     </div>
   </article>
+  <article class="updates">
+    <div class="row">
+      <h2 data-t="softwareUpdate"></h2><span class="badge" id="currentVersion">—</span>
+      <button id="checkUpdate" data-t="checkUpdate"></button>
+    </div>
+    <p role="status" id="updateState"></p>
+    <p id="releaseNotes" dir="auto" hidden></p>
+    <progress id="updateProgress" aria-labelledby="updateState" hidden></progress>
+    <button id="installUpdate" class="primary" data-t="installUpdate" hidden></button>
+  </article>
   <div class="fingerprint row"><span data-t="pin"></span><code id="pin">—</code><button class="link" id="copyPin" data-t="full"></button></div>
 </section>
 <section id="pair" hidden>

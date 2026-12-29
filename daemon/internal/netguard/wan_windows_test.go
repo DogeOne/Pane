@@ -185,3 +185,19 @@ func TestFirewallRuleDetection(t *testing.T) {
 		t.Fatal(info)
 	}
 }
+
+func TestRemoteEndpointAuthority(t *testing.T) {
+	for _, addr := range []string{"100.64.0.1:443", "100.127.255.255:443", "192.168.0.1:80", "169.254.1.2:80", "127.0.0.1:80", "0.2.3.4:443", "240.0.0.2:443", "a.local:80", "b.localhost:80", "bad.123:80", "[::ffff:203.0.113.1]:443", "[2001:db8::1]:443"} {
+		if ValidRemoteEndpoint(addr, IPv4) {
+			t.Fatal(addr)
+		}
+	}
+	for _, addr := range []string{"100.63.255.255:443", "100.128.0.0:443", "home.example:80"} {
+		if !ValidRemoteEndpoint(addr, IPv4) {
+			t.Fatal(addr)
+		}
+	}
+	if !ValidRemoteEndpoint("100.64.0.1:443", Overlay) || ValidRemoteEndpoint("[2001:db8::1.2.3.4]:80", IPv6) {
+		t.Fatal("mode mismatch")
+	}
+}

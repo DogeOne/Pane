@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -17,11 +18,13 @@ import (
 
 	"pane/daemon/internal/files"
 	"pane/daemon/internal/media"
+	"pane/daemon/internal/netguard"
 	"pane/daemon/internal/p2p"
 	"pane/daemon/internal/scheduler"
 	"pane/daemon/internal/signaling"
 	"pane/daemon/internal/signalrelay"
 	"pane/daemon/internal/store"
+	"pane/daemon/internal/stun"
 )
 
 func localSTUN(t *testing.T) string {
@@ -169,9 +172,7 @@ func TestRendezvousWorker(t *testing.T) {
 	if first.Nonce == second.Nonce {
 		t.Fatal("cached query reply")
 	}
-	host.wanMu.Lock()
-	trigger(host.signals.changed)
-	host.wanMu.Unlock()
+	host.Resume()
 	announce(w.CustomEndpoint)
 	w.CustomEndpoint = "new.example:443"
 	_, err = a.UpdateWAN(ctx, w)
@@ -466,4 +467,73 @@ func TestRendezvousEpochRollover(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestSTUNDoesNotOverrideLocalAuthority(t *testing.T) {
+	w := &rendezvousWorker{bind: netip.MustParseAddrPort("127.0.0.1:44771")}
+	w.current.Store(&signaling.Rendezvous{NATType: stun.IPv6Direct, Endpoints: []signaling.Endpoint{{Mode: netguard.IPv4, Address: "home.example:443"}}})
+	for _, ip := range []string{"100.64.0.0", "100.127.255.255", "127.0.0.1", "169.254.1.2", "10.0.1.1", "224.0.0.1", "::1"} {
+		if w.acceptProbe(stun.Result{NATType: stun.Cone, Mapped: netip.AddrPortFrom(netip.MustParseAddr(ip), 3456)}) {
+			t.Fatal(ip)
+		}
+	}
+	r := stun.Result{NATType: stun.Cone, Mapped: netip.MustParseAddrPort("203.0.113.1:9999")}
+	if !w.acceptProbe(r) || w.acceptProbe(r) {
+		t.Fatal("publish only new hints")
+	}
+	got := w.snapshot()
+	if got.NATType != stun.IPv6Direct || len(got.Endpoints) != 2 || got.Endpoints[0].Address != "203.0.113.1:44771" || got.Endpoints[1].Address != "home.example:443" {
+		t.Fatal(got)
+	}
+}
+
+func TestAnnounceBeforeSTUN(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	must(t, err)
+	defer conn.Close()
+	relay := httptest.NewServer(signalrelay.New(signalrelay.Config{}))
+	defer relay.Close()
+	host, a := launch(t, t.TempDir())
+	defer host.Close()
+	phone, mail := rendezvousPhone(t, host, relay.URL)
+	id := host.db.LocalID()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w := store.WANSettings{Enabled: true, SignalURL: relay.URL, CustomEndpoint: "home.example:443", STUNServers: []string{conn.LocalAddr().String()}}
+	_, err = a.UpdateWAN(ctx, w)
+	must(t, err)
+	var req [20]byte
+	must(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, from, err := conn.ReadFromUDP(req[:])
+	must(t, err)
+	var cursor uint64
+	var ch string
+	read := func(want int) {
+		t.Helper()
+		for {
+			channel, err := mail.Channel(id, time.Now())
+			must(t, err)
+			if channel != ch {
+				ch = channel
+				cursor = 0
+			}
+			batch, after, err := mail.Poll(ctx, ch, cursor, 1)
+			must(t, err)
+			cursor = after
+			for _, wire := range batch {
+				c, err := signaling.VerifyRendezvous(phone, id, wire)
+				must(t, err)
+				if len(c.Endpoints) == want && c.Endpoints[want-1].Address == w.CustomEndpoint {
+					return
+				}
+			}
+		}
+	}
+	// A blocking probe would have timed out before this reply, making
+	// the second announcement impossible.
+	read(1)
+	req[0], req[3] = 1, 12
+	_, err = conn.WriteToUDP(append(req[:], 0, 1, 0, 8, 0, 1, 0x30, 0x39, 203, 0, 113, 44), from)
+	must(t, err)
+	read(2)
 }

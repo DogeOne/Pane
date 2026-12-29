@@ -20,17 +20,29 @@ import (
 type testDesktop struct {
 	mu                  sync.Mutex
 	text                string
+	noText              atomic.Bool
+	reading, resume     chan struct{}
 	events              []rd.Input
 	unavailable, locked atomic.Bool
 	running             atomic.Int32
 }
 
 func (f *testDesktop) Read() (string, error) {
+	if f.reading != nil {
+		close(f.reading)
+		<-f.resume
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.noText.Load() {
+		return "", rd.ErrClipboardEmpty
+	}
 	return f.text, nil
 }
-func (f *testDesktop) Write(text string) error {
+func (f *testDesktop) Write(text string, check func() error) error {
+	if err := check(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.text = text
@@ -185,6 +197,13 @@ func TestRemoteControlHTTP2(t *testing.T) {
 	if heartbeat.Flags != 0 || len(heartbeat.Payload) != 0 || heartbeat.PTSUs < 1500000 {
 		t.Fatal(heartbeat)
 	}
+	f.noText.Store(true)
+	var empty map[string]string
+	p.raw("GET", clipboard, nil, &empty, 409)
+	if empty["code"] != "clipboard_no_text" || len(empty) != 1 {
+		t.Fatal(empty)
+	}
+	f.noText.Store(false)
 	for _, text := range []string{"读写中文 😀", strings.Repeat("a", 65536), strings.Repeat("\n", 65536), ""} {
 		p.raw("POST", "remote-desktop/clipboard", map[string]string{"sessionId": id, "text": text}, nil, 204)
 		var out map[string]string
@@ -266,5 +285,42 @@ func TestRemoteControlTeardown(t *testing.T) {
 				t.Fatal("session resource leak")
 			}
 		})
+	}
+}
+
+func TestBlockedClipboardRevocation(t *testing.T) {
+	s, a, f := remoteHost(t)
+	f.reading, f.resume = make(chan struct{}), make(chan struct{})
+	defer close(f.resume)
+	p := remotePhone(t, s, a, "phone")
+	must(t, a.Call(t.Context(), "remote-control/update", enabled, nil))
+	id := remoteStart(t, p)
+	p.raw("POST", "remote-desktop/input", holdInputs(id), nil, 204)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		res, err := p.http.Get("https://" + p.addr + "/v1/remote-desktop/clipboard?sessionId=" + id)
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode == 200 {
+				t.Error("returned clipboard after revoke")
+			}
+		}
+	}()
+	select {
+	case <-f.reading:
+	case <-time.After(3 * time.Second):
+		t.Fatal("clipboard did not start")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	must(t, a.Call(ctx, "revoke", admin.ID{ID: "phone"}, nil))
+	if s.RemoteControlActive() || !f.released() {
+		t.Fatal("inputs held after revocation")
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("request still blocked")
 	}
 }

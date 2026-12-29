@@ -2,9 +2,12 @@ package remotedesktop
 
 import (
 	"bytes"
+	"context"
 	"io"
+	"os/exec"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func nal(parts ...byte) []byte {
@@ -76,18 +79,90 @@ func TestPacketCodec(t *testing.T) {
 }
 
 func TestBackpressure(t *testing.T) {
-	q := make(chan Frame, 3)
-	for i, flag := range []byte{FlagConfig, FlagKeyframe, 0, 0, 0, FlagKeyframe, 0, 0, 0} {
-		enqueue(q, Frame{Payload: nal(byte(i)), Flags: flag, PTSUs: uint64(i)})
+	q := newFrameQueue()
+	put := func(i uint64, key bool) {
+		f := Frame{PTSUs: i}
+		if key {
+			f.Flags = FlagKeyframe
+		}
+		q.enqueue(f)
 	}
-	for _, pts := range []uint64{0, 5, 8} {
-		select {
-		case f := <-q:
-			if f.PTSUs != pts {
-				t.Fatal(f)
-			}
-		default:
-			t.Fatal("missing", pts)
+	for i := range uint64(6) {
+		put(i, i == 0)
+	}
+	if f, ok := q.next(); !ok || f.PTSUs != 0 {
+		t.Fatal("lost queued IDR", f)
+	}
+	put(6, false)
+	if _, ok := q.next(); ok {
+		t.Fatal("sent broken delta chain")
+	}
+	put(7, true)
+	put(8, false)
+	put(9, false)
+	put(10, true)
+	put(11, false)
+	for _, want := range []uint64{10, 11} {
+		if f, ok := q.next(); !ok || f.PTSUs != want {
+			t.Fatal(f, want)
 		}
 	}
+}
+
+func TestFFmpegOverflowPictures(t *testing.T) {
+	path, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	run := func(in []byte, args ...string) []byte {
+		cmd := exec.CommandContext(ctx, path, append([]string{"-v", "error", "-xerror"}, args...)...)
+		cmd.Stdin = bytes.NewReader(in)
+		var diag bytes.Buffer
+		cmd.Stderr = &diag
+		b, err := cmd.Output()
+		if err != nil || diag.Len() != 0 {
+			t.Fatalf("ffmpeg: %v %s", err, &diag)
+		}
+		return b
+	}
+	src := run(nil, "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=15", "-frames:v", "50", "-c:v", "libx264", "-g", "10", "-bf", "0", "-sc_threshold", "0", "-f", "h264", "pipe:1")
+	decode := func(in []byte) []byte {
+		return run(in, "-f", "h264", "-i", "pipe:0", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1")
+	}
+	ref := decode(src)
+	const size = 160 * 96 * 3 / 2
+	if len(ref) != 50*size {
+		t.Fatal(len(ref))
+	}
+	q := newFrameQueue()
+	var wire, want []byte
+	drain := func() {
+		for {
+			f, ok := q.next()
+			if !ok {
+				return
+			}
+			wire = append(wire, f.Payload...)
+			want = append(want, ref[f.PTSUs*size:(f.PTSUs+1)*size]...)
+		}
+	}
+	var i uint64
+	err = SplitAnnexB(bytes.NewReader(src), func(f Frame) error {
+		f.PTSUs = i
+		q.enqueue(f)
+		if i < 2 || i >= 7 && i < 20 || i >= 25 {
+			drain()
+		}
+		i++
+		return nil
+	})
+	if err != nil || i != 50 || len(want) >= len(ref) || len(want) < 25*size {
+		t.Fatal(i, len(want)/size, err)
+	}
+	if got := decode(wire); !bytes.Equal(got, want) {
+		t.Fatalf("decoded pictures differ after overflow: got %d, want %d", len(got)/size, len(want)/size)
+	}
+	t.Logf("compared %d decoded pictures across two overflows", len(want)/size)
 }

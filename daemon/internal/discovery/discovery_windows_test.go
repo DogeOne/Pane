@@ -243,5 +243,14 @@ func TestWindowsRefreshFallback(t *testing.T) {
 		if !a.Active() || attempts != 2 {
 			t.Fatal("did not recover after failed bind")
 		}
+		a.Resume()
+		synctest.Wait()
+		if attempts != 3 || !a.Active() {
+			t.Fatal("unchanged membership not replaced")
+		}
+		now := time.Now()
+		if ResumeGap(now, now.Add(time.Second)) || !ResumeGap(now, now.Add(time.Minute)) {
+			t.Fatal("resume detection")
+		}
 	})
 }

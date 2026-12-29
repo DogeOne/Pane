@@ -8,7 +8,6 @@ import (
 
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/files"
-	"pane/daemon/internal/store"
 )
 
 //go:embed ui/index.html
@@ -40,7 +39,7 @@ type request struct {
 	IDs           []string                   `json:"ids"`
 	Path          string                     `json:"path"`
 	Permissions   files.Permissions          `json:"permissions"`
-	WAN           *store.WANSettings         `json:"wan"`
+	WAN           *admin.WANUpdate           `json:"wan"`
 	RemoteControl *admin.RemoteControlUpdate `json:"remoteControl"`
 }
 type reply struct {
@@ -70,16 +69,20 @@ func (c *Controller) handle(r request) (any, error) {
 	switch r.Method {
 	case "status":
 		return c.Status()
-	case "remoteControl.update", "remoteControl.stop":
-		var status admin.RemoteControlStatus
-		var err error
-		if r.Method == "remoteControl.stop" {
-			err = c.call("remote-control/stop", nil, &status)
-		} else if r.RemoteControl != nil {
-			err = c.call("remote-control/update", r.RemoteControl, &status)
-		} else {
+	case "update.status", "update.check", "update.install":
+		status, err := c.client.Update(c.ctx, strings.TrimPrefix(r.Method, "update."))
+		if err != nil {
 			return nil, errAdmin
 		}
+		return status, nil
+	case "remoteControl.stop":
+		return c.host.StopRemoteControl(), nil
+	case "remoteControl.update":
+		var status admin.RemoteControlStatus
+		if r.RemoteControl == nil {
+			return nil, errAdmin
+		}
+		err := c.call("remote-control/update", r.RemoteControl, &status)
 		return status, err
 	case "setAutostart":
 		if r.Enabled == nil {
@@ -89,11 +92,8 @@ func (c *Controller) handle(r request) (any, error) {
 	case "wan.status":
 		return c.WANStatus()
 	case "wan.update":
-		if r.WAN == nil {
+		if r.WAN == nil || *r.WAN == (admin.WANUpdate{}) {
 			return nil, errAdmin
-		}
-		if len(r.WAN.STUNServers) > 4 || len(r.WAN.SignalURL) > 512 {
-			return nil, errSignalSettings
 		}
 		return c.UpdateWAN(*r.WAN)
 	case "shares":
@@ -128,13 +128,27 @@ func (c *Controller) handle(r request) (any, error) {
 	return nil, errAdmin
 }
 
-// Serialize mutations off the STA. Only the window thread touches COM.
-func (w *window) serveRequests(done <-chan struct{}) {
+// Separate bounded queues prevent slow panel work (including shell recycle)
+// from delaying host status or an emergency stop. COM stays on the STA.
+func (w *window) queue(method string) chan request {
+	switch method {
+	case "remoteControl.stop":
+		return w.stops
+	case "status", "setAutostart", "remoteControl.update":
+		return w.hostRequests
+	case "update.status", "update.install", "update.check":
+		return w.updates
+	default:
+		return w.requests
+	}
+}
+
+func (w *window) serveRequests(done <-chan struct{}, requests <-chan request) {
 	for {
 		select {
 		case <-done:
 			return
-		case r := <-w.requests:
+		case r := <-requests:
 			value, err := w.c.handle(r)
 			select {
 			case <-done:

@@ -60,7 +60,7 @@ type window struct {
 	key                                                string
 	browser                                            *browserController
 	view                                               *webView
-	requests                                           chan request
+	requests, hostRequests, stops, updates             chan request
 	replies                                            chan reply
 	pickID                                             uint32
 	err                                                error
@@ -147,7 +147,11 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	if e != nil || attr&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || attr&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return errRuntime
 	}
-	w := &window{c: c, chinese: chineseLocale(), key: crypto.Nonce(), requests: make(chan request, 32), replies: make(chan reply, 32)}
+	w := &window{
+		c: c, chinese: chineseLocale(), key: crypto.Nonce(),
+		requests: make(chan request, 32), hostRequests: make(chan request, 8),
+		stops: make(chan request, 1), updates: make(chan request, 4), replies: make(chan reply, 32),
+	}
 	return w.run(ctx, name, profile, cfg.StartMinimized)
 }
 
@@ -216,7 +220,9 @@ func (w *window) run(ctx context.Context, name, profile string, hidden bool) err
 			}
 		}
 	})
-	wg.Go(func() { w.serveRequests(done) })
+	for _, q := range []chan request{w.requests, w.hostRequests, w.stops, w.updates} {
+		wg.Go(func() { w.serveRequests(done, q) })
+	}
 	defer func() { close(done); w.c.cancel(); wg.Wait() }()
 	get := user32.NewProc("GetMessageW")
 	translate := user32.NewProc("TranslateMessage")
@@ -248,6 +254,11 @@ func dispatch(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	if ok {
 		w := v.(*window)
 		switch msg {
+		case 0x218: // WM_POWERBROADCAST
+			if wp == 0x12 { // PBT_APMRESUMEAUTOMATIC
+				w.c.host.Resume()
+			}
+			return 1
 		case wmRestore:
 			w.restore()
 			return 0

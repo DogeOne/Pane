@@ -24,31 +24,34 @@ func TestWANPanel(t *testing.T) {
 	if _, ok = parseRequest(raw, "other"); ok {
 		t.Fatal("accepted invalid bridge key")
 	}
+	var expected store.WANSettings
+	r.WAN.Apply(&expected)
 	got, err := c.handle(r)
 	check(t, err)
-	if !got.(admin.WANStatus).Settings.Equal(*r.WAN) {
+	if !got.(admin.WANStatus).Settings.Equal(expected) {
 		t.Fatal(got)
 	}
-	for _, invalid := range []request{{Method: "wan.update"}, {Method: "wan.update", WAN: &store.WANSettings{CustomEndpoint: "invalid"}}} {
+	for _, invalid := range []request{{Method: "wan.update"}, {Method: "wan.update", WAN: &admin.WANUpdate{CustomEndpoint: new("invalid")}}} {
 		if _, err = c.handle(invalid); err == nil {
 			t.Fatal("invalid update accepted")
 		}
 	}
 	got, err = c.handle(request{Method: "wan.status"})
 	check(t, err)
-	if !got.(admin.WANStatus).Settings.Equal(*r.WAN) {
+	if !got.(admin.WANStatus).Settings.Equal(expected) {
 		t.Fatal("invalid edit changed state")
 	}
-	r.WAN.Enabled = false
-	r.WAN.SignalURL = "https://relay.example"
-	r.WAN.STUNServers = []string{"stun:stun.example:3478"}
+	r.WAN.Enabled = new(false)
+	r.WAN.SignalURL = new("https://relay.example")
+	r.WAN.STUNServers = &[]string{"stun:stun.example:3478"}
 	got, err = c.handle(r)
 	check(t, err)
+	r.WAN.Apply(&expected)
 	status := got.(admin.WANStatus)
-	if !status.Settings.Equal(*r.WAN) || status.SignalConnected || status.NATType != "unknown" {
+	if !status.Settings.Equal(expected) || status.SignalConnected || status.NATType != "unknown" {
 		t.Fatal(status)
 	}
-	r.WAN.STUNServers = []string{"turn:relay.example:443"}
+	r.WAN.STUNServers = &[]string{"turn:relay.example:443"}
 	if _, err = c.handle(r); err != errSignalSettings {
 		t.Fatal("expected invalidSignal", err)
 	}
