@@ -1,4 +1,4 @@
-// Command panectl administers the local user's running paned instance.
+// Command panectl administers paned and can inspect blocked shares offline.
 package main
 
 import (
@@ -39,6 +39,10 @@ panectl [--data-dir DIR] remote-control enable [--no-input] [--no-clipboard]
 panectl [--data-dir DIR] remote [enable | set] [--signal-url HTTPS_ORIGIN | --clear-signal-url] [--stun host:port,...]
 Use --stun= to clear all STUN servers. The same options are available under wan.
 panectl [--data-dir DIR] share list | remove SHARE
+panectl share repair [--data-dir DIR] [--forget SHARE] [--human]
+panectl share forget-unavailable SHARE [--data-dir DIR] [--human]
+Offline repair requires a stopped daemon. Inspect before forgetting a share.
+Exit 0 means no unavailable shares remain, 2 means some remain, 1 means failure.
 panectl [--data-dir DIR] share add SHARE PATH [--browse --search --stat --preview --download --upload --organize --recycle]
 panectl [--data-dir DIR] share update SHARE [--browse --search --stat --preview --download --upload --organize --recycle]
 panectl [--data-dir DIR] trash list | restore ID | recycle ID [ID ...] | prune
@@ -49,6 +53,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil && !errors.Is(err, flag.ErrHelp) {
+		if errors.Is(err, errUnavailable) {
+			os.Exit(2)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -126,6 +133,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return errors.New(usage)
 		}
 	case cmd == "share" && len(args) >= 2:
+		if args[1] == "repair" || args[1] == "forget-unavailable" {
+			return repairShares(*dir, args[1:], out)
+		}
 		cmd += "/" + args[1]
 		switch {
 		case cmd == "share/list" && len(args) == 2:

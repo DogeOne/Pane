@@ -64,7 +64,12 @@ func TestTrashStorage(t *testing.T) {
 	must(err)
 	all, err := s.ListTrash()
 	must(err)
-	if len(all) != 2 || all[0] != folder || all[1] != b {
+	// Consecutive Windows clock reads can tie. ListTrash then sorts by ID.
+	first, second := folder, b
+	if folder.TaggedAt.Equal(b.TaggedAt) && b.ID < folder.ID {
+		first, second = b, folder
+	}
+	if len(all) != 2 || all[0] != first || all[1] != second {
 		t.Fatal(all)
 	}
 	paths, err := s.TrashPaths()

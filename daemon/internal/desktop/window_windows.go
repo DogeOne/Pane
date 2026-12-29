@@ -205,6 +205,8 @@ func (w *window) run(ctx context.Context, name, profile string, hidden bool) err
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		started := w.c.started
+		var failures <-chan error
 		for {
 			select {
 			case <-done:
@@ -212,7 +214,10 @@ func (w *window) run(ctx context.Context, name, profile string, hidden bool) err
 			case <-ctx.Done():
 				postMessage.Call(w.hwnd, wmStop, 0, 0)
 				return
-			case <-w.c.host.Errors():
+			case <-started:
+				started = nil
+				failures = w.c.host.Errors()
+			case <-failures:
 				postMessage.Call(w.hwnd, wmStop, 1, 0)
 				return
 			case <-w.c.compare:
@@ -255,7 +260,7 @@ func dispatch(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		w := v.(*window)
 		switch msg {
 		case 0x218: // WM_POWERBROADCAST
-			if wp == 0x12 { // PBT_APMRESUMEAUTOMATIC
+			if wp == 0x12 && w.c.running.Load() { // PBT_APMRESUMEAUTOMATIC
 				w.c.host.Resume()
 			}
 			return 1

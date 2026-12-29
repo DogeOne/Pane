@@ -197,7 +197,22 @@ func Listen(dir, addr string, handler http.Handler) (*Server, error) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+			// Reject oversize requests before dispatch, even for routes that
+			// do not read the body. Only chunked bodies need pre-buffering.
+			const limit = 64 << 10
+			if r.ContentLength > limit {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+			if r.ContentLength < 0 {
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(data))
+			}
 			handler.ServeHTTP(w, r)
 		}),
 	}

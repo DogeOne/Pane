@@ -113,6 +113,17 @@
     approve:['确认配对','Confirm Pairing'], reject:['拒绝','Reject'], succeeded:['配对成功','Phone paired'], rejected:['已拒绝配对','Pairing rejected'],
     expired:['二维码已过期，请重新生成。','This code expired. Generate a new one.'], error:['配对已中断，请重试。','Pairing interrupted. Try again.'],
     shareID:['共享 ID','Share ID'], path:['本地文件夹','Local folder'], pick:['选择文件夹','Pick Folder'], add:['添加共享','Add Share'],
+    recovery:['启动修复','Startup recovery'], servicePaused:['共享服务尚未启动','Sharing is offline'],
+    repairHelp:['为保护共享权限，Pane 已暂停启动。请重新连接原驱动器或恢复原文件夹，再重试启动。若不再使用此共享，请核对下方路径和权限风险后移除。','Pane paused startup to protect your sharing permissions. Reconnect the original drive or restore the original folder, then retry. To retire a share, review its path and any access warning first.'],
+    startupFailed:['启动失败。请检查专用数据目录和监听端口，再重试。','Startup failed. Check the private data folder and listening ports, then retry.'],
+    repairFailed:['无法安全移除共享。请关闭其他实例，重试启动后重新核对。','Could not safely forget this share. Close any other instance and retry startup to review it again.'],
+    retryStartup:['重试启动','Retry startup'], forgetUnavailable:['移除失效共享','Forget unavailable share'],
+    forgetUnavailableDetail:['这将移除该共享的权限限制、回收标签和播放记录。电脑上的文件会保留。Pane 将重新验证所有共享。','This removes the share’s restrictions, trash tags and playback history. Files stay on this PC. Pane will recheck all shares.'],
+    root_missing:['找不到原文件夹或驱动器','Original folder or drive missing'],
+    root_replaced:['该路径指向其他文件夹或驱动器','A different folder or drive is at this path'],
+    root_access_denied:['无法访问原文件夹','Access denied to the original folder'],
+    root_invalid_root:['该路径不再是有效的本地共享目录','This path is no longer a valid local share root'],
+    parentWarning:['移除后，手机可能通过以下上级共享访问此路径','Forgetting this share may expose its path through the following parent share'],
     editPermissions:['编辑权限','Edit permissions'], save:['保存','Save'], updated:['已保存共享权限','Share permissions saved'],
     permissions:['允许手机执行的操作','Phone permissions'], browse:['浏览','Browse'], stat:['信息','Info'], preview:['预览','Preview'],
     search:['搜索','Search'], download:['下载','Download'], upload:['上传','Upload'], organize:['整理','Organize'], recycle:['标记回收（桌面端复核）','Tag for trash (PC review)'],
@@ -193,12 +204,14 @@
   }
 
   let tab = 'home', status, connected, shares, devices, trash;
+  let startup, repairing = false;
   let autostartBusy = false;
   let remoteBusy = false;
   const remoteFields = {remoteEnabled:'enabled',remoteInput:'allowInput',remoteClipboard:'allowClipboard'};
   let trashBusy = false;
   let state = {state:'idle'}, invite, polling = false, refreshing = false, refreshAgain = false;
   function navigate(next) {
+    if (!startup?.running) next = 'recovery';
     tab = next;
     all('section').forEach(s => { s.hidden = s.id !== tab; });
     all('[data-tab]').forEach(b => b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
@@ -218,6 +231,7 @@
     renderUpdate();
     renderPair();
     renderLists();
+    if (tab === 'recovery') renderRecovery();
     send('language', {chinese:lang !== 'en'});
   }
   all('.langs button').forEach(b => { b.onclick = () => translate(b.lang); });
@@ -748,13 +762,58 @@
     }
   }
   function refresh() {
+    if (!startup?.running) return;
     refreshHost();
     if (!trashBusy && !$('confirm').open) refreshPanel();
   }
-  requestUpdate('status');
-  translate(lang);
-  navigate('home');
-  send('ready');
+  function renderRecovery() {
+    const issues = startup.unavailable;
+    set('repairHelp', t(issues.length ? 'repairHelp' : 'startupFailed'));
+    $('retryStartup').disabled = repairing;
+    const content = document.createDocumentFragment();
+    for (const issue of issues) {
+      const card = node('article'), info = node('div');
+      const warning = issue.parentShareId ?
+        t('parentWarning') + ' · ' + issue.parentShareId + ' — ' + issue.parentPath : '';
+      info.append(node('h2', issue.shareId), node('code', issue.path), node('p', t('root_' + issue.reason)));
+      if (warning) info.append(node('p', warning, 'warning'));
+      const forget = node('button', t('forgetUnavailable'), 'danger');
+      forget.disabled = repairing;
+      const digest = startup.review;
+      forget.onclick = async event => {
+        if (!event.isTrusted || repairing) return;
+        const summary = [issue.shareId, issue.path, warning].filter(Boolean).join('\n');
+        if (await confirmAction('forgetUnavailable', summary)) {
+          await loadStartup('startup.forget', {target:issue.shareId, digest});
+        }
+      };
+      card.append(info, forget);
+      content.append(card);
+    }
+    $('unavailableShares').replaceChildren(content);
+  }
+  async function loadStartup(method, args) {
+    if (repairing) return;
+    repairing = true;
+    if (startup) renderRecovery();
+    try {
+      startup = await call(method, args);
+    } catch (err) {
+      startup ??= {running:false, unavailable:[]};
+      notice(err);
+    } finally {
+      repairing = false;
+    }
+    connected = startup.running ? undefined : false;
+    document.querySelector('nav').hidden = !startup.running;
+    if (startup.running) {
+      requestUpdate('status');
+    }
+    navigate(startup.running ? 'home' : 'recovery');
+    translate(lang);
+  }
+  $('retryStartup').onclick = () => loadStartup('startup.retry');
+  loadStartup('startup.status').then(() => send('ready'));
   setInterval(() => { countdown(); poll(); }, 500);
   setInterval(() => { if (!document.hidden) refresh(); }, 4000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });

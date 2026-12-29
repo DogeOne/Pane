@@ -68,6 +68,13 @@ func answer(id uint32, value any, err error) reply {
 // It never selects the admin host or a WebView navigation target.
 func (c *Controller) handle(r request) (any, error) {
 	switch r.Method {
+	case "startup.status", "startup.retry", "startup.forget":
+		return c.recoverStartup(r)
+	}
+	if !c.running.Load() {
+		return nil, errAdmin
+	}
+	switch r.Method {
 	case "status":
 		return c.Status()
 	case "media.recheck":

@@ -35,6 +35,34 @@ func fixture(t *testing.T) (*Registry, string) {
 	return r, dir
 }
 
+func TestLocalRootDiagnosticsAndCoveringShare(t *testing.T) {
+	r, root := fixture(t)
+	nested := filepath.Join(root, "nested")
+	must(t, os.Mkdir(nested, 0700))
+	must(t, r.Add("inner", nested, full))
+	for _, tc := range []struct{ relative, parent string }{
+		{"NESTED/missing", "inner"},
+		{"nested-other/missing", "main"},
+	} {
+		path := filepath.Join(root, tc.relative)
+		if reason := r.RestoreGranted("lost", path, full, "grant", FileVersion{}); reason != "missing" {
+			t.Fatal(reason)
+		}
+		if id, _ := r.CoveringShare(path); id != tc.parent {
+			t.Fatal("wrong parent", id)
+		}
+		want(t, r.Add("lost", path, full), AccessDenied)
+	}
+	private := t.TempDir()
+	must(t, r.Protect(private))
+	if reason := r.RestoreGranted("lost", private, full, "grant", FileVersion{}); reason != "access_denied" {
+		t.Fatal(reason)
+	}
+	if id, _ := r.CoveringShare(filepath.Join(private, "child")); id != "" {
+		t.Fatal("private root considered an active share")
+	}
+}
+
 func TestA4VerifiedStreamAndRange(t *testing.T) {
 	r, dir := fixture(t)
 	must(t, os.WriteFile(filepath.Join(dir, "video.txt"), []byte("0123456789"), 0600))

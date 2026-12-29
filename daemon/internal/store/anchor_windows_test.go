@@ -20,6 +20,141 @@ func must(t *testing.T, err error) {
 	}
 }
 
+func interruptAnchor(t *testing.T, beforeCommit bool) (string, trustAnchor, string, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "host.db")
+	a, err := prepareAnchor(path)
+	must(t, err)
+	s, err := connect(path, "rwc")
+	must(t, err)
+	stop := errors.New("simulated interruption")
+	fault := func() error {
+		// file checks the owner, protected DACL, link count and file type.
+		f, err := a.staged().file(false)
+		must(t, err)
+		must(t, f.Close())
+		if _, err = os.Lstat(a.path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("anchor published before verification", err)
+		}
+		return stop
+	}
+	hooks := anchorHooks{beforePublish: fault}
+	if beforeCommit {
+		hooks = anchorHooks{beforeCommit: fault}
+	}
+	if err = s.initialize(a, hooks); !errors.Is(err, stop) {
+		t.Fatal("fault did not interrupt first run", err)
+	}
+	must(t, s.Close())
+	return path, a, s.LocalID(), s.Identity().Fingerprint()
+}
+
+func TestFirstRunAnchorInterruption(t *testing.T) {
+	for _, stage := range []string{"before commit", "before publish", "after publish"} {
+		t.Run(stage, func(t *testing.T) {
+			path, a, id, fingerprint := interruptAnchor(t, stage == "before commit")
+			switch stage {
+			case "before commit":
+				// A crash can also leave a partial ciphertext.
+				must(t, os.WriteFile(a.staged().path, []byte("partial"), 0600))
+			case "after publish":
+				must(t, a.publish())
+			}
+			s, err := OpenHost(path)
+			must(t, err)
+			if stage != "before commit" && (s.LocalID() != id || s.Identity().Fingerprint() != fingerprint) {
+				t.Fatal("committed identity was replaced")
+			}
+			if _, err = os.Lstat(a.staged().path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("stale stage", err)
+			}
+			var count int
+			must(t, s.db.QueryRow("SELECT count(*) FROM anchor_pending").Scan(&count))
+			if count != 0 {
+				t.Fatal("live store still permits first-run recovery")
+			}
+			must(t, s.Close())
+			next, err := OpenHost(path)
+			must(t, err)
+			must(t, next.Close())
+			if next.Identity().Fingerprint() != s.Identity().Fingerprint() {
+				t.Fatal("pin changed on restart")
+			}
+		})
+	}
+}
+
+func TestAnchorRefusesAmbiguousOrTamperedFirstRun(t *testing.T) {
+	for _, change := range []string{"orphan", "final collision", "staged bytes", "committed ID", "committed SPKI", "lost row", "renamed final"} {
+		t.Run(change, func(t *testing.T) {
+			path, a, _, _ := interruptAnchor(t, change == "orphan")
+			switch change {
+			case "orphan":
+				must(t, a.publish())
+			case "final collision":
+				// Even a valid existing pin for this key must not be replaced.
+				data, err := os.ReadFile(a.staged().path)
+				must(t, err)
+				f, err := a.file(true)
+				must(t, err)
+				_, err = f.Write(data)
+				must(t, err)
+				must(t, f.Close())
+			case "staged bytes":
+				must(t, os.WriteFile(a.staged().path, []byte("bad"), 0600))
+			case "committed ID", "committed SPKI":
+				s, err := connect(path, "rw")
+				must(t, err)
+				stmt := "UPDATE local_identity SET device_id='different'"
+				if change == "committed SPKI" {
+					stmt = "UPDATE local_identity SET public_spki=zeroblob(44)"
+				}
+				_, err = s.db.Exec(stmt)
+				must(t, err)
+				must(t, s.Close())
+			case "lost row", "renamed final":
+				s, err := OpenHost(path)
+				must(t, err)
+				if change == "lost row" {
+					_, err = s.db.Exec("DELETE FROM local_identity")
+					must(t, err)
+				}
+				must(t, s.Close())
+				must(t, os.Rename(a.path, a.staged().path))
+			}
+			before, statErr := os.Stat(a.path)
+			if s, err := OpenHost(path); err == nil {
+				s.Close()
+				t.Fatal("adopted unverified material")
+			}
+			after, err := os.Stat(a.path)
+			if statErr == nil && (err != nil || !os.SameFile(before, after)) ||
+				errors.Is(statErr, os.ErrNotExist) && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("replaced or published a final pin")
+			}
+		})
+	}
+}
+
+func TestOrphanPinNeverRecreatesDatabase(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "host.db")
+	s, err := OpenHost(path)
+	must(t, err)
+	must(t, s.Close())
+	must(t, os.Rename(path, path+".moved"))
+	if host, err := OpenHost(path); err == nil {
+		host.Close()
+		t.Fatal("reinitialized under an orphan pin")
+	}
+	if _, err = RepairShares(dir, nil); err == nil {
+		t.Fatal("offline repair opened an orphan pin")
+	}
+	if _, err = os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("created a database next to an orphan pin", err)
+	}
+}
+
 func TestAnchorAndStoreRestrictedToCurrentUser(t *testing.T) {
 	token, err := windows.GetCurrentProcessToken().GetTokenUser()
 	must(t, err)

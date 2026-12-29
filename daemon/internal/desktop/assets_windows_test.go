@@ -293,14 +293,43 @@ func TestNativeWebView(t *testing.T) {
 	cfg.openRunKey = runKey.open
 	cfg.StartMinimized = true
 	seed := launch(t, cfg.DataDir)
-	check(t, seed.AddShare("sample", t.TempDir(), files.Permissions{Preview: true}))
+	root := t.TempDir()
+	child := filepath.Join(root, "offline")
+	check(t, os.Mkdir(child, 0700))
+	check(t, seed.AddShare("sample", root, files.Permissions{Preview: true}))
+	check(t, seed.AddShare("child", child, files.Permissions{Stat: true}))
 	check(t, seed.Close())
+	check(t, os.Rename(child, child+"-moved"))
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
 	original := javascript
 	defer func(saved string) { javascript = saved }(original)
 	// Exercise actual DOM events, both languages, status and the QR renderer.
 	// Never trigger an approval or open an interactive dialog in a test.
+	// Check the offline DOM before sending a scoped repair for the scratch
+	// child via the bridge. No user gesture or system dialog is simulated.
+	original = strings.Replace(original, "loadStartup('startup.status').then(() => send('ready'));", `
+ loadStartup('startup.status').then(async () => {
+   const issue = startup.unavailable[0];
+   if (startup.running || !issue || issue.shareId !== 'child' || issue.parentShareId !== 'sample' ||
+       $('recovery').hidden || !document.querySelector('nav').hidden ||
+       document.querySelector('#unavailableShares code').textContent !== issue.path) return markFailure();
+   translate('zh-CN');
+   if ($('retryStartup').textContent !== '重试启动' ||
+       !document.querySelector('#unavailableShares .warning').textContent.includes(issue.parentPath) ||
+       document.querySelector('#unavailableShares button').textContent !== '移除失效共享') markFailure();
+   translate('en');
+   if ($('retryStartup').textContent !== 'Retry startup' ||
+       !document.querySelector('#unavailableShares .warning').textContent.includes('parent share') ||
+       !document.querySelector('#unavailableShares').textContent.includes('Original folder or drive missing') ||
+       document.querySelector('#unavailableShares button').textContent !== 'Forget unavailable share') markFailure();
+   await loadStartup('startup.retry');
+   if (startup.running || $('recovery').hidden) return markFailure();
+   await loadStartup('startup.forget', {target:'child',digest:startup.review});
+   if (!startup.running || !$('recovery').hidden || document.querySelector('nav').hidden) markFailure();
+   send('ready');
+ });
+`, 1)
 	// Exercise the update renderer and slug fallback without a network request,
 	// folder dialog or installer. Simulate a delayed, failed secondary panel.
 	original = strings.Replace(original, "  requestUpdate('status');", `

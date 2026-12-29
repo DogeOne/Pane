@@ -26,6 +26,9 @@ CREATE TABLE IF NOT EXISTS local_identity (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
     device_id TEXT NOT NULL, public_spki BLOB NOT NULL, sealed_private BLOB NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS anchor_pending (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1), digest TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS devices (
     device_id TEXT PRIMARY KEY, public_spki BLOB NOT NULL UNIQUE,
     fingerprint TEXT NOT NULL UNIQUE, sealed_secret BLOB, approval TEXT NOT NULL DEFAULT '',
@@ -103,21 +106,39 @@ func open(path, localID string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	file := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(abs)}
-	db, err := sql.Open("sqlite", file.String()+"?_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_txlock=immediate")
+	mode := "rwc"
+	if exists, err := anchor.exists(); err != nil {
+		return nil, err
+	} else if exists {
+		// Never create an empty database next to an orphaned final pin.
+		mode = "rw"
+	}
+	s, err := connect(abs, mode)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
-	s := &Store{db: db, localID: localID, live: make(map[string]map[*subscription]struct{})}
-	if err := s.initialize(anchor); err != nil {
-		db.Close()
+	s.localID = localID
+	if err := s.initialize(anchor, anchorHooks{}); err != nil {
+		s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) initialize(anchor trustAnchor) error {
+func connect(abs, mode string) (*Store, error) {
+	file := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(abs)}
+	db, err := sql.Open("sqlite", file.String()+"?mode="+mode+"&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_txlock=immediate")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	return &Store{db: db, live: make(map[string]map[*subscription]struct{})}, nil
+}
+
+// Per-open fault injection keeps interruption tests independent.
+type anchorHooks struct{ beforeCommit, beforePublish func() error }
+
+func (s *Store) initialize(anchor trustAnchor, hooks anchorHooks) error {
 	var mode string
 	if err := s.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
 		return err
@@ -131,52 +152,117 @@ func (s *Store) initialize(anchor trustAnchor) error {
 		return err
 	}
 	defer tx.Rollback()
+	var fresh bool
+	if err = tx.QueryRow("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)").Scan(&fresh); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(schema); err != nil {
 		return err
 	}
 	if err = migrateTrashPaths(tx); err != nil {
 		return err
 	}
-	var id string
-	var public, sealed []byte
-	err = tx.QueryRow("SELECT device_id, public_spki, sealed_private FROM local_identity").Scan(&id, &public, &sealed)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
+	if fresh {
 		if s.localID == "" {
 			s.localID = rand.Text()
-		}
-		// Lost identity material cannot be silently replaced under existing pins.
-		var existing bool
-		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM devices)").Scan(&existing); err != nil {
-			return err
-		}
-		if existing {
-			return crypto.ErrIdentity
 		}
 		s.identity, err = crypto.NewIdentity()
 		if err != nil {
 			return err
 		}
-		sealed, err = s.identity.SealPrivate(s.localID)
+		sealed, err := s.identity.SealPrivate(s.localID)
 		if err != nil {
 			return err
 		}
-		if err := anchor.create(s.localID, s.identity.SPKI()); err != nil {
+		digest, err := anchor.stage(s.localID, s.identity.SPKI())
+		if err != nil {
 			return err
 		}
-		_, err = tx.Exec("INSERT INTO local_identity VALUES(1,?,?,?)", s.localID, s.identity.SPKI(), sealed)
-	case err != nil:
-		return err
-	case !crypto.ValidID(id) || (s.localID != "" && id != s.localID):
-		return crypto.ErrIdentity
-	default:
-		s.localID = id
-		s.identity, err = anchor.load(id, public, sealed)
+		if _, err = tx.Exec("INSERT INTO local_identity VALUES(1,?,?,?)", s.localID, s.identity.SPKI(), sealed); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT INTO anchor_pending VALUES(1,?)", digest); err != nil {
+			return err
+		}
+		if hooks.beforeCommit != nil {
+			if err = hooks.beforeCommit(); err != nil {
+				return err
+			}
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		if hooks.beforePublish != nil {
+			if err = hooks.beforePublish(); err != nil {
+				return err
+			}
+		}
+		// Re-read the committed row under a new immediate transaction. A
+		// concurrent opener may already have completed publication.
+		tx, err = s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
 	}
-	if err != nil {
+	if err = s.verifyHost(tx, anchor, true); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Store) verifyHost(tx *sql.Tx, anchor trustAnchor, allowPublish bool) error {
+	var id string
+	var public, sealed []byte
+	err := tx.QueryRow("SELECT device_id, public_spki, sealed_private FROM local_identity WHERE singleton=1").Scan(&id, &public, &sealed)
+	if err != nil || !crypto.ValidID(id) || s.localID != "" && id != s.localID ||
+		s.identity != nil && !bytes.Equal(s.identity.SPKI(), public) {
+		return crypto.ErrIdentity
+	}
+	var digest string
+	// Offline repair may encounter an older database without the staging
+	// table. Do not migrate it or finish an interrupted first run here.
+	hasPendingTable := allowPublish
+	if !allowPublish {
+		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='anchor_pending')").Scan(&hasPendingTable); err != nil {
+			return err
+		}
+	}
+	if hasPendingTable {
+		err = tx.QueryRow("SELECT digest FROM anchor_pending WHERE singleton=1").Scan(&digest)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && (!allowPublish || !crypto.ValidDigest(digest)) {
+			return crypto.ErrProtection
+		}
+	}
+	pending, err := anchor.staged().exists()
+	if err != nil {
+		return err
+	}
+	if pending {
+		if digest == "" {
+			return crypto.ErrProtection
+		}
+		if _, err = anchor.staged().load(id, public, sealed, digest); err != nil {
+			return err
+		}
+		if err = anchor.publish(); err != nil {
+			return err
+		}
+	}
+	// A crash after the rename leaves only the final pin and its pending
+	// digest. Never reconstruct either file from SQLite.
+	identity, err := anchor.load(id, public, sealed, digest)
+	if err != nil {
+		return err
+	}
+	s.localID, s.identity = id, identity
+	if digest != "" {
+		return changedOne(tx.Exec("DELETE FROM anchor_pending WHERE singleton=1 AND digest=?", digest))
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
