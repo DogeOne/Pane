@@ -15,19 +15,21 @@ const maxClipboard = 64 << 10
 const unicodeText = 13 // CF_UNICODETEXT
 
 var (
-	errClipboard = errors.New("clipboard unavailable")
-	kernel32     = windows.NewLazySystemDLL("kernel32.dll")
-	globalAlloc  = kernel32.NewProc("GlobalAlloc")
-	globalFree   = kernel32.NewProc("GlobalFree")
-	globalSize   = kernel32.NewProc("GlobalSize")
-	globalLock   = kernel32.NewProc("GlobalLock")
-	globalUnlock = kernel32.NewProc("GlobalUnlock")
-	moveMemory   = kernel32.NewProc("RtlMoveMemory")
+	ErrClipboardEmpty = errors.New("clipboard_no_text")
+	errClipboard      = errors.New("clipboard unavailable")
+	kernel32          = windows.NewLazySystemDLL("kernel32.dll")
+	globalAlloc       = kernel32.NewProc("GlobalAlloc")
+	globalFree        = kernel32.NewProc("GlobalFree")
+	globalSize        = kernel32.NewProc("GlobalSize")
+	globalLock        = kernel32.NewProc("GlobalLock")
+	globalUnlock      = kernel32.NewProc("GlobalUnlock")
+	moveMemory        = kernel32.NewProc("RtlMoveMemory")
 )
 
 type ClipboardStore interface {
 	Read() (string, error)
-	Write(string) error
+	// Revalidate after opening the clipboard, immediately before mutation.
+	Write(text string, check func() error) error
 }
 
 type WindowsClipboard struct{}
@@ -62,7 +64,7 @@ func (WindowsClipboard) Read() (string, error) {
 	var text string
 	err := withClipboard(func() error {
 		if ok, _, _ := user32.NewProc("IsClipboardFormatAvailable").Call(unicodeText); ok == 0 {
-			return nil
+			return ErrClipboardEmpty
 		}
 		h, _, _ := user32.NewProc("GetClipboardData").Call(unicodeText)
 		size, _, _ := globalSize.Call(h)
@@ -94,7 +96,7 @@ func (WindowsClipboard) Read() (string, error) {
 	return text, nil
 }
 
-func (WindowsClipboard) Write(text string) error {
+func (WindowsClipboard) Write(text string, check func() error) error {
 	if !validClipboard(text) {
 		return errClipboard
 	}
@@ -119,8 +121,14 @@ func (WindowsClipboard) Write(text string) error {
 		}
 		moveMemory.Call(p, uintptr(unsafe.Pointer(&buf[0])), size)
 		globalUnlock.Call(h)
+		if err := check(); err != nil {
+			return err
+		}
 		if ok, _, _ := user32.NewProc("EmptyClipboard").Call(); ok == 0 {
 			return errClipboard
+		}
+		if err := check(); err != nil {
+			return err
 		}
 		if ok, _, _ := user32.NewProc("SetClipboardData").Call(unicodeText, h); ok == 0 {
 			return errClipboard

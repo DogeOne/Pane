@@ -55,11 +55,13 @@ func (s *Server) wanStatus(w store.WANSettings) admin.WANStatus {
 	return admin.WANStatus{Settings: w, Port: r.Port, Endpoints: r.Endpoints, Firewall: netguard.CheckFirewallPort(r.Port), NATType: r.NATType, SignalConnected: r.SignalConnected}
 }
 
-func (s *Server) updateWAN(req store.WANSettings) (admin.WANStatus, error) {
+func (s *Server) updateWAN(req admin.WANUpdate) (admin.WANStatus, error) {
 	// Commit and revoke under the same lock as socket registration. Even
 	// an idle HTTP/2 connection stays registered for its entire lifetime.
 	s.wanMu.Lock()
-	w, err := s.db.SetWANSettings(req)
+	merged := s.wan
+	req.Apply(&merged)
+	w, err := s.db.SetWANSettings(merged)
 	if err == nil {
 		changed := !s.wan.Equal(w)
 		s.wan = w

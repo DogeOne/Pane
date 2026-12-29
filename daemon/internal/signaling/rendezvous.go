@@ -134,7 +134,7 @@ func (c Rendezvous) validate(sender, recipient, pin string, now time.Time) (time
 			return zero, crypto.ErrWire
 		}
 		for _, ep := range c.Endpoints {
-			if ep.Address == "" || !store.ValidWANEndpoint(ep.Address) || ep.Mode != netguard.IPv4 && ep.Mode != netguard.IPv6 && ep.Mode != netguard.Overlay {
+			if !netguard.ValidRemoteEndpoint(ep.Address, ep.Mode) {
 				return zero, crypto.ErrWire
 			}
 		}

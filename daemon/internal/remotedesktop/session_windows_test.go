@@ -77,3 +77,109 @@ func TestUnattachedSessionCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamBounds(t *testing.T) {
+	for _, tc := range [][5]int{{2160, 3840, 1920, 1080, 1920}, {2160, 3840, 1280, 720, 1280}, {1920, 1080, 1920, 1920, 1080}, {2560, 2560, 1280, 720, 720}, {65, 8192, 960, 64, 960}, {999, 501, 1920, 998, 500}} {
+		spec, err := (Request{0, tc[2], 30, 4000}).spec([]Monitor{{Width: tc[0], Height: tc[1]}})
+		if err != nil || spec.Width != tc[3] || spec.Height != tc[4] {
+			t.Fatal(tc, spec, err)
+		}
+	}
+}
+
+type delayedClipboard struct {
+	opened, resume chan struct{}
+	wrote          bool
+}
+
+func (d *delayedClipboard) Read() (string, error) {
+	close(d.opened)
+	<-d.resume
+	return "private", nil
+}
+func (d *delayedClipboard) Write(_ string, check func() error) error {
+	close(d.opened)
+	<-d.resume
+	if err := check(); err != nil {
+		return err
+	}
+	d.wrote = true
+	return nil
+}
+func TestClipboardDoesNotDelayStop(t *testing.T) {
+	for _, text := range []*string{nil, new("write")} {
+		power := lifecycle.NewPowerGuard()
+		defer power.Close()
+		input := new(recordingInput)
+		d := &delayedClipboard{opened: make(chan struct{}), resume: make(chan struct{})}
+		m := &Manager{desktop: Desktop{Screen: idleScreen{}, Input: input, Operable: func() bool { return true }, Monitors: func() []Monitor { return []Monitor{{Width: 1920, Height: 1080}} }, Clipboard: d}, power: power, settings: store.RemoteControlSettings{Enabled: true, AllowClipboard: true, AllowInput: true}}
+		defer m.Close()
+		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = m.Input("phone", info.SessionID, []Event{{Kind: "key", VK: 65, Action: "down"}}); err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan bool, 1)
+		go func() {
+			v, err := m.Clipboard(t.Context(), "phone", info.SessionID, text)
+			result <- v == "" && err == ErrSession
+		}()
+		<-d.opened
+		stopped := make(chan bool, 1)
+		go func() { m.StopLocal("phone"); _, active := m.Status(); stopped <- !active && len(input.events) == 2 }()
+		select {
+		case ok := <-stopped:
+			close(d.resume)
+			if !ok {
+				t.Fatal("held input or active session")
+			}
+		case <-time.After(time.Second):
+			close(d.resume)
+			t.Fatal("stop blocked behind clipboard")
+		}
+		m.clipboardIO.Lock()
+		m.clipboardIO.Unlock()
+		if !<-result || d.wrote {
+			t.Fatal("stale clipboard access")
+		}
+	}
+}
+
+func TestClipboardRegrantDoesNotAuthorizePendingIO(t *testing.T) {
+	for _, text := range []*string{nil, new("write")} {
+		db, err := store.OpenRemoteControl(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		power := lifecycle.NewPowerGuard()
+		defer power.Close()
+		d := &delayedClipboard{opened: make(chan struct{}), resume: make(chan struct{})}
+		m := &Manager{db: db, desktop: Desktop{Screen: idleScreen{}, Input: new(recordingInput), Operable: func() bool { return true }, Monitors: func() []Monitor { return []Monitor{{Width: 1920, Height: 1080}} }, Clipboard: d}, power: power, settings: store.RemoteControlSettings{Enabled: true, AllowClipboard: true}}
+		defer m.Close()
+		info, err := m.Start(t.Context(), t.Context(), "phone", Request{0, 1280, 30, 4000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan bool, 1)
+		go func() {
+			v, err := m.Clipboard(t.Context(), "phone", info.SessionID, text)
+			result <- v == "" && err == ErrClipboard
+		}()
+		<-d.opened
+		if _, err := m.Clipboard(t.Context(), "phone", info.SessionID, nil); err != errClipboard {
+			t.Fatal("slot not bounded", err)
+		}
+		for _, allow := range []bool{false, true} {
+			if err := m.Update(func(v *store.RemoteControlSettings) { v.AllowClipboard = allow }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		close(d.resume)
+		if !<-result || d.wrote {
+			t.Fatal("stale access after regrant")
+		}
+	}
+}

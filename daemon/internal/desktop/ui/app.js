@@ -27,6 +27,19 @@
   });
 
   const labels = {
+    softwareUpdate:['软件更新','Software updates'],
+    checkUpdate:['检查更新','Check for updates'],
+    installUpdate:['下载并安装更新','Download & Install'],
+    current:['已是最新版本。','Pane is up to date.'],
+    available:['发现新版本','Update available'],
+    downloading:['正在下载并验证','Downloading and verifying'],
+    launched:['安装程序已启动。','Setup has started.'],
+    portableSetup:['将打开安装向导。','The setup wizard will open.'],
+    silentSetup:['安装完成后 Pane 将自动重启。','Pane will restart after installation.'],
+    checkFailed:['无法检查更新。请稍后重试。','Could not check for updates. Try again later.'],
+    downloadFailed:['下载失败。请重新检查更新。','Download failed. Check for updates again.'],
+    verificationFailed:['未能验证安装包，已取消安装。','Verification failed. Installation was canceled.'],
+    launchFailed:['无法启动安装程序。','Could not start setup.'],
     general:['常规设置','General'],
     autostart:['随 Windows 登录静默托盘自启','Start minimized in tray on Windows sign-in'],
     autostartHelp:['默认关闭；开启后开机直接后台常驻托盘，不弹出主窗口','Off by default; runs quietly in the tray without opening a window'],
@@ -174,6 +187,7 @@
     set('title', t(tab));
     renderStatus();
     renderWAN();
+    renderUpdate();
     renderPair();
     renderLists();
     send('language', {chinese:lang !== 'en'});
@@ -250,32 +264,79 @@
   }
   action($('remoteStop'), async () => {
     const updated = await call('remoteControl.stop');
+    hostRevision++;
     status.remoteControl = updated;
     renderStatus();
   });
 
-  let wan, wanBusy = false, endpointEdited = false;
+  let update, updateTimer, updateBusy = false;
+  const version = value => /^\d/.test(value) ? 'v' + value : value;
+  function renderUpdate() {
+    const busy = update?.state === 'checking' || update?.state === 'downloading';
+    $('checkUpdate').disabled = busy || updateBusy;
+    $('installUpdate').disabled = updateBusy;
+    $('installUpdate').hidden = update?.state !== 'available';
+    if (!update) return;
+    const {state, availableVersion, variant, notes, totalBytes, downloadedBytes} = update;
+    set('currentVersion', version(update.currentVersion));
+    let message = state === 'idle' ? '' : t(update.error || state);
+    if (state === 'available') {
+      message += ' · ' + version(availableVersion) + ' · ' + variant + '  ' + t(update.installed ? 'silentSetup' : 'portableSetup');
+    }
+    const bar = $('updateProgress');
+    bar.hidden = state !== 'downloading';
+    if (!bar.hidden) {
+      const mb = n => (n / 1048576).toFixed(1);
+      message += ' · ' + variant + ' · ' + mb(downloadedBytes);
+      if (totalBytes) {
+        bar.max = totalBytes;
+        bar.value = downloadedBytes;
+        message += ' / ' + mb(totalBytes);
+      } else bar.removeAttribute('value');
+      message += ' MiB';
+    }
+    set('updateState', message);
+    $('updateState').classList.toggle('off', !!update.error);
+    $('releaseNotes').hidden = state !== 'available' || !notes;
+    set('releaseNotes', notes || '');
+  }
+  async function requestUpdate(method) {
+    if (updateBusy) return;
+    clearTimeout(updateTimer);
+    updateBusy = true;
+    renderUpdate();
+    try { update = await call('update.' + method); }
+    catch (err) { notice(err); }
+    finally {
+      updateBusy = false;
+      renderUpdate();
+      if (update?.state === 'checking' || update?.state === 'downloading')
+        updateTimer = setTimeout(() => requestUpdate('status'), 500);
+    }
+  }
+  $('checkUpdate').onclick = () => requestUpdate('check');
+  $('installUpdate').onclick = event => { if (event.isTrusted) requestUpdate('install'); };
+
+  let wan, wanBusy = false;
+  const wanEdits = new Set();
   const endpoint = $('wanEndpoint');
   const signalURL = $('wanSignalURL'), stunInput = $('wanSTUN');
   const stunValues = () => stunInput.value.split(',').map(s => s.trim()).filter(Boolean);
-  const wanEdited = () => endpoint.value !== wan.settings.customEndpoint ||
-    signalURL.value.trim() !== (wan.settings.signalUrl || '') ||
-    JSON.stringify(stunValues()) !== JSON.stringify(wan.settings.stunServers || []);
+  const wanValues = () => ({customEndpoint:endpoint.value, signalUrl:signalURL.value.trim(), stunServers:stunValues()});
+  const settingsValues = () => ({customEndpoint:wan.settings.customEndpoint, signalUrl:wan.settings.signalUrl || '', stunServers:wan.settings.stunServers || []});
   function wanControls() {
     $('wanEnabled').disabled = endpoint.disabled = signalURL.disabled = stunInput.disabled = !wan || wanBusy;
     $('wanOverlay').disabled = !wan?.settings.enabled || wanBusy;
-    $('wanSave').disabled = !wan || wanBusy || !wanEdited();
+    $('wanSave').disabled = !wan || wanBusy || !wanEdits.size;
   }
   function renderWAN() {
     if (!wan) { set('wanFirewall', t('checking')); return; }
     const {settings, endpoints, firewall, port} = wan;
     $('wanEnabled').checked = settings.enabled;
     $('wanOverlay').checked = settings.allowOverlay;
-    if (!endpointEdited) {
-      endpoint.value = settings.customEndpoint;
-      signalURL.value = settings.signalUrl || '';
-      stunInput.value = (settings.stunServers || []).join(', ');
-    }
+    if (!wanEdits.has('customEndpoint')) endpoint.value = settings.customEndpoint;
+    if (!wanEdits.has('signalUrl')) signalURL.value = settings.signalUrl || '';
+    if (!wanEdits.has('stunServers')) stunInput.value = (settings.stunServers || []).join(', ');
     const nat = {ipv6_direct:'natV6', cone:'natCone', symmetric:'natSymmetric'}[wan.natType] || 'natUnknown';
     const signal = !settings.enabled || !settings.signalUrl ? 'signalOff' : wan.signalConnected ? 'signalOK' : 'signalWaiting';
     set('wanSignalStatus', t(signal) + ' · NAT ' + t(nat));
@@ -302,10 +363,8 @@
     wanBusy = true;
     wanControls();
     try {
-      // Another local control (panectl) may have disabled access since the last poll.
-      const current = await call('wan.status');
-      wan = await call('wan.update', {wan:{...current.settings, ...change}});
-      if ('customEndpoint' in change) endpointEdited = false;
+      wan = await call('wan.update', {wan:change});
+      for (const field of Object.keys(change)) wanEdits.delete(field);
       set('wanError', '');
       notice('wanSaved');
       refresh();
@@ -315,13 +374,18 @@
   $('wanEnabled').onchange = event => updateWAN({enabled:event.target.checked});
   $('wanOverlay').onchange = event => updateWAN({allowOverlay:event.target.checked});
   endpoint.oninput = signalURL.oninput = stunInput.oninput = () => {
-    endpointEdited = wanEdited();
+    const original = settingsValues();
+    for (const [field, value] of Object.entries(wanValues())) {
+      if (JSON.stringify(value) === JSON.stringify(original[field])) wanEdits.delete(field);
+      else wanEdits.add(field);
+    }
     set('wanError', '');
     wanControls();
   };
   $('wanForm').onsubmit = event => {
     event.preventDefault();
-    if (!$('wanSave').disabled) updateWAN({customEndpoint:endpoint.value, signalUrl:signalURL.value.trim(), stunServers:stunValues()});
+    const values = wanValues();
+    if (!$('wanSave').disabled) updateWAN(Object.fromEntries([...wanEdits].map(k => [k, values[k]])));
   };
   $('copyCommand').onclick = () => copy(wan?.firewall.suggestedCommand);
 
@@ -545,11 +609,22 @@
     $('trashList').replaceChildren(content);
     trashControls();
   }
+  function suggestedID(selected, items) {
+    const slug = selected.split(/[\\/]/).pop().replace(/[^A-Za-z0-9_-]+/g, '_').slice(0,128);
+    const used = new Set(items.map(item => item.shareId.toLowerCase()));
+    if (/[A-Za-z0-9]/.test(slug) && !used.has(slug.toLowerCase())) return slug;
+    let i = 1;
+    while (used.has('share-' + i)) i++;
+    return 'share-' + i;
+  }
   action($('pick'), async () => {
     const selected = await call('pick');
     if (!selected) return;
     $('path').value = selected;
-    if (!$('shareID').value) $('shareID').value = selected.split('\\').pop().replace(/[^A-Za-z0-9_-]+/g, '_').slice(0,128);
+    if (!$('shareID').value) {
+      const items = await call('shares');
+      if (!$('shareID').value) $('shareID').value = suggestedID(selected, items);
+    }
   });
   $('shareForm').onsubmit = async event => {
     event.preventDefault();
@@ -565,12 +640,29 @@
     finally { $('add').disabled = false; }
   };
 
-  async function refresh() {
+  let hostRevision = 0;
+  async function refreshHost() {
     if (refreshing) { refreshAgain = true; return; }
     refreshing = true;
+    const revision = hostRevision;
     try {
-      status = await call('status');
+      const latest = await call('status');
+      if (revision === hostRevision) status = latest;
+      else refreshAgain = true;
       connected = true;
+    } catch { connected = false; }
+    finally {
+      refreshing = false;
+      renderStatus();
+      if (refreshAgain) { refreshAgain = false; refreshHost(); }
+    }
+  }
+  const loading = new Set(), reload = new Set();
+  async function refreshPanel() {
+    const panel = tab;
+    if (loading.has(panel)) { reload.add(panel); return; }
+    loading.add(panel);
+    try {
       if (tab === 'wan' && !wanBusy) {
         const next = await call('wan.status');
         if (!wanBusy && JSON.stringify(wan) !== JSON.stringify(next)) {
@@ -592,17 +684,22 @@
           renderLists();
         }
       }
-    } catch { connected = false; }
-    finally {
-      refreshing = false;
-      renderStatus();
-      if (refreshAgain) { refreshAgain = false; refresh(); }
+    } catch (err) {
+      if (tab === panel) notice(err);
+    } finally {
+      loading.delete(panel);
+      if (reload.delete(panel) && tab === panel) refreshPanel();
     }
   }
+  function refresh() {
+    refreshHost();
+    if (!trashBusy && !$('confirm').open) refreshPanel();
+  }
+  requestUpdate('status');
   translate(lang);
   navigate('home');
   send('ready');
   setInterval(() => { countdown(); poll(); }, 500);
-  setInterval(() => { if (!document.hidden && !$('confirm').open && !trashBusy) refresh(); }, 4000);
+  setInterval(() => { if (!document.hidden) refresh(); }, 4000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 })();

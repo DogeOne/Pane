@@ -82,7 +82,13 @@ dd { font-weight:550; margin:0; text-align:right; font-size:13px; white-space:pr
 .fingerprint { justify-content:center; gap:12px; padding-top:14px; flex-wrap:wrap }
 #wan { display:grid; grid-template-columns:minmax(0,1fr); gap:15px }
 #wan p:not(:empty) { margin-top:8px }
-.general { margin-top:15px }
+.general,.updates { margin-top:15px }
+.updates .row { flex-wrap:wrap }
+#checkUpdate { margin-left:auto }
+.updates p:not(:empty),#installUpdate { margin-top:12px }
+#releaseNotes { white-space:pre-wrap; overflow-wrap:anywhere; max-height:10em; overflow:auto }
+#updateProgress { width:100%; height:10px; accent-color:var(--accent); margin-top:8px }
+#updateState.off { color:var(--red) }
 .general h2 { margin-bottom:12px }
 .general p { margin-top:5px }
 .remote-options { flex-wrap:wrap; margin-top:12px; column-gap:22px }

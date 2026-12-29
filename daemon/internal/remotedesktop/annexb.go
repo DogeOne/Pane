@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync"
 )
 
 const (
@@ -204,35 +205,71 @@ func SplitAnnexB(r io.Reader, emit func(Frame) error) error {
 	}
 }
 
-// A single producer must never block FFmpeg behind HTTP/2 flow control.
-// On overflow retain the newest IDR (which carries both parameter sets)
-// and standalone config, discarding stale predicted pictures.
-func enqueue(q chan Frame, f Frame) {
+// Only the capture producer touches waitingForIDR. Every IDR from
+// SplitAnnexB carries its own SPS and PPS, so it can start a new chain.
+type frameQueue struct {
+	mu            sync.Mutex
+	frames        []Frame
+	ready         chan struct{}
+	waitingForIDR bool
+}
+
+func newFrameQueue() *frameQueue {
+	return &frameQueue{ready: make(chan struct{}, 1), frames: make([]Frame, 0, 3), waitingForIDR: true}
+}
+
+func (q *frameQueue) notify() {
 	select {
-	case q <- f:
-		return
+	case q.ready <- struct{}{}:
 	default:
 	}
-	var config, key Frame
-drain:
-	for {
-		select {
-		case prev := <-q:
+}
+
+func (q *frameQueue) enqueue(f Frame) bool {
+	key := f.Flags&FlagKeyframe != 0
+	if q.waitingForIDR && !key {
+		return false
+	}
+	q.waitingForIDR = false
+	// Eviction must be atomic with respect to the consumer. Otherwise
+	// it could take a P frame while we remove its predecessor.
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.frames) == cap(q.frames) {
+		var latest Frame
+		for _, prev := range q.frames {
 			if prev.Flags&FlagKeyframe != 0 {
-				key = prev
+				latest = prev
 			}
-			if prev.Flags&FlagConfig != 0 {
-				config = prev
+		}
+		clear(q.frames)
+		q.frames = q.frames[:0]
+		if !key {
+			q.waitingForIDR = true
+			if latest.Flags&FlagKeyframe != 0 {
+				q.frames = append(q.frames, latest)
+				q.notify()
 			}
-		default:
-			break drain
+			return false
 		}
 	}
-	if config.Payload != nil && f.Flags&FlagConfig == 0 {
-		q <- config
+	q.frames = append(q.frames, f)
+	q.notify()
+	return true
+}
+
+func (q *frameQueue) next() (Frame, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.frames) == 0 {
+		return Frame{}, false
+	} // stale notification after eviction
+	f := q.frames[0]
+	n := copy(q.frames, q.frames[1:])
+	q.frames[n] = Frame{}
+	q.frames = q.frames[:n]
+	if n > 0 {
+		q.notify()
 	}
-	if key.Payload != nil && f.Flags&FlagKeyframe == 0 {
-		q <- key
-	}
-	q <- f
+	return f, true
 }

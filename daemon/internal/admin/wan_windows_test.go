@@ -18,7 +18,9 @@ func TestWANClient(t *testing.T) {
 				t.Error("GET expected")
 			}
 		case "/wan/update":
-			got, err := Read[store.WANSettings](r)
+			patch, err := Read[WANUpdate](r)
+			var got store.WANSettings
+			patch.Apply(&got)
 			if r.Method != http.MethodPost || err != nil || !got.Equal(settings) {
 				t.Error(got, err)
 			}

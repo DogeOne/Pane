@@ -33,7 +33,7 @@ func remoteError(w http.ResponseWriter, err error) {
 	switch err {
 	case remotedesktop.ErrDisabled, remotedesktop.ErrInput, remotedesktop.ErrClipboard:
 		status = http.StatusForbidden
-	case remotedesktop.ErrUnavailable, remotedesktop.ErrAttached:
+	case remotedesktop.ErrClipboardEmpty, remotedesktop.ErrUnavailable, remotedesktop.ErrAttached:
 		status = http.StatusConflict
 	case remotedesktop.ErrSession:
 		status = http.StatusNotFound
@@ -74,7 +74,7 @@ func (c *client) remoteControl(w http.ResponseWriter, r *http.Request, op string
 			writeStream(w, ctx, stream)
 			return
 		}
-		text, err := m.Clipboard(c.device, id, nil)
+		text, err := m.Clipboard(ctx, c.device, id, nil)
 		if err != nil {
 			remoteError(w, err)
 			return
@@ -127,7 +127,7 @@ func (c *client) remoteControl(w http.ResponseWriter, r *http.Request, op string
 			remoteError(w, crypto.ErrWire)
 			return
 		}
-		_, err = m.Clipboard(c.device, req.SessionID, &req.Text)
+		_, err = m.Clipboard(ctx, c.device, req.SessionID, &req.Text)
 	case "remote-desktop/stop":
 		req, e := crypto.DecodeWire[struct {
 			SessionID string `json:"sessionId"`
@@ -178,7 +178,11 @@ func writeStream(w http.ResponseWriter, ctx context.Context, stream remotedeskto
 			return
 		case <-stream.Context.Done():
 			return
-		case frame = <-stream.Frames:
+		case <-stream.Ready:
+			var ok bool
+			if frame, ok = stream.Next(); !ok {
+				continue
+			}
 		case <-heartbeat.C:
 		}
 		_ = controller.SetWriteDeadline(time.Now().Add(8 * time.Second))

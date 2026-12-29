@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"pane/daemon/internal/discovery"
 	"pane/daemon/internal/netguard"
 	"pane/daemon/internal/p2p"
 	"pane/daemon/internal/signaling"
@@ -47,29 +48,45 @@ func (w *rendezvousWorker) snapshot() signaling.Rendezvous {
 	return signaling.Rendezvous{NATType: stun.Unknown}
 }
 
-func (w *rendezvousWorker) refresh(ctx context.Context) {
+// Resume runs on the desktop window thread. Neither notification waits
+// for settings persistence, adapter enumeration or network I/O.
+func (s *Server) Resume() {
+	s.mdns.Resume()
+	trigger(s.resume)
+}
+
+func (w *rendezvousWorker) refreshLocal() {
 	endpoints, _ := netguard.DetectRemoteEndpointsForListener(w.bind, w.settings.AllowOverlay, w.settings.CustomEndpoint)
 	c := signaling.Rendezvous{Kind: signaling.Announce, HostID: w.server.db.LocalID(), NATType: stun.Unknown}
-	if len(w.settings.STUNServers) > 0 {
-		result := stun.Probe(ctx, w.settings.STUNServers)
-		c.NATType = result.NATType
-		if ip := result.Mapped.Addr(); ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() {
-			// The STUN port is an ephemeral UDP mapping. Direct mTLS uses
-			// the configured TCP listener port or an explicit custom mapping.
-			address := netip.AddrPortFrom(ip, w.bind.Port()).String()
-			c.Endpoints = append(c.Endpoints, signaling.Endpoint{Address: address, Mode: netguard.IPv4})
-		}
-	}
 	for _, ep := range endpoints {
 		if ep.Mode == netguard.IPv6 && ep.Label == "IPv6" {
 			c.NATType = stun.IPv6Direct
 		}
-		if len(c.Endpoints) > 0 && c.Endpoints[0].Address == ep.Address {
-			continue
-		}
 		c.Endpoints = append(c.Endpoints, signaling.Endpoint{Address: ep.Address, Mode: ep.Mode})
 	}
 	w.current.Store(&c)
+}
+
+// STUN observes a UDP mapping. Only the public address can be reused,
+// with our TCP listener port. Never infer overlay consent from a probe.
+func (w *rendezvousWorker) acceptProbe(result stun.Result) bool {
+	c := w.snapshot()
+	if c.NATType != stun.IPv6Direct {
+		c.NATType = result.NATType
+	}
+	defer w.current.Store(&c)
+	ip := result.Mapped.Addr()
+	if !netguard.PublicIPv4(ip) {
+		return false
+	}
+	address := netip.AddrPortFrom(ip, w.bind.Port()).String()
+	for _, ep := range c.Endpoints {
+		if ep.Address == address {
+			return false
+		}
+	}
+	c.Endpoints = append([]signaling.Endpoint{{Address: address, Mode: netguard.IPv4}}, c.Endpoints...)
+	return true
 }
 
 func trigger(ch chan struct{}) {
@@ -96,11 +113,34 @@ func (w *rendezvousWorker) run(ctx context.Context) {
 	active := make(map[string]chan struct{})
 	var revision uint64
 	var bucket int64
+	last := time.Now()
 	refresh := true
+	var probe <-chan stun.Result
+	var cancelProbe context.CancelFunc
+	defer func() {
+		if cancelProbe != nil {
+			cancelProbe()
+		}
+	}()
 	for ctx.Err() == nil {
-		epoch := time.Now().Unix() / signaling.EpochSeconds
+		now := time.Now()
+		epoch := now.Unix() / signaling.EpochSeconds
+		refresh = refresh || discovery.ResumeGap(last, now)
+		last = now
 		if refresh {
-			w.refresh(ctx)
+			w.refreshLocal()
+			// A fresh channel per interface snapshot keeps late replies from
+			// previous probes out of the current announcement.
+			if cancelProbe != nil {
+				cancelProbe()
+			}
+			if len(w.settings.STUNServers) > 0 {
+				probeCtx, cancel := context.WithCancel(ctx)
+				cancelProbe = cancel
+				results := make(chan stun.Result, 1)
+				probe = results
+				peers.Go(func() { defer cancel(); results <- stun.Probe(probeCtx, w.settings.STUNServers) })
+			}
 		}
 		if refresh || bucket != epoch || revision != w.server.db.PeerRevision() {
 			rev := w.server.db.PeerRevision()
@@ -126,8 +166,17 @@ func (w *rendezvousWorker) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case result := <-probe:
+			probe = nil
+			if w.acceptProbe(result) {
+				for _, publish := range active {
+					trigger(publish)
+				}
+			}
 		case <-clock.C:
 		case <-periodic.C:
+			refresh = true
+		case <-w.server.resume:
 			refresh = true
 		case <-w.changed:
 			refresh = true

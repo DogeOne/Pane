@@ -190,6 +190,10 @@ func probeGroup(ctx context.Context, targets []netip.AddrPort) Result {
 }
 
 func Probe(parent context.Context, stunAddrs []string) Result {
+	return probe(parent, stunAddrs, net.DefaultResolver.LookupNetIP)
+}
+
+func probe(parent context.Context, stunAddrs []string, lookup func(context.Context, string, string) ([]netip.Addr, error)) Result {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	r := Result{NATType: Unknown}
@@ -199,6 +203,16 @@ func Probe(parent context.Context, stunAddrs []string) Result {
 	}
 	type group struct{ v6, loopback bool }
 	groups := make(map[group][]netip.AddrPort)
+	// Resolve concurrently, reserving the rest of the budget for UDP even
+	// if one of the configured names never resolves.
+	dnsCtx, stopDNS := context.WithTimeout(ctx, time.Second)
+	defer stopDNS()
+	type answer struct {
+		ips  []netip.Addr
+		port uint16
+		err  error
+	}
+	answers := make(chan answer, len(stunAddrs))
 	for _, server := range stunAddrs {
 		address, err := Address(server)
 		if err != nil {
@@ -207,11 +221,25 @@ func Probe(parent context.Context, stunAddrs []string) Result {
 		}
 		host, port, _ := net.SplitHostPort(address)
 		p, _ := strconv.ParseUint(port, 10, 16)
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			r.Err = err
+		go func() {
+			ips, err := lookup(dnsCtx, "ip", host)
+			answers <- answer{ips, uint16(p), err}
+		}()
+	}
+resolve:
+	for range stunAddrs {
+		var a answer
+		select {
+		case a = <-answers:
+		case <-dnsCtx.Done():
+			r.Err = dnsCtx.Err()
+			break resolve
+		}
+		if a.err != nil {
+			r.Err = a.err
 			continue
 		}
+		ips := a.ips
 		// One observation per configured server, prefer IPv4 for NAT diagnosis.
 		if len(ips) == 0 {
 			continue
@@ -224,7 +252,7 @@ func Probe(parent context.Context, stunAddrs []string) Result {
 			}
 		}
 		k := group{ip.Is6(), ip.IsLoopback()}
-		groups[k] = append(groups[k], netip.AddrPortFrom(ip, uint16(p)))
+		groups[k] = append(groups[k], netip.AddrPortFrom(ip, a.port))
 	}
 	if ctx.Err() != nil {
 		r.Err = ctx.Err()

@@ -82,6 +82,26 @@ func TestWANDiagnostics(t *testing.T) {
 	}
 	x.p.do("POST", "/wan/update", nil, nil, 404)
 	x.p.do("GET", "/wan/status", nil, nil, 404)
+	for _, op := range []string{"check", "status", "install"} {
+		method := "POST"
+		if op == "status" {
+			method = "GET"
+		}
+		for _, prefix := range []string{"/", "/v1/"} {
+			x.p.do(method, prefix+"update/"+op, nil, nil, 404)
+		}
+	}
+	state, err := x.a.Update(t.Context(), "status")
+	must(t, err)
+	if state.State != "idle" || state.CurrentVersion == "" {
+		t.Fatal(state)
+	}
+	if _, err := x.a.Update(t.Context(), "install"); err == nil {
+		t.Fatal("installer started before check")
+	}
+	if err := x.a.Call(t.Context(), "update/check", map[string]string{"url": "invalid"}, nil); err == nil {
+		t.Fatal("accepted custom update origin")
+	}
 }
 
 func TestWANOverlayDiagnostics(t *testing.T) {
@@ -320,4 +340,31 @@ func TestWANAdmissionAndRevocation(t *testing.T) {
 	must(t, x.a.Call(t.Context(), "revoke", admin.ID{ID: "phone"}, nil))
 	closed(fresh)
 	v4.reject()
+}
+
+func TestWANFieldUpdatesPreserveDisable(t *testing.T) {
+	s, a := launch(t, t.TempDir())
+	defer s.Close()
+	ctx := t.Context()
+	_, err := a.UpdateWAN(ctx, store.WANSettings{Enabled: true, AllowOverlay: true})
+	must(t, err)
+	edit := admin.WANUpdate{CustomEndpoint: new("new.example:443")}
+	_, err = a.PatchWAN(ctx, admin.WANUpdate{Enabled: new(false)})
+	must(t, err)
+	_, err = a.PatchWAN(ctx, admin.WANUpdate{SignalURL: new("https://home.example"), STUNServers: &[]string{"one.example:3478"}})
+	must(t, err)
+	status, err := a.PatchWAN(ctx, edit)
+	must(t, err)
+	w := status.Settings
+	if w.Enabled || !w.AllowOverlay || w.CustomEndpoint != *edit.CustomEndpoint || w.SignalURL == "" || len(w.STUNServers) != 1 {
+		t.Fatal(w)
+	}
+	status, err = a.PatchWAN(ctx, admin.WANUpdate{SignalURL: new(""), STUNServers: &[]string{}})
+	must(t, err)
+	if status.Settings.Enabled || status.Settings.SignalURL != "" || len(status.Settings.STUNServers) != 0 {
+		t.Fatal(status)
+	}
+	if _, err = a.PatchWAN(ctx, admin.WANUpdate{}); err == nil {
+		t.Fatal("accepted empty patch")
+	}
 }

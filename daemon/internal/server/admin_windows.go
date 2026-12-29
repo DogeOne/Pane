@@ -64,7 +64,10 @@ func (s *Server) RemoteControlActive() bool {
 
 // StopRemoteControl lets the tray interrupt capture even if the WebView or
 // the local admin connection is unavailable.
-func (s *Server) StopRemoteControl() { s.remote.StopLocal("") }
+func (s *Server) StopRemoteControl() admin.RemoteControlStatus {
+	s.remote.StopLocal("")
+	return s.remoteControlStatus()
+}
 
 func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	var err error
@@ -91,6 +94,22 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		result = s.remoteControlStatus()
+	case "/update/status":
+		if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.ContentLength != 0 {
+			err = admin.ErrAdmin
+		} else {
+			result = s.updates.Status()
+		}
+	case "/update/check", "/update/install":
+		if r.Method != http.MethodPost || r.URL.RawQuery != "" {
+			err = admin.ErrAdmin
+		} else if _, err = admin.Read[struct{}](r); err == nil {
+			if r.URL.Path == "/update/check" {
+				result, err = s.updates.Check()
+			} else {
+				result, err = s.updates.Install()
+			}
+		}
 	case "/wan/status":
 		if r.Method != http.MethodGet || r.ContentLength != 0 || r.URL.RawQuery != "" {
 			err = admin.ErrAdmin
@@ -98,11 +117,15 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 			result = s.wanStatus(s.wanSettings())
 		}
 	case "/wan/update":
-		var req store.WANSettings
+		var req admin.WANUpdate
 		if r.Method != http.MethodPost || r.URL.RawQuery != "" {
 			err = admin.ErrAdmin
-		} else if req, err = admin.Read[store.WANSettings](r); err == nil {
-			result, err = s.updateWAN(req)
+		} else if req, err = admin.Read[admin.WANUpdate](r); err == nil {
+			if req == (admin.WANUpdate{}) {
+				err = admin.ErrAdmin
+			} else {
+				result, err = s.updateWAN(req)
+			}
 		}
 	case "/pair/invite", "/pair/wait", "/pair/decide", "/pair/cancel", "/pair/closed":
 		s.pairing.ServeHTTP(w, r)

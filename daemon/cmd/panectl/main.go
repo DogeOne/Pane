@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	qr "github.com/skip2/go-qrcode"
 	"pane/daemon/internal/admin"
@@ -28,6 +29,7 @@ import (
 const usage = `panectl --version
 panectl [--data-dir DIR] status | devices | revoke DEVICE
 panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT]
+panectl [--data-dir DIR] update check | install | status
 panectl [--data-dir DIR] wan status | disable
 panectl [--data-dir DIR] wan enable [--overlay] [--endpoint host:port]
 panectl [--data-dir DIR] wan set [--overlay=true|false] [--endpoint host:port]
@@ -84,6 +86,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	var body any
 	switch {
 	case len(args) == 1 && (cmd == "devices" || cmd == "status"):
+	case len(args) == 2 && cmd == "update" && (args[1] == "check" || args[1] == "install" || args[1] == "status"):
 	case len(args) == 2 && cmd == "revoke":
 		body = admin.ID{ID: args[1]}
 	case cmd == "pair", cmd == "wan" && len(args) >= 2:
@@ -170,6 +173,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return err
 	}
 	defer c.Close()
+	if cmd == "update" {
+		return update(ctx, c, args[1], out)
+	}
 	if cmd == "wan" {
 		return wan(ctx, c, args[1:], out)
 	}
@@ -192,19 +198,57 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	return err
 }
 
-func wan(ctx context.Context, c *admin.Client, args []string, out io.Writer) error {
-	status, err := c.WANStatus(ctx)
+func update(ctx context.Context, c *admin.Client, action string, out io.Writer) error {
+	// Check on demand for a standalone install. Status is also available to
+	// other clients during a long download.
+	status, err := c.Update(ctx, "status")
 	if err != nil {
 		return err
 	}
-	w := status.Settings
+	busy := status.State == "checking" || status.State == "downloading"
+	if !busy && (action == "check" || action == "install" && status.State != "available") {
+		status, err = c.Update(ctx, "check")
+	}
+	for err == nil && action != "status" {
+		if action == "install" && status.State == "available" {
+			status, err = c.Update(ctx, "install")
+			continue
+		}
+		if status.State != "checking" && status.State != "downloading" {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(350 * time.Millisecond):
+			status, err = c.Update(ctx, "status")
+		}
+	}
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		return err
+	}
+	if _, err = fmt.Fprintln(out, string(data)); err == nil && action != "status" && status.Error != "" {
+		return errors.New(status.Error)
+	}
+	return err
+}
+
+func wan(ctx context.Context, c *admin.Client, args []string, out io.Writer) error {
+	var status admin.WANStatus
+	var patch admin.WANUpdate
+	var w store.WANSettings
+	var err error
 	switch args[0] {
 	case "status", "disable":
 		if len(args) != 1 {
 			return errors.New(usage)
 		}
 		if args[0] == "disable" {
-			w.Enabled = false
+			patch.Enabled = new(false)
 		}
 	case "enable", "set":
 		f := flag.NewFlagSet("wan "+args[0], flag.ContinueOnError)
@@ -234,7 +278,15 @@ func wan(ctx context.Context, c *admin.Client, args []string, out io.Writer) err
 			return errors.New("invalid remote endpoint, expected host:port or [IPv6]:port")
 		}
 		f.Visit(func(opt *flag.Flag) {
-			if opt.Name == "signal-url" {
+			switch opt.Name {
+			case "overlay":
+				patch.AllowOverlay = &w.AllowOverlay
+			case "endpoint":
+				patch.CustomEndpoint = &w.CustomEndpoint
+			case "stun":
+				patch.STUNServers = &w.STUNServers
+			case "signal-url":
+				patch.SignalURL = signalURL
 				w.SignalURL = *signalURL
 			}
 		})
@@ -242,22 +294,24 @@ func wan(ctx context.Context, c *admin.Client, args []string, out io.Writer) err
 			if *signalURL != "" {
 				return errors.New("choose either --signal-url or --clear-signal-url")
 			}
-			w.SignalURL = ""
+			patch.SignalURL = new("")
 		}
 		if !w.Valid() {
 			return errors.New("expected an HTTPS signal origin and up to four STUN host:port entries")
 		}
 		if args[0] == "enable" {
-			w.Enabled = true
+			patch.Enabled = new(true)
 		}
 	default:
 		return errors.New(usage)
 	}
-	if args[0] != "status" {
-		status, err = c.UpdateWAN(ctx, w)
-		if err != nil {
-			return err
-		}
+	if args[0] == "status" {
+		status, err = c.WANStatus(ctx)
+	} else {
+		status, err = c.PatchWAN(ctx, patch)
+	}
+	if err != nil {
+		return err
 	}
 	data, err := json.Marshal(status)
 	if err != nil {

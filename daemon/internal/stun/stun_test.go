@@ -130,3 +130,25 @@ func TestTransactionAndTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestParallelLookup(t *testing.T) {
+	server, _ := mock(t, "203.0.113.44:12345", true, false)
+	_, port, _ := net.SplitHostPort(server)
+	started := make(chan struct{})
+	lookup := func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		if host == "slow.example" {
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Error("sequential DNS")
+			}
+			return nil, errServer
+		}
+		close(started)
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	got := probe(t.Context(), []string{"slow.example:3478", "fast.example:" + port}, lookup)
+	if got.Mapped.String() != "203.0.113.44:12345" {
+		t.Fatal(got)
+	}
+}

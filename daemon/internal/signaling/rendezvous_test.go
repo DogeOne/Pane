@@ -152,6 +152,8 @@ func TestRendezvousRejectsSignedInvalidContent(t *testing.T) {
 			c.ExpiresAtUTC = now.Add(-31 * time.Second).Format(time.RFC3339Nano)
 		},
 		func(c *Rendezvous) { c.Endpoints = []Endpoint{{"turn:bad:1", "relay"}} },
+		func(c *Rendezvous) { c.Endpoints = []Endpoint{{"100.64.1.9:44771", "ipv4_direct"}} },
+		func(c *Rendezvous) { c.Endpoints = []Endpoint{{"home.local:44771", "ipv4_direct"}} },
 		func(c *Rendezvous) { c.NATType = "turn" },
 		func(c *Rendezvous) { c.Endpoints = nil },
 	} {

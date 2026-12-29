@@ -213,7 +213,7 @@ func (w *window) receive(args *messageArgs) {
 		postMessage.Call(w.hwnd, wmPick, 0, 0)
 	default:
 		select {
-		case w.requests <- r:
+		case w.queue(r.Method) <- r:
 		default:
 			w.respond(answer(r.ID, nil, errAdmin))
 		}
