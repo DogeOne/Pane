@@ -14,7 +14,7 @@ import (
 )
 
 func TestCaptureFallback(t *testing.T) {
-	spec := CaptureSpec{Monitor: Monitor{Index: 1, X: -1920, Y: 6, Width: 1920, Height: 1080}, Width: 1280, Height: 720, FPS: 30, BitrateKbps: 4000}
+	spec := CaptureSpec{Monitor: Monitor{Index: 1, hasDXGI: true, dxgiIdx: 0, X: -1920, Y: 6, Width: 1920, Height: 1080}, Width: 1280, Height: 720, FPS: 30, BitrateKbps: 4000}
 	var commands []string
 	run := func(ctx context.Context, args []string, consume func(io.Reader) error) error {
 		commands = append(commands, strings.Join(args, " "))
@@ -29,7 +29,7 @@ func TestCaptureFallback(t *testing.T) {
 		t.Fatal(commands, err)
 	}
 	for i, fragment := range []string{
-		"ddagrab=output_idx=1:framerate=30:draw_mouse=1,hwdownload,format=bgra,scale=1280:720:flags=fast_bilinear,format=yuv420p",
+		"ddagrab=output_idx=0:framerate=30:draw_mouse=1,hwdownload,format=bgra,scale=1280:720:flags=fast_bilinear,format=yuv420p",
 		"-f gdigrab -framerate 30 -offset_x -1920 -offset_y 6 -video_size 1920x1080 -draw_mouse 1 -i desktop",
 		"libx264 -preset ultrafast -tune zerolatency",
 		"repeat-headers=1:scenecut=0",
@@ -38,8 +38,30 @@ func TestCaptureFallback(t *testing.T) {
 			t.Fatal(commands[i])
 		}
 	}
-	if !strings.Contains(commands[0], "h264_nvenc -preset p1 -tune ull -zerolatency 1") {
+	if !strings.Contains(commands[0], "h264_nvenc -preset p1 -tune ull -zerolatency 1") ||
+		!strings.Contains(commands[2], "ddagrab=output_idx=0:") || !strings.Contains(commands[3], "-f gdigrab") {
 		t.Fatal(commands)
+	}
+}
+
+func TestCaptureWithoutAdapter0Output(t *testing.T) {
+	spec := CaptureSpec{Monitor: Monitor{Index: 0, X: -1920, Y: 0, Width: 1920, Height: 1080}, Width: 1280, Height: 720, FPS: 30, BitrateKbps: 4000}
+	var calls int
+	run := func(_ context.Context, args []string, consume func(io.Reader) error) error {
+		calls++
+		cmd := strings.Join(args, " ")
+		if strings.Contains(cmd, "ddagrab") || !strings.Contains(cmd, "-f gdigrab -framerate 30 -offset_x -1920 -offset_y 0 -video_size 1920x1080 -draw_mouse 1 -i desktop") {
+			t.Fatal(cmd)
+		}
+		if calls == 1 {
+			return errors.New("no hardware encoder")
+		}
+		return consume(bytes.NewReader(bytes.Join([][]byte{nal(7, 1), nal(8, 1), nal(5, 0x80)}, nil)))
+	}
+	var selected string
+	err := captureWith(t.Context(), spec, []string{"h264_nvenc", "libx264"}, run, func(enc string, _ Frame) error { selected = enc; return nil })
+	if err != nil || calls != 2 || selected != "libx264" {
+		t.Fatal(calls, selected, err)
 	}
 }
 

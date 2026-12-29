@@ -157,11 +157,20 @@ func TestRemoteControlHTTP2(t *testing.T) {
 	id := remoteStart(t, p)
 	stream := "remote-desktop/stream?sessionId=" + id
 	clipboard := "remote-desktop/clipboard?sessionId=" + id
+	checkClipboardError := func(peer *phoneClient, sessionID string, status int, code string) {
+		t.Helper()
+		var read, write map[string]string
+		peer.raw("GET", "remote-desktop/clipboard?sessionId="+sessionID, nil, &read, status)
+		peer.raw("POST", "remote-desktop/clipboard", map[string]string{"sessionId": sessionID, "text": "forbidden"}, &write, status)
+		if read["code"] != code || write["code"] != code {
+			t.Fatalf("clipboard: GET %v, POST %v, want %s", read, write, code)
+		}
+	}
 	stop := map[string]string{"sessionId": id}
 	q.raw("GET", stream, nil, nil, 404)
-	q.raw("GET", clipboard, nil, nil, 403)
+	checkClipboardError(q, id, 404, "session_not_found")
+	checkClipboardError(p, "missing", 404, "session_not_found")
 	q.raw("POST", "remote-desktop/input", holdInputs(id), nil, 404)
-	q.raw("POST", "remote-desktop/clipboard", map[string]string{"sessionId": id, "text": "forbidden"}, nil, 403)
 	q.raw("POST", "remote-desktop/stop", stop, nil, 404)
 	p.raw("GET", "remote-desktop", nil, &info, 200)
 	if !info.NativeEnabled || !info.ActiveSession || s.power.Active() != 1 {
@@ -198,13 +207,12 @@ func TestRemoteControlHTTP2(t *testing.T) {
 	if problem["code"] != "remote_input_disabled" {
 		t.Fatal(problem)
 	}
-	p.raw("GET", clipboard, nil, &problem, 403)
-	if problem["code"] != "remote_clipboard_disabled" {
-		t.Fatal(problem)
-	}
+	checkClipboardError(p, id, 403, "remote_clipboard_disabled")
+	checkClipboardError(q, id, 404, "session_not_found")
 	p.raw("POST", "remote-desktop/stop", stop, nil, 204)
 	p.raw("POST", "remote-desktop/stop", stop, nil, 204)
 	p.raw("GET", stream, nil, nil, 404)
+	checkClipboardError(p, id, 404, "session_not_found")
 	if s.RemoteControlActive() || s.power.Active() != 0 || f.running.Load() != 0 {
 		t.Fatal("resources not released")
 	}
@@ -213,7 +221,7 @@ func TestRemoteControlHTTP2(t *testing.T) {
 	p.raw("POST", "remote-desktop/session", remoteRequest, &restricted, 200)
 	must(t, a.Call(t.Context(), "remote-control/update", enabled, nil))
 	p.raw("POST", "remote-desktop/input", holdInputs(restricted.SessionID), nil, 403)
-	p.raw("GET", "remote-desktop/clipboard?sessionId="+restricted.SessionID, nil, nil, 403)
+	checkClipboardError(p, restricted.SessionID, 403, "remote_clipboard_disabled")
 }
 
 func TestRemoteControlTeardown(t *testing.T) {

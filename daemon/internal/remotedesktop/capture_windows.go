@@ -27,7 +27,7 @@ func sourceArgs(s CaptureSpec, gdi bool) []string {
 	m := s.Monitor
 	scale := fmt.Sprintf("scale=%d:%d:flags=fast_bilinear,format=yuv420p", s.Width, s.Height)
 	if !gdi {
-		graph := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1,hwdownload,format=bgra,%s", m.Index, s.FPS, scale)
+		graph := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1,hwdownload,format=bgra,%s", m.dxgiIdx, s.FPS, scale)
 		return []string{"-f", "lavfi", "-i", graph}
 	}
 	return []string{"-f", "gdigrab", "-framerate", strconv.Itoa(s.FPS), "-offset_x", strconv.Itoa(m.X), "-offset_y", strconv.Itoa(m.Y),
@@ -57,8 +57,12 @@ func (c WindowsCapture) Capture(ctx context.Context, s CaptureSpec, emit func(st
 
 func captureWith(ctx context.Context, s CaptureSpec, encoders []string,
 	run func(context.Context, []string, func(io.Reader) error) error, emit func(string, Frame) error) error {
+	sources := []bool{true}
+	if s.Monitor.hasDXGI {
+		sources = []bool{false, true}
+	}
 	for _, encoder := range encoders {
-		for _, gdi := range []bool{false, true} {
+		for _, gdi := range sources {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

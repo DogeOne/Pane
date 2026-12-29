@@ -350,7 +350,10 @@ func (m *Manager) Input(device, id string, events []Event) error {
 func (m *Manager) Clipboard(device, id string, text *string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.owned(device, id) || !m.settings.Enabled || !m.settings.AllowClipboard || !m.active.info.AllowClipboard {
+	if !m.owned(device, id) {
+		return "", ErrSession
+	}
+	if !m.settings.Enabled || !m.settings.AllowClipboard || !m.active.info.AllowClipboard {
 		return "", ErrClipboard
 	}
 	if !m.desktop.Operable() {
