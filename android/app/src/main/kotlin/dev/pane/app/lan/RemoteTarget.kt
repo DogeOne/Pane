@@ -1,5 +1,6 @@
 package dev.pane.app.lan
 
+import dev.pane.app.protocol.hex
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -18,6 +19,7 @@ class RemoteTarget private constructor(
     val host: String, val port: Int, val mode: TransportPathMode, val address: InetAddress?
 ) {
     fun authority() = if (address is Inet6Address) "[$host]:$port" else "$host:$port"
+    internal fun canonicalKey(): Pair<String, Int> = (address?.address?.hex() ?: host.lowercase()) to port
     internal fun endpoint() = Endpoint(checkNotNull(address), port)
 
     // A DDNS answer must never turn a WAN permit into access to a local or mesh service.

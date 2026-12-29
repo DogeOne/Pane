@@ -46,6 +46,7 @@ class LocalizationTest {
             R.string.transfer_results, R.string.transfer_notification -> context.getString(id, 1, 2, 3)
             R.string.endpoint_failed -> context.getString(id, "192.168.1.4:51113")
             R.string.remote_ready, R.string.paths_attempted -> context.getString(id, "IPv6")
+            R.string.nat_signal_status -> context.getString(id, "IPv6", "OK")
             R.string.endpoint_rtt -> context.getString(id, 25L)
             else -> UiMessage(id).resolve(context)
         }
@@ -230,6 +231,26 @@ class LocalizationTest {
             assertEquals("远程桌面", zh.getString(R.string.remote_desktop))
             assertEquals("打开 Moonlight", zh.getString(R.string.remote_open))
             assertTrue(zh.getString(R.string.remote_load_failed).contains("刷新"))
+        }
+    }
+
+    @Test fun signalingAndNatDiagnosticsAreLocalized() {
+        val en = localized(Locale.US)
+        assertEquals("Signaling server URL (optional)", en.getString(R.string.signal_url_label))
+        assertEquals("IPv6 direct", en.getString(R.string.nat_ipv6_direct))
+        assertEquals("Symmetric NAT", en.getString(R.string.nat_symmetric))
+        assertEquals("Signal connected", en.getString(R.string.signal_connected))
+        assertTrue(en.getString(R.string.symmetric_nat_hint).contains("Tailscale/WireGuard"))
+        for (tag in listOf("zh", "zh-CN", "zh-Hans-CN")) {
+            val zh = localized(Locale.forLanguageTag(tag))
+            assertEquals("信令服务地址（选填）", zh.getString(R.string.signal_url_label))
+            assertEquals("公网 IPv6 直连", zh.getString(R.string.nat_ipv6_direct))
+            assertEquals("圆锥型 NAT", zh.getString(R.string.nat_cone))
+            assertEquals("对称型 NAT", zh.getString(R.string.nat_symmetric))
+            assertEquals("信令已连接", zh.getString(R.string.signal_connected))
+            assertEquals("未配置", zh.getString(R.string.signal_not_configured))
+            assertTrue(zh.getString(R.string.signaling_fetching).contains("信令"))
+            assertTrue(zh.getString(R.string.symmetric_nat_hint).contains("Tailscale/WireGuard"))
         }
     }
 }

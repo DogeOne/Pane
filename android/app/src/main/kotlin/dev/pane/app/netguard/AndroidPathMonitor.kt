@@ -13,6 +13,7 @@ import dev.pane.app.lan.LocalNetworkPermissionController
 import dev.pane.app.lan.RemoteTarget
 import dev.pane.app.lan.TransportPathMode
 import java.io.Closeable
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.Socket
@@ -36,7 +37,7 @@ internal fun NetworkCapabilities.isHardwareLan() =
 
 internal fun NetworkCapabilities.supportsRemote(overlay: Boolean): Boolean {
     if (hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL)) return false
-    if (hasTransport(TRANSPORT_VPN)) return overlay
+    if (hasTransport(TRANSPORT_VPN) || !hasCapability(NET_CAPABILITY_NOT_VPN)) return overlay
     return hasCapability(NET_CAPABILITY_INTERNET) &&
         (overlay || hasTransport(TRANSPORT_CELLULAR) || hasTransport(TRANSPORT_WIFI) || hasTransport(TRANSPORT_ETHERNET))
 }
@@ -83,7 +84,7 @@ class AndroidPathMonitor internal constructor(
         override fun onAvailable(network: Network) {
             if (closed) return
             lostNetworks.remove(network)
-            if (!lan) guard.activeHandle?.takeIf { it != network.networkHandle }?.let {
+            if (overlay) guard.activeHandle?.takeIf { it != network.networkHandle }?.let {
                 if (guard.pause(it) != null) report(DirectPathState.PAUSED_NETWORK_CHANGE)
             }
             scheduleRecheck()
@@ -150,6 +151,8 @@ class AndroidPathMonitor internal constructor(
             if (lan) {
                 ContextCompat.registerReceiver(context, proxyChange,
                     IntentFilter(android.net.Proxy.PROXY_CHANGE_ACTION), ContextCompat.RECEIVER_NOT_EXPORTED)
+            }
+            if (!overlay) {
                 val request = NetworkRequest.Builder()
                 if (Build.VERSION.SDK_INT >= 30) request.clearCapabilities()
                 else request.removeCapability(NET_CAPABILITY_NOT_VPN)
@@ -191,21 +194,96 @@ class AndroidPathMonitor internal constructor(
         guard.reevaluate(report) { if (lan) collect() else collectRemote() }
     }
 
+    private fun Network.hasGlobalIpv6(): Boolean {
+        val props = manager.getLinkProperties(this) ?: return false
+        return props.linkAddresses.any { linkAddr ->
+            val addr = linkAddr.address
+            addr is Inet6Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress &&
+                !addr.isAnyLocalAddress && !addr.isMulticastAddress &&
+                (addr.address[0].toInt() and 0xff) in 0x20..0x3f
+        }
+    }
+
+    private fun remoteEvidence(
+        network: Network,
+        caps: NetworkCapabilities,
+        bind: Boolean,
+        forceRedirect: Boolean = false
+    ): Evidence = Evidence(
+        networkHandle = network.networkHandle,
+        internet = caps.hasCapability(NET_CAPABILITY_INTERNET),
+        wifi = caps.hasTransport(TRANSPORT_WIFI),
+        ethernet = caps.hasTransport(TRANSPORT_ETHERNET),
+        cellular = caps.hasTransport(TRANSPORT_CELLULAR),
+        vpn = caps.hasTransport(TRANSPORT_VPN) || !caps.hasCapability(NET_CAPABILITY_NOT_VPN),
+        redirect = forceRedirect || network in captiveNetworks || caps.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL),
+        // Leave mesh routing to the OS. A physical binding bypasses unrelated VPN/proxy apps for direct WAN.
+        bindNetwork = if (!bind) null else { socket -> bindSocket(network, socket) },
+        resolve = { name -> network.getAllByName(name).toList() }
+    )
+
+    @Suppress("DEPRECATION")
     private fun collectRemote(): Evidence {
-        val network = manager.activeNetwork ?: return Evidence(online = false)
-        val caps = manager.getNetworkCapabilities(network) ?: return Evidence(online = false)
-        if (network in lostNetworks || network in blockedNetworks || network != manager.activeNetwork)
-            return Evidence(online = false)
-        return Evidence(
-            networkHandle = network.networkHandle,
-            internet = caps.hasCapability(NET_CAPABILITY_INTERNET),
-            wifi = caps.hasTransport(TRANSPORT_WIFI), ethernet = caps.hasTransport(TRANSPORT_ETHERNET),
-            cellular = caps.hasTransport(TRANSPORT_CELLULAR), vpn = caps.hasTransport(TRANSPORT_VPN),
-            redirect = network in captiveNetworks || caps.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL),
-            // Leave mesh routing to the OS. A physical binding would bypass the VPN.
-            bindNetwork = if (overlay) null else { socket -> bindSocket(network, socket) },
-            resolve = { name -> network.getAllByName(name).toList() }
-        )
+        val active = manager.activeNetwork
+        if (overlay) {
+            val network = active ?: return Evidence(online = false)
+            val caps = manager.getNetworkCapabilities(network) ?: return Evidence(online = false)
+            if (network in lostNetworks || network in blockedNetworks || network != manager.activeNetwork)
+                return Evidence(online = false)
+            return remoteEvidence(network, caps, bind = false)
+        }
+        val candidates = buildList {
+            if (active != null) add(active)
+            addAll(manager.allNetworks)
+        }.distinct().filter { it !in lostNetworks && it !in blockedNetworks }
+        if (candidates.isEmpty()) return Evidence(online = false)
+        val snapshots = candidates.mapNotNull { net ->
+            manager.getNetworkCapabilities(net)?.let { net to it }
+        }
+        if (snapshots.isEmpty()) return Evidence(online = false)
+
+        val eligible = snapshots.filter { (net, caps) ->
+            net !in captiveNetworks && caps.supportsRemote(false)
+        }
+        val currentHandle = guard.activeHandle
+        val wantIpv6 = guard.mode == TransportPathMode.WAN_IPV6
+        // Rank all eligible physical links together so IPv4-only default Wi-Fi does not shadow
+        // a validated global-IPv6 cellular link, while preserving a still-suitable active binding.
+        val chosen = eligible.maxWithOrNull(compareBy<Pair<Network, NetworkCapabilities>>(
+            { (net, _) -> if (wantIpv6 && net.hasGlobalIpv6()) 1 else 0 },
+            { (_, caps) -> if (caps.hasCapability(NET_CAPABILITY_VALIDATED)) 1 else 0 },
+            { (net, _) -> if (currentHandle != null && net.networkHandle == currentHandle) 1 else 0 },
+            { (net, _) -> if (active != null && net == active) 1 else 0 },
+            { (_, caps) ->
+                when {
+                    caps.hasTransport(TRANSPORT_ETHERNET) -> 3
+                    caps.hasTransport(TRANSPORT_WIFI) -> 2
+                    caps.hasTransport(TRANSPORT_CELLULAR) -> 1
+                    else -> 0
+                }
+            }
+        ))
+
+        if (chosen != null) {
+            val (net, caps) = chosen
+            if (net in lostNetworks || net in blockedNetworks) return Evidence(online = false)
+            return remoteEvidence(net, caps, bind = true)
+        }
+
+        val captivePhysical = snapshots.firstOrNull { (net, caps) ->
+            (net in captiveNetworks || caps.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL)) &&
+                !caps.hasTransport(TRANSPORT_VPN) && caps.hasCapability(NET_CAPABILITY_NOT_VPN) &&
+                (caps.hasTransport(TRANSPORT_CELLULAR) || caps.hasTransport(TRANSPORT_WIFI) || caps.hasTransport(TRANSPORT_ETHERNET))
+        }
+        if (captivePhysical != null) {
+            return remoteEvidence(captivePhysical.first, captivePhysical.second, bind = true, forceRedirect = true)
+        }
+
+        val activeSnapshot = active?.let { net -> snapshots.firstOrNull { it.first == net } }
+        val fallback = activeSnapshot ?: snapshots.firstOrNull { (_, caps) ->
+            caps.hasCapability(NET_CAPABILITY_INTERNET) || caps.hasTransport(TRANSPORT_VPN)
+        } ?: return Evidence(online = false)
+        return remoteEvidence(fallback.first, fallback.second, bind = false)
     }
 
     @Suppress("DEPRECATION")
@@ -269,6 +347,8 @@ class AndroidPathMonitor internal constructor(
         runCatching { manager.unregisterNetworkCallback(default) }
         if (lan) {
             runCatching { context.unregisterReceiver(proxyChange) }
+        }
+        if (!overlay) {
             runCatching { manager.unregisterNetworkCallback(all) }
         }
     }

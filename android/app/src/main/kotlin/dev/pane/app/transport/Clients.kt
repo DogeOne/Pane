@@ -79,7 +79,12 @@ class BusinessClient internal constructor(
     companion object {
         fun connect(
             repository: PaneRepository, host: String, guard: DirectPathGuard, invalidateCache: (Long) -> Unit
-        ): BusinessClient = repository.track(host) { pin, detach ->
+        ): BusinessClient = connect(repository, host, guard, null, invalidateCache)
+
+        internal fun connect(
+            repository: PaneRepository, host: String, guard: DirectPathGuard,
+            expected: PaneRepository.PairingGeneration?, invalidateCache: (Long) -> Unit
+        ): BusinessClient = repository.track(host, expected, guard.target) { pin, detach ->
             BusinessClient(host, DirectClient(guard, repository.identity, pin, invalidateCache), repository, detach)
         }
     }
