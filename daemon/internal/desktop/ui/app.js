@@ -36,6 +36,11 @@
     wanSecurity:['配对仍需连接同一局域网。关闭后会立即断开所有外网连接。','Pairing still requires the same LAN. Turning this off disconnects all remote devices immediately.'],
     wanMesh:['允许私有组网直连 (Tailscale / WireGuard)','Allow private overlay mesh (Tailscale / WireGuard)'],
     wanCustom:['自定义外网地址 / DDNS (可选)','Custom remote address or DDNS (optional)'],
+    wanSignal:['自托管信令服务 HTTPS 地址（可选，留空关闭）','Self-hosted signaling HTTPS URL (leave blank to disable)'],
+    wanSTUN:['STUN 服务器（可选，最多 4 个，用逗号分隔）','STUN servers (optional, up to four, comma-separated)'],
+    signalOff:['信令已关闭','Signaling off'], signalOK:['信令已连接','Signaling connected'], signalWaiting:['信令未连接','Signaling disconnected'],
+    invalidSignal:['请输入 HTTPS 信令地址和有效的 STUN 主机及端口。','Enter an HTTPS origin and valid STUN hosts with ports.'],
+    natUnknown:['未知','Unknown'], natCone:['锥形','Cone'], natSymmetric:['对称型','Symmetric'], natV6:['IPv6 直连','Direct IPv6'],
     wanAddresses:['外网地址','Remote addresses'], wanSaved:['已保存外网直连设置','Remote access settings saved'],
     wanSync:['手机在局域网连上一次后会自动记住这些地址。','Phone learns these addresses automatically on next LAN sync.'],
     wanDisabled:['外网直连已关闭','Remote access is off'], wanEmpty:['未检测到外网地址。可填写公网 IPv4 或 DDNS 和端口。','No remote addresses detected. Enter a public IPv4 address or DDNS name with a port.'],
@@ -220,17 +225,30 @@
 
   let wan, wanBusy = false, endpointEdited = false;
   const endpoint = $('wanEndpoint');
+  const signalURL = $('wanSignalURL'), stunInput = $('wanSTUN');
+  const stunValues = () => stunInput.value.split(',').map(s => s.trim()).filter(Boolean);
+  const wanEdited = () => endpoint.value !== wan.settings.customEndpoint ||
+    signalURL.value.trim() !== (wan.settings.signalUrl || '') ||
+    JSON.stringify(stunValues()) !== JSON.stringify(wan.settings.stunServers || []);
   function wanControls() {
-    $('wanEnabled').disabled = endpoint.disabled = !wan || wanBusy;
+    $('wanEnabled').disabled = endpoint.disabled = signalURL.disabled = stunInput.disabled = !wan || wanBusy;
     $('wanOverlay').disabled = !wan?.settings.enabled || wanBusy;
-    $('wanSave').disabled = !wan || wanBusy || endpoint.value === wan.settings.customEndpoint;
+    $('wanSave').disabled = !wan || wanBusy || !wanEdited();
   }
   function renderWAN() {
     if (!wan) { set('wanFirewall', t('checking')); return; }
     const {settings, endpoints, firewall, port} = wan;
     $('wanEnabled').checked = settings.enabled;
     $('wanOverlay').checked = settings.allowOverlay;
-    if (!endpointEdited) endpoint.value = settings.customEndpoint;
+    if (!endpointEdited) {
+      endpoint.value = settings.customEndpoint;
+      signalURL.value = settings.signalUrl || '';
+      stunInput.value = (settings.stunServers || []).join(', ');
+    }
+    const nat = {ipv6_direct:'natV6', cone:'natCone', symmetric:'natSymmetric'}[wan.natType] || 'natUnknown';
+    const signal = !settings.enabled || !settings.signalUrl ? 'signalOff' : wan.signalConnected ? 'signalOK' : 'signalWaiting';
+    set('wanSignalStatus', t(signal) + ' · NAT ' + t(nat));
+    $('wanSignalStatus').classList.toggle('off', signal !== 'signalOK');
     wanControls();
     const list = $('wanEndpoints');
     list.replaceChildren();
@@ -265,14 +283,14 @@
   }
   $('wanEnabled').onchange = event => updateWAN({enabled:event.target.checked});
   $('wanOverlay').onchange = event => updateWAN({allowOverlay:event.target.checked});
-  endpoint.oninput = () => {
-    endpointEdited = endpoint.value !== wan.settings.customEndpoint;
+  endpoint.oninput = signalURL.oninput = stunInput.oninput = () => {
+    endpointEdited = wanEdited();
     set('wanError', '');
     wanControls();
   };
   $('wanForm').onsubmit = event => {
     event.preventDefault();
-    if (!$('wanSave').disabled) updateWAN({customEndpoint:endpoint.value});
+    if (!$('wanSave').disabled) updateWAN({customEndpoint:endpoint.value, signalUrl:signalURL.value.trim(), stunServers:stunValues()});
   };
   $('copyCommand').onclick = () => copy(wan?.firewall.suggestedCommand);
 

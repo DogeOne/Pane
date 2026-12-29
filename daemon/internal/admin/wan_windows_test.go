@@ -19,7 +19,7 @@ func TestWANClient(t *testing.T) {
 			}
 		case "/wan/update":
 			got, err := Read[store.WANSettings](r)
-			if r.Method != http.MethodPost || err != nil || got != settings {
+			if r.Method != http.MethodPost || err != nil || !got.Equal(settings) {
 				t.Error(got, err)
 			}
 		default:
@@ -40,7 +40,7 @@ func TestWANClient(t *testing.T) {
 	if got, err := c.WANStatus(t.Context()); err != nil || got.Port != 44771 {
 		t.Fatal(got, err)
 	}
-	if got, err := c.UpdateWAN(t.Context(), settings); err != nil || got.Settings != settings {
+	if got, err := c.UpdateWAN(t.Context(), settings); err != nil || !got.Settings.Equal(settings) {
 		t.Fatal(got, err)
 	}
 	if c.request(t.Context(), http.MethodGet, "wan/update", nil, nil) == nil || c.Call(t.Context(), "wan/status", nil, nil) == nil {

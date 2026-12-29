@@ -37,19 +37,23 @@ type upload struct {
 
 func (s *Server) client(ctx context.Context) *client {
 	binding, _ := mtls.Peer(ctx)
-	conn, life := mtls.Link(ctx)
+	_, life := mtls.Link(ctx)
+	return s.sessionClient(ctx, life, binding.DeviceID)
+}
+
+func (s *Server) sessionClient(ctx, life context.Context, device string) *client {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if life.Err() != nil || ctx.Err() != nil || s.closed.Load() {
 		return nil
 	}
-	c := s.clients[conn]
+	c := s.clients[life]
 	if c == nil {
 		// Serialize creation with the admin's final sweep after store revocation.
-		if _, err := s.db.Peer(binding.DeviceID); err != nil {
+		if _, err := s.db.Peer(device); err != nil {
 			return nil
 		}
-		c = &client{server: s, device: binding.DeviceID, media: s.engine.Connect(life, binding.DeviceID, media.Client{}),
+		c = &client{server: s, device: device, media: s.engine.Connect(life, device, media.Client{}),
 			outputs:   make(map[string]*delivery),
 			downloads: make(map[string]*download), uploads: make(map[string]*upload)}
 		stop, drained := make(chan struct{}), make(chan struct{})
@@ -73,10 +77,10 @@ func (s *Server) client(ctx context.Context) *client {
 				_ = d.idle.Close()
 			}
 			s.mu.Lock()
-			delete(s.clients, conn)
+			delete(s.clients, life)
 			s.mu.Unlock()
 		})
-		s.clients[conn] = c
+		s.clients[life] = c
 		context.AfterFunc(life, c.close)
 	}
 	if c.closing {

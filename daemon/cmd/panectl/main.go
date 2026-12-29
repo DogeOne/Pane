@@ -29,6 +29,9 @@ panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT]
 panectl [--data-dir DIR] wan status | disable
 panectl [--data-dir DIR] wan enable [--overlay] [--endpoint host:port]
 panectl [--data-dir DIR] wan set [--overlay=true|false] [--endpoint host:port]
+panectl [--data-dir DIR] remote status | disable
+panectl [--data-dir DIR] remote [enable | set] [--signal-url HTTPS_ORIGIN | --clear-signal-url] [--stun host:port,...]
+Use --stun= to clear all STUN servers. The same options are available under wan.
 panectl [--data-dir DIR] share list | remove SHARE
 panectl [--data-dir DIR] share add SHARE PATH [--browse --search --stat --preview --download --upload --organize --recycle]
 panectl [--data-dir DIR] share update SHARE [--browse --search --stat --preview --download --upload --organize --recycle]
@@ -58,6 +61,14 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return errors.New(usage)
 	}
 	cmd := args[0]
+	if cmd == "remote" {
+		cmd = "wan"
+		if len(args) == 1 {
+			args = append(args, "status")
+		} else if strings.HasPrefix(args[1], "-") {
+			args = append([]string{"remote", "set"}, args[1:]...)
+		}
+	}
 	var body any
 	switch {
 	case len(args) == 1 && (cmd == "devices" || cmd == "status"):
@@ -164,6 +175,19 @@ func wan(ctx context.Context, c *admin.Client, args []string, out io.Writer) err
 		f.SetOutput(out)
 		f.BoolVar(&w.AllowOverlay, "overlay", w.AllowOverlay, "allow private overlay connections")
 		f.StringVar(&w.CustomEndpoint, "endpoint", w.CustomEndpoint, "external host:port (empty to clear)")
+		signalURL := f.String("signal-url", "", "self-hosted HTTPS relay origin")
+		clearURL := f.Bool("clear-signal-url", false, "disable rendezvous and clear URL")
+		var stunSet bool
+		f.Func("stun", "up to four comma-separated or repeated STUN servers", func(value string) error {
+			if !stunSet || value == "" {
+				w.STUNServers = nil
+			}
+			stunSet = true
+			if value != "" {
+				w.STUNServers = append(w.STUNServers, strings.Split(value, ",")...)
+			}
+			return nil
+		})
 		if err := f.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -172,6 +196,20 @@ func wan(ctx context.Context, c *admin.Client, args []string, out io.Writer) err
 		}
 		if !store.ValidWANEndpoint(w.CustomEndpoint) {
 			return errors.New("invalid remote endpoint, expected host:port or [IPv6]:port")
+		}
+		f.Visit(func(opt *flag.Flag) {
+			if opt.Name == "signal-url" {
+				w.SignalURL = *signalURL
+			}
+		})
+		if *clearURL {
+			if *signalURL != "" {
+				return errors.New("choose either --signal-url or --clear-signal-url")
+			}
+			w.SignalURL = ""
+		}
+		if !w.Valid() {
+			return errors.New("expected an HTTPS signal origin and up to four STUN host:port entries")
 		}
 		if args[0] == "enable" {
 			w.Enabled = true

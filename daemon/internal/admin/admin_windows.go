@@ -45,10 +45,12 @@ type ShareUpdateRequest struct {
 type ShareUpdate = ShareUpdateRequest
 
 type WANStatus struct {
-	Settings  store.WANSettings         `json:"settings"`
-	Port      uint16                    `json:"port"`
-	Endpoints []netguard.RemoteEndpoint `json:"endpoints"`
-	Firewall  netguard.FirewallInfo     `json:"firewall"`
+	NATType         string                    `json:"natType"`
+	SignalConnected bool                      `json:"signalConnected"`
+	Settings        store.WANSettings         `json:"settings"`
+	Port            uint16                    `json:"port"`
+	Endpoints       []netguard.RemoteEndpoint `json:"endpoints"`
+	Firewall        netguard.FirewallInfo     `json:"firewall"`
 }
 
 type ID struct {

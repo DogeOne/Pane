@@ -261,9 +261,14 @@ func (c *Controller) WANStatus() (admin.WANStatus, error) {
 	return status, nil
 }
 
+var errSignalSettings = errors.New("invalidSignal")
+
 func (c *Controller) UpdateWAN(w store.WANSettings) (admin.WANStatus, error) {
 	if !store.ValidWANEndpoint(w.CustomEndpoint) {
 		return admin.WANStatus{}, errors.New("invalidEndpoint")
+	}
+	if !w.Valid() {
+		return admin.WANStatus{}, errSignalSettings
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 	defer cancel()

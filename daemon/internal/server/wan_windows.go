@@ -7,6 +7,7 @@ import (
 	"pane/daemon/internal/admin"
 	"pane/daemon/internal/netguard"
 	"pane/daemon/internal/store"
+	"pane/daemon/internal/stun"
 )
 
 type wanClient struct {
@@ -17,8 +18,10 @@ type wanClient struct {
 
 type remoteAccess struct {
 	store.WANSettings
-	Port      uint16                    `json:"port"`
-	Endpoints []netguard.RemoteEndpoint `json:"endpoints"`
+	NATType         string                    `json:"natType"`
+	SignalConnected bool                      `json:"signalConnected"`
+	Port            uint16                    `json:"port"`
+	Endpoints       []netguard.RemoteEndpoint `json:"endpoints"`
 }
 
 func (s *Server) wanSettings() store.WANSettings {
@@ -33,17 +36,23 @@ func (s *Server) remoteAccess() remoteAccess {
 
 func (s *Server) remoteEndpoints(w store.WANSettings) remoteAccess {
 	bind := s.businessListener.Addr().(*net.TCPAddr).AddrPort()
-	r := remoteAccess{Port: bind.Port(), Endpoints: []netguard.RemoteEndpoint{}}
+	r := remoteAccess{Port: bind.Port(), Endpoints: []netguard.RemoteEndpoint{}, NATType: stun.Unknown}
 	if w.Enabled {
 		r.WANSettings = w
 		r.Endpoints, r.CustomEndpoint = netguard.DetectRemoteEndpointsForListener(bind, w.AllowOverlay, w.CustomEndpoint)
+		s.wanMu.Lock()
+		if worker := s.signals; worker != nil && worker.settings.Equal(w) {
+			r.NATType = worker.snapshot().NATType
+			r.SignalConnected = worker.connected.Load()
+		}
+		s.wanMu.Unlock()
 	}
 	return r
 }
 
 func (s *Server) wanStatus(w store.WANSettings) admin.WANStatus {
 	r := s.remoteEndpoints(w)
-	return admin.WANStatus{Settings: w, Port: r.Port, Endpoints: r.Endpoints, Firewall: netguard.CheckFirewallPort(r.Port)}
+	return admin.WANStatus{Settings: w, Port: r.Port, Endpoints: r.Endpoints, Firewall: netguard.CheckFirewallPort(r.Port), NATType: r.NATType, SignalConnected: r.SignalConnected}
 }
 
 func (s *Server) updateWAN(req store.WANSettings) (admin.WANStatus, error) {
@@ -52,8 +61,12 @@ func (s *Server) updateWAN(req store.WANSettings) (admin.WANStatus, error) {
 	s.wanMu.Lock()
 	w, err := s.db.SetWANSettings(req)
 	if err == nil {
+		changed := !s.wan.Equal(w)
 		s.wan = w
 		s.closeWANClients()
+		if changed {
+			s.restartSignalsLocked()
+		}
 	}
 	s.wanMu.Unlock()
 	if err != nil {

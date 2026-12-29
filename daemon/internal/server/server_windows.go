@@ -57,9 +57,11 @@ type Server struct {
 	policy           sync.RWMutex
 	trash            sync.RWMutex // serialize tag changes with local review and organize
 	mu               sync.Mutex
-	clients          map[net.Conn]*client
+	clients          map[context.Context]*client // one lifetime per authenticated transport
 	wanMu            sync.Mutex
 	wan              store.WANSettings
+	signals          *rendezvousWorker
+	signalWorkers    sync.WaitGroup
 	wanClients       map[net.Conn]*wanClient
 	feeds            map[string]*events.Ledger
 	last             atomic.Pointer[netguard.Connection]
@@ -91,7 +93,7 @@ func Start(c Config) (*Server, error) {
 		c.PairAddr = ":44772"
 	}
 	s := &Server{dir: dir, registry: files.NewRegistry(), power: lifecycle.NewPowerGuard(), failures: make(chan error, 3),
-		clients: make(map[net.Conn]*client), wanClients: make(map[net.Conn]*wanClient), feeds: make(map[string]*events.Ledger),
+		clients: make(map[context.Context]*client), wanClients: make(map[net.Conn]*wanClient), feeds: make(map[string]*events.Ledger),
 		playback: make(chan struct{}, 8), bulk: make(chan struct{}, 4),
 		thumb: make(chan struct{}, 4), filmstrip: make(chan struct{}, 2)}
 	s.shutdown = sync.OnceValue(s.close)
@@ -190,6 +192,7 @@ func Start(c Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.restartSignalsLocked()
 	s.serve(func() error { return s.pair.ServeTLS(s.pairListener, "", "") })
 	s.serve(func() error { return s.business.Serve(s.businessListener) })
 	s.serve(s.local.Serve)
@@ -249,6 +252,10 @@ func (s *Server) ActiveConnections() int {
 
 func (s *Server) close() error {
 	s.closed.Store(true)
+	s.wanMu.Lock()
+	s.restartSignalsLocked()
+	s.wanMu.Unlock()
+	s.signalWorkers.Wait()
 	var result error
 	add := func(err error) { result = errors.Join(result, err) }
 	if s.pairing != nil {
