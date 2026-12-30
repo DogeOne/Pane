@@ -9,6 +9,8 @@ import androidx.room.Room
 import com.google.gson.JsonObject
 import dev.pane.app.api.PaneLanApi
 import dev.pane.app.api.RemoteAccessInfo
+import dev.pane.app.api.SharePath
+import dev.pane.app.api.MediaVersionMismatchException
 import dev.pane.app.data.*
 import dev.pane.app.lan.*
 import dev.pane.app.netguard.*
@@ -35,8 +37,10 @@ import org.webrtc.RTCStats
 import java.io.IOException
 import java.net.*
 import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 @RunWith(RobolectricTestRunner::class)
@@ -58,8 +62,9 @@ class P2pTunnelAndDialerTest {
     private val permission = LocalNetworkPermissionController(36) { false }.apply { refresh() }
     private val origin get() = "http://127.0.0.1:${relay.port}"
     private val stuns = listOf("stun.example.org:3478")
-    private val channel get() = Channels.window(secret, pc.id, repo.identity.id, signalTime.epochSecond, 300)
-        .single { it.bucket == signalTime.epochSecond / 300 }.channelId
+    private fun channelAt(time: Instant) = Channels.window(secret, pc.id, repo.identity.id, time.epochSecond, 300)
+        .single { it.bucket == time.epochSecond / 300 }.channelId
+    private val channel get() = channelAt(signalTime)
     private val validPair = P2pTransportVerification(pcFp, "host", "srflx",
         "10.2.3.4", "192.0.2.4", 4080, 4647, 18)
     private var report: P2pTransportVerification? = validPair
@@ -260,6 +265,129 @@ class P2pTunnelAndDialerTest {
             assertThrows(IOException::class.java) { business.diagnostics() }
         }
     }
+
+    @Test fun borrowedReaderStartsAtCurrentEpochAndDetectsLaterChanges() {
+        startServer()
+        val epoch = AtomicLong(1)
+        val data = "read after invalidation".encodeToByteArray()
+        val version = fileVersion(data.size.toLong())
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val reply = MockResponse.Builder().addHeader("Pane-Media-Cache-Epoch", epoch.get().toString())
+                if (request.target == "/v1/diagnostics") return reply.body("""{"activeShares":1,"mdns":true}""").build()
+                val envelope = Wire.parse(request.body!!.toByteArray()).asJsonObject
+                val result = when (request.target) {
+                    "/v1/files/stat" -> """{"kind":"entry","fileId":"grant","expiresAt":"2030-01-01T00:00:00Z","fileVersion":${version.canonical},"name":"film.mp4","isDirectory":false}"""
+                    "/v1/media/original-range" -> """{"kind":"original_bytes","fileId":"grant","fileVersion":${version.canonical},"offset":"0","dataBase64Url":"${data.base64Url()}"}"""
+                    else -> error("Unexpected route ${request.target}")
+                }
+                envelope.add("payload", Wire.parse(result.encodeToByteArray()))
+                return reply.body(envelope.toString()).build()
+            }
+        }
+        val session = tunnel()
+        BusinessClient.connectP2p(repo, session, guard(RemoteTarget.p2p(session.remote))).use { owner ->
+            owner.diagnostics()
+            epoch.set(2)
+            owner.diagnostics()
+            assertEquals(1L, owner.mediaRevision)
+            val updates = mutableListOf<Long>()
+            val borrowed = owner.borrowP2p { updates += it }
+            PaneLanApi(borrowed).use { reader ->
+                assertEquals(0L, borrowed.mediaRevision)
+                val item = Selection(reader.stat("videos", "film.mp4"), SharePath("videos", "film.mp4"))
+                var bytes: ByteArray? = null
+                runBlocking { reader.readOriginal(item, version.size) { bytes = it } }
+                assertArrayEquals(data, bytes)
+                epoch.set(3)
+                owner.diagnostics()
+                assertEquals(2L, owner.mediaRevision)
+                assertEquals(1L, borrowed.mediaRevision)
+                assertEquals(listOf(2L, 3L), updates)
+                assertThrows(MediaVersionMismatchException::class.java) {
+                    runBlocking { reader.readOriginal(item, version.size) { fail("Stale bytes delivered") } }
+                }
+            }
+            owner.borrowP2p {}.use { assertEquals(0L, it.mediaRevision) }
+        }
+    }
+
+    private fun boundaryDial(offset: Long, skew: Long, rotate: Boolean = false) {
+        val start = signalTime.minusSeconds(signalTime.epochSecond % 300).plusSeconds(offset)
+        val clock = AtomicReference(start)
+        val current = channelAt(start)
+        val active = channelAt(start.plusSeconds(skew))
+        assertNotEquals(current, active)
+        val offers = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+        val candidates = CopyOnWriteArrayList<String>()
+        val polls = ConcurrentHashMap.newKeySet<String>()
+        relay.dispatcher = object : Dispatcher() {
+            private val boxes = mutableMapOf<String, MutableList<JsonObject>>()
+            private lateinit var answer: JsonObject
+
+            @Synchronized override fun dispatch(request: RecordedRequest): MockResponse {
+                val id = request.target.substringAfter("/channels/").substringBefore("/messages")
+                check(id == current || id == active)
+                val messages = boxes.getOrPut(id) { mutableListOf() }
+                fun add(signed: JsonObject) {
+                    messages.add(JsonObject().apply {
+                        addProperty("seq", messages.size + 1)
+                        addProperty("receivedAtUtc", start.toString())
+                        addProperty("expiresAtUtc", start.plusSeconds(90).toString())
+                        add("envelope", SignalBox.seal(secret, id, Wire.canonical(signed)).toJson())
+                    })
+                }
+                val reply = MockResponse.Builder().addHeader("Pane-Relay-Boot", "boundary")
+                if (request.method == "POST") {
+                    val box = SignalBoxEnvelope.parse(Wire.parse(request.body!!.toByteArray()).asJsonObject)
+                    val signed = Wire.parse(SignalBox.open(secret, id, box)).asJsonObject
+                    val c = signed.content
+                    DeviceIdentity.verify(repo.identity.spki, Wire.canonical(c), signed.string("signature").decodeUrl(64))
+                    add(signed)
+                    val seq = messages.size
+                    when (c.string("kind")) {
+                        "offer" -> {
+                            offers.add(id to signed)
+                            // The PC only listens on its own bucket. In the rotation case
+                            // it misses the early copy and starts listening after both polls.
+                            if (id == active && (!rotate || clock.get() != start)) {
+                                answer = response(host, signed)
+                                add(answer)
+                            }
+                        }
+                        "candidate" -> {
+                            candidates.add(id)
+                            check(peer.answered && id == active && c.string("answerDigest") == answer.digest())
+                            add(response(host, offers.first().second, answer))
+                        }
+                        else -> error("Unexpected signal")
+                    }
+                    return reply.code(201).body("""{"seq":$seq,"expiresAtUtc":"${start.plusSeconds(90)}"}""").build()
+                }
+                check(request.headers["Pane-Relay-Boot"] == "boundary")
+                val after = request.target.substringAfter("after=").substringBefore('&').toInt()
+                polls.add(id)
+                if (rotate && polls.size == 2) clock.set(start.plusSeconds(2))
+                if (id == current) reply.headersDelay(2, TimeUnit.SECONDS)
+                // Make both initial polls observable regardless of which POST raced ahead.
+                val visible = if (polls.size == 2) messages.drop(after) else emptyList()
+                return reply.body("""{"messages":$visible}""").build()
+            }
+        }
+        runBlocking {
+            P2pDialer(engine, store.signalReplay, now = clock::get, timeoutMs = 5000)
+                .dial(lease(), host.spki, origin, stuns).use { assertTrue(it.isAllowed()) }
+        }
+        assertEquals(setOf(current, active), polls)
+        assertEquals(1, offers.count { it.first == current })
+        assertEquals(if (rotate) 2 else 1, offers.count { it.first == active })
+        assertEquals(1, offers.map { it.second.digest() }.distinct().size)
+        assertEquals(listOf(active), candidates)
+    }
+
+    @Test fun pcAlreadyInNextBucketReceivesOfferAndOwnsIce() = boundaryDial(299, 10)
+    @Test fun pcStillInPreviousBucketReceivesOfferAndOwnsIce() = boundaryDial(5, -10)
+    @Test fun rolloverWhileAwaitingAnswerRefreshesSameOfferOnNewBucket() = boundaryDial(299, 2, rotate = true)
 
     @Test fun mismatchedTlsLeafNeverReachesHttp() {
         startServer(DeviceIdentity.generate())

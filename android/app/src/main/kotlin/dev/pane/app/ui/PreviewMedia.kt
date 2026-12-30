@@ -234,7 +234,7 @@ internal suspend fun PaneLanApi.sprite(
 
 internal const val MAX_IMAGE_BYTES = 24L shl 20
 
-// Every direct open owns a fresh connection. Never append data from a replacement epoch.
+// Each direct open starts at revision zero, including a borrowed reader on pane-h2.
 internal suspend fun PaneLanApi.readOriginal(item: Selection, limit: Long,
                                              consume: (ByteArray) -> Unit) {
     val version = item.entry.version

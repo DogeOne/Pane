@@ -5,6 +5,8 @@ import dev.pane.app.data.PaneRepository
 import dev.pane.app.protocol.*
 import dev.pane.app.transport.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import java.io.Closeable
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -57,64 +59,125 @@ internal class P2pDialer(
         }
     }
 
+    private data class Answer(val channel: String, val sdp: String, val remaining: List<ByteArray>)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun awaitAnswer(
+        lease: PaneRepository.SignalLease, transcript: SignedSignal,
+        postOffer: suspend (String) -> Unit, poll: suspend (String) -> List<ByteArray>
+    ): Answer = coroutineScope {
+        // One outstanding poll per bucket. A slow or throttled neighbor must not block
+        // the other channel, and only this coroutine may mutate the signed transcript.
+        val pending = mutableMapOf<String, Deferred<Result<List<ByteArray>>>>()
+        fun start(channel: String, offer: Boolean) {
+            pending[channel] = async {
+                try {
+                    if (offer) postOffer(channel)
+                    Result.success(poll(channel))
+                } catch (e: IOException) {
+                    Result.failure(e)
+                }
+            }
+        }
+
+        var bucket = -1L
+        var answer: Answer? = null
+        try {
+            while (answer == null) {
+                ensureActive()
+                val epoch = now().epochSecond
+                val current = epoch / RENDEZVOUS_EPOCH_SECONDS
+                if (current != bucket) {
+                    val channels = lease.withKey {
+                        Channels.rendezvous(it, lease.hostId, lease.phone.id, epoch)
+                    } ?: throw IOException("Pairing retired")
+                    val entered = channels.first()
+                    if (bucket >= 0 && current > bucket && entered in pending) {
+                        // Refresh the same offer at rotation without dropping an in-flight
+                        // answer to the earlier copy or disturbing its poll cursor.
+                        launch {
+                            try { postOffer(entered) } catch (_: IOException) {
+                                // The preposted copy still has a live reader.
+                            }
+                        }
+                    }
+                    for (channel in channels) if (channel !in pending) start(channel, offer = true)
+                    bucket = current
+                }
+                val (channel, result) = select<Pair<String, Result<List<ByteArray>>>?> {
+                    pending.forEach { (id, request) -> request.onAwait { id to it } }
+                    // Check for rollover even if every long poll is still blocked.
+                    onTimeout(250) { null }
+                } ?: continue
+                pending.remove(channel)
+                if (result.isFailure && pending.isNotEmpty()) continue
+                val messages = result.getOrThrow()
+                for ((index, wire) in messages.withIndex()) {
+                    ensureActive()
+                    val sdp = lease.commitIfAlive { runCatching { transcript.verifyAnswer(wire) }.getOrNull() }
+                        ?: continue
+                    // The cursor already covers the whole batch, including any trickled ICE.
+                    answer = Answer(channel, sdp, messages.drop(index + 1))
+                    break
+                }
+                if (answer == null) start(channel, offer = false)
+            }
+            answer
+        } finally {
+            coroutineContext.cancelChildren()
+        }
+    }
+
     private suspend fun negotiate(
         lease: PaneRepository.SignalLease, client: SignalMailboxClient, session: P2pSession,
         peer: P2pPeerConnection, transcript: SignedSignal
     ) = coroutineScope {
-        val epoch = now().epochSecond
-        val channel = lease.withKey {
-            Channels.window(it, lease.hostId, lease.phone.id, epoch, RENDEZVOUS_EPOCH_SECONDS)
-                .single { c -> c.bucket == epoch / RENDEZVOUS_EPOCH_SECONDS }.channelId
-        } ?: throw IOException("Pairing retired")
         val cursor = cursors.origin(client.baseUrl)
-        fun begin() = cursor.begin(channel, clockMs()) ?: throw IOException("Mailbox throttled")
+        fun begin(channel: String) = cursor.begin(channel, clockMs()) ?: throw IOException("Mailbox throttled")
 
-        suspend fun post(message: JsonObject) {
-            val poll = begin()
+        suspend fun post(channel: String, message: JsonObject) {
+            val poll = begin(channel)
             val envelope = lease.withKey { SignalBox.seal(it, channel, Wire.canonical(message)) }
                 ?: throw IOException("Pairing retired")
             val receipt = withCall { client.postBox(channel, envelope, it) }
             cursor.posted(channel, poll, receipt)
         }
 
-        post(transcript.offer(peer.createOffer()))
-        val answered = CompletableDeferred<Unit>()
-        // Polling and trickling must make progress independently. Closing the channel or
-        // cancelling this scope also cancels the underlying OkHttp calls via withCall.
+        suspend fun poll(channel: String): List<ByteArray> {
+            val poll = begin(channel)
+            val batch = withCall { client.pollBoxes(channel, poll.after, 2, it, poll.boot) }
+            if (!cursor.received(channel, poll, batch)) return emptyList()
+            val messages = lease.withKey { key ->
+                batch.envelopes.mapNotNull { runCatching { SignalBox.open(key, channel, it) }.getOrNull() }
+            } ?: throw IOException("Pairing retired")
+            if (messages.isEmpty()) delay(50)
+            return messages
+        }
+
+        // Sign exactly once. Each copy is sealed for its own channel by post().
+        val offer = transcript.offer(peer.createOffer())
+        val answer = awaitAnswer(lease, transcript, { post(it, offer) }, ::poll)
+        peer.setRemoteAnswer(answer.sdp)
+        // All remaining ICE stays on the verified answer's channel, even across rotation.
         val reader = launch {
+            var messages = answer.remaining
             while (isActive) {
-                val poll = begin()
-                val batch = withCall { client.pollBoxes(channel, poll.after, 2, it, poll.boot) }
-                if (!cursor.received(channel, poll, batch)) continue
-                val messages = lease.withKey { key ->
-                    batch.envelopes.mapNotNull { runCatching { SignalBox.open(key, channel, it) }.getOrNull() }
-                } ?: throw IOException("Pairing retired")
-                // A channel also contains our own messages, rendezvous and old sessions.
                 for (wire in messages) {
                     ensureActive()
-                    if (!answered.isCompleted) {
-                        val sdp = lease.commitIfAlive { runCatching { transcript.verifyAnswer(wire) }.getOrNull() }
-                            ?: continue
-                        peer.setRemoteAnswer(sdp)
-                        answered.complete(Unit)
-                    } else {
-                        val ice = lease.commitIfAlive { runCatching { transcript.verifyCandidate(wire) }.getOrNull() }
-                            ?: continue
-                        peer.addRemoteCandidate(ice)
-                    }
+                    val ice = lease.commitIfAlive { runCatching { transcript.verifyCandidate(wire) }.getOrNull() }
+                        ?: continue
+                    peer.addRemoteCandidate(ice)
                 }
-                if (messages.isEmpty()) delay(50)
+                messages = poll(answer.channel)
             }
         }
         val writer = launch {
-            answered.await()
             for (ice in session.candidates) {
                 val signed = runCatching { transcript.candidate(ice) }.getOrNull() ?: continue
-                post(signed)
+                post(answer.channel, signed)
             }
         }
         try {
-            answered.await()
             session.opened.await()
         } finally {
             reader.cancel()

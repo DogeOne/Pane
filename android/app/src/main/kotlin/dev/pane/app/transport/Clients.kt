@@ -180,10 +180,11 @@ class BusinessClient internal constructor(
 
     // Media, previews and transfers normally own independent connections. On pane-h2
     // each owns its own API scope and epoch subscription on the single multiplexed pool.
-    internal fun borrowP2p(onEpoch: (Long) -> Unit): BusinessClient {
+    internal fun borrowP2p(onEpoch: (Long) -> Unit): BusinessClient = synchronized(client) {
         checkNotNull(client.tunnel)
+        // Subscribe and snapshot under the same lock as DirectClient.observeEpoch.
         val subscription = client.observeTunnelEpoch(onEpoch)
-        return BusinessClient(hostId, client, repository, ownsConnection = false) { subscription.close() }
+        BusinessClient(hostId, client, repository, ownsConnection = false) { subscription.close() }
     }
 
     internal val icePair get() = client.tunnel?.pair
@@ -217,7 +218,8 @@ class BusinessClient internal constructor(
         return client.execute("POST", "/v1/remote-desktop/$route", value, mediaCall = call)
     }
 
-    val mediaRevision get() = client.mediaRevision
+    private val baseRevision = if (ownsConnection) 0L else client.mediaRevision
+    val mediaRevision get() = client.mediaRevision - baseRevision
     fun requireActive() = client.requireActive()
     fun evictIdleConnections() = client.evictIdleConnections()
 

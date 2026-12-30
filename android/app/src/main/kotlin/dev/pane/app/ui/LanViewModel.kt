@@ -32,7 +32,6 @@ import dev.pane.app.player.*
 import dev.pane.app.protocol.Channels
 import dev.pane.app.protocol.decodeUrl
 import dev.pane.app.protocol.PendingPairing
-import dev.pane.app.protocol.RENDEZVOUS_EPOCH_SECONDS
 import dev.pane.app.protocol.Rendezvous
 import dev.pane.app.protocol.SignalBox
 import dev.pane.app.protocol.SignalBoxEnvelope
@@ -959,15 +958,8 @@ internal class LanViewModel @JvmOverloads constructor(
         val hostId = lease.hostId
         val deadlineMs = clockMs() + 5_200L
         val now = epochClock()
-        val bucket = Math.floorDiv(now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
-        val offset = Math.floorMod(now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
         val channels: List<String> = lease.withKey { key ->
-            val window = Channels.window(key, hostId, lease.phone.id, now.epochSecond, RENDEZVOUS_EPOCH_SECONDS)
-            buildList<String> {
-                window.firstOrNull { it.bucket == bucket }?.channelId?.let(::add)
-                if (offset < 35L && bucket > 0L) window.firstOrNull { it.bucket == bucket - 1L }?.channelId?.let(::add)
-                if (offset >= 265L) window.firstOrNull { it.bucket == bucket + 1L }?.channelId?.let(::add)
-            }
+            Channels.rendezvous(key, hostId, lease.phone.id, now.epochSecond)
         } ?: return null
         if (channels.isEmpty() || !lease.isAlive()) return null
 
