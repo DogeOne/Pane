@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"pane/daemon/internal/netguard"
+	"pane/daemon/internal/p2p"
 	"pane/daemon/internal/transport/mtls"
 )
 
@@ -66,6 +67,10 @@ func (s *Server) direct(w http.ResponseWriter, r *http.Request, ln net.Listener,
 	if _, ok := mtls.Peer(r.Context()); !ok || ln != s.businessListener {
 		return false
 	}
+	conn, life := mtls.Link(r.Context())
+	if tunnel, ok := conn.(*p2p.TunnelConn); ok {
+		return life.Err() == nil && serveWANClient(w, r, next, s.admitP2P(r, tunnel))
+	}
 	// An explicit loopback bind retains its local admission path. Legacy
 	// evidence may describe either a LAN or a WAN and still probes LAN first.
 	if (ln.Addr().(*net.TCPAddr).IP.IsLoopback() || !wanOnly(r.Header)) && s.directLAN(w, r, ln, next) {
@@ -80,7 +85,12 @@ func wanOnly(h http.Header) bool {
 }
 
 func (s *Server) directWAN(w http.ResponseWriter, r *http.Request, ln net.Listener, next http.Handler, inspect wanProbe) bool {
-	client := s.admitWAN(r, ln, inspect)
+	return serveWANClient(w, r, next, s.admitWAN(r, ln, inspect))
+}
+
+// A tunnel's WAN permit is a child of the bridge context, covering both
+// transport invalidation and policy revocation for every HTTP/2 stream.
+func serveWANClient(w http.ResponseWriter, r *http.Request, next http.Handler, client *wanClient) bool {
 	if client == nil {
 		return false
 	}
@@ -196,19 +206,44 @@ func wanTuple(h http.Header, mode string, local, remote netip.AddrPort) bool {
 
 type wanProbe func(local, remote netip.Addr, allowOverlay bool) string
 
-func (s *Server) admitWAN(r *http.Request, ln net.Listener, inspect wanProbe) *wanClient {
+func (s *Server) verifiedPeer(r *http.Request) (mtls.Binding, bool) {
 	peer, ok := mtls.Peer(r.Context())
 	if !ok || !peer.MutualVerification || r.TLS == nil || r.TLS.Version != tls.VersionTLS13 ||
 		len(r.TLS.PeerCertificates) == 0 || peer.PeerCertificateKeyFingerprint != peer.PairedIdentityFingerprint {
+		return mtls.Binding{}, false
+	}
+	device, err := s.db.PeerBySPKI(r.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
+	return peer, err == nil && device.ID == peer.DeviceID && device.Fingerprint == peer.PairedIdentityFingerprint
+}
+
+// Caller holds wanMu. Loopback ICE is only possible on a loopback-only host.
+func (s *Server) allowTunnel(path netguard.Connection) bool {
+	return !s.closed.Load() && s.wan.Enabled && path.TransmissionAllowed && path.SelectedPair != nil && path.SelectedPair.Direct() &&
+		(allowedWANMode(path.State, s.wan.AllowOverlay) || path.State == "loopback" && s.businessListener.Addr().(*net.TCPAddr).IP.IsLoopback())
+}
+
+func (s *Server) admitP2P(r *http.Request, tunnel *p2p.TunnelConn) *wanClient {
+	s.wanMu.Lock()
+	defer s.wanMu.Unlock()
+	peer, ok := s.verifiedPeer(r)
+	if !ok || peer.DeviceID != tunnel.PeerID() {
 		return nil
 	}
+	client := s.wanClients[tunnel]
+	if client == nil || client.permit.Err() != nil || !s.allowTunnel(client.path) || !tunnel.Allowed() {
+		return nil
+	}
+	s.last.Store(&client.path)
+	return client
+}
+
+func (s *Server) admitWAN(r *http.Request, ln net.Listener, inspect wanProbe) *wanClient {
 	s.wanMu.Lock()
 	defer s.wanMu.Unlock()
 	if !s.wan.Enabled || !wanEvidence(r.Header, s.wan.AllowOverlay) {
 		return nil
 	}
-	device, err := s.db.PeerBySPKI(r.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
-	if err != nil || device.ID != peer.DeviceID || device.Fingerprint != peer.PairedIdentityFingerprint {
+	if _, ok := s.verifiedPeer(r); !ok {
 		return nil
 	}
 	conn, life := mtls.Link(r.Context())

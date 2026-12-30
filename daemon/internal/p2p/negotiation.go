@@ -11,11 +11,20 @@ import (
 )
 
 func Dial(ctx context.Context, c Config) (*Bridge, error) {
+	return dial(ctx, c, schedulerLabel)
+}
+
+// DialTunnel negotiates a byte stream for TLS instead of scheduler frames.
+func DialTunnel(ctx context.Context, c Config) (*Bridge, error) {
+	return dial(ctx, c, tunnelLabel)
+}
+
+func dial(ctx context.Context, c Config, label string) (*Bridge, error) {
 	b, err := newBridge(ctx, c, crypto.Nonce(), signaling.Initiator, signaling.NewService(c.DB))
 	if err != nil {
 		return nil, err
 	}
-	dc, err := b.pc.CreateDataChannel("pane", nil)
+	dc, err := b.pc.CreateDataChannel(label, nil)
 	if err == nil {
 		b.attach(dc)
 		var desc webrtc.SessionDescription

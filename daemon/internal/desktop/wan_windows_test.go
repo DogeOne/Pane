@@ -53,14 +53,14 @@ func TestWANPanel(t *testing.T) {
 	}
 	got, err = c.handle(request{Method: "wan.probe"})
 	check(t, err)
-	if st := got.(admin.WANStatus); st.LastProbeUTC == "" || st.SignalHealth != "off" || !st.Settings.Equal(expected) {
+	if st := got.(admin.WANStatus); st.LastProbeUTC == "" || st.SignalHealth != "off" || st.P2PReady || !st.Settings.Equal(expected) {
 		t.Fatal(st)
 	}
 	r.WAN.STUNServers = &[]string{"turn:relay.example:443"}
 	if _, err = c.handle(r); err != errSignalSettings {
 		t.Fatal("expected invalidSignal", err)
 	}
-	for _, label := range []string{"wanSignalURL", "wanSTUN", "wanSignalStatus", "自托管信令", "Self-hosted signaling", "signalConnected", "natType"} {
+	for _, label := range []string{"wanSignalURL", "wanSTUN", "wanSignalStatus", "自托管信令", "Self-hosted signaling", "signalConnected", "natType", "const ready = wan.p2pReady;"} {
 		if !strings.Contains(page("test", false), label) {
 			t.Error(label)
 		}

@@ -55,13 +55,18 @@ func localSTUN(t *testing.T) string {
 
 func rendezvousPhone(t *testing.T, host *Server, origin string) (*store.Store, *signaling.Mailbox) {
 	t.Helper()
-	phone, err := store.Open(filepath.Join(t.TempDir(), "phone.db"), "phone")
+	return rendezvousDevice(t, host, origin, "phone")
+}
+
+func rendezvousDevice(t *testing.T, host *Server, origin, id string) (*store.Store, *signaling.Mailbox) {
+	t.Helper()
+	phone, err := store.Open(filepath.Join(t.TempDir(), "phone.db"), id)
 	must(t, err)
 	t.Cleanup(func() { phone.Close() })
 	key := make([]byte, 32)
 	rand.Read(key)
 	hostID := host.db.LocalID()
-	must(t, host.db.Pair("phone", phone.Identity().SPKI(), key, time.Now()))
+	must(t, host.db.Pair(id, phone.Identity().SPKI(), key, time.Now()))
 	must(t, phone.Pair(hostID, host.db.Identity().SPKI(), key, time.Now()))
 	m, err := signaling.NewMailbox(phone, hostID, origin)
 	must(t, err)
@@ -75,6 +80,11 @@ func dialPhone(t *testing.T, ctx context.Context, cfg p2p.Config, cursor uint64)
 	t.Helper()
 	b, err := p2p.Dial(ctx, cfg)
 	must(t, err)
+	return awaitPhone(t, ctx, cfg, cursor, b)
+}
+
+func awaitPhone(t *testing.T, ctx context.Context, cfg p2p.Config, cursor uint64, b *p2p.Bridge) *p2p.Bridge {
+	t.Helper()
 	t.Cleanup(b.Close)
 	for {
 		select {

@@ -1,4 +1,4 @@
-// Package server assembles the three independent Windows listeners.
+// Package server assembles the Windows listeners and authenticated P2P transports.
 package server
 
 import (
@@ -58,6 +58,7 @@ type Server struct {
 	local                          *admin.Server
 	mdns                           *discovery.Advertiser
 	pairListener, businessListener net.Listener
+	p2pListener                    *p2pListener
 	failures                       chan error
 	serving                        sync.WaitGroup
 	closed                         atomic.Bool
@@ -108,7 +109,7 @@ func Start(c Config) (*Server, error) {
 	if c.PairAddr == "" {
 		c.PairAddr = ":44772"
 	}
-	s := &Server{dir: dir, registry: files.NewRegistry(), power: lifecycle.NewPowerGuard(), failures: make(chan error, 3),
+	s := &Server{dir: dir, registry: files.NewRegistry(), power: lifecycle.NewPowerGuard(), failures: make(chan error, 4),
 		clients: make(map[context.Context]*client), wanClients: make(map[net.Conn]*wanClient), feeds: make(map[string]*events.Ledger),
 		playback: make(chan struct{}, 8), bulk: make(chan struct{}, 4),
 		thumb: make(chan struct{}, 4), filmstrip: make(chan struct{}, 2)}
@@ -221,9 +222,11 @@ func Start(c Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.p2pListener = newP2PListener()
 	s.restartSignalsLocked()
 	s.serve(func() error { return s.pair.ServeTLS(s.pairListener, "", "") })
 	s.serve(func() error { return s.business.Serve(s.businessListener) })
+	s.serve(func() error { return s.business.Serve(s.p2pListener) })
 	s.serve(s.local.Serve)
 	s.stopCompaction = make(chan struct{})
 	s.serving.Go(func() {
@@ -317,6 +320,9 @@ func (s *Server) ActiveConnections() int {
 
 func (s *Server) close() error {
 	s.closed.Store(true)
+	if s.p2pListener != nil {
+		_ = s.p2pListener.Close()
+	}
 	if s.stopCompaction != nil {
 		close(s.stopCompaction)
 	}

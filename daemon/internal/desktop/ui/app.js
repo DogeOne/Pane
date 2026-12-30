@@ -419,7 +419,7 @@
     const nat = {ipv6_direct:'natV6', cone:'natCone', symmetric:'natSymmetric'}[wan.natType] || 'natUnknown';
     const signal = {off:'signalOff', ok:'signalOK', unreachable:'signalFailed', no_peers:'signalWaiting'}[wan.signalHealth]
       || (!settings.enabled || !settings.signalUrl ? 'signalOff' : wan.signalConnected ? 'signalOK' : 'signalWaiting');
-    const ready = wan.p2pReady && wan.natType !== 'symmetric' && (wan.hasGlobalIpv6 || ['ipv6_direct','cone'].includes(wan.natType));
+    const ready = wan.p2pReady;
     set('wanReady', t(ready ? 'wanReady' : 'wanNotReady'));
     $('wanReady').classList.toggle('off', !ready);
     set('wanLAN', wan.lanAddresses?.join('\n') || t('unavailable'));
