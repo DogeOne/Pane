@@ -320,6 +320,11 @@
     <string name="direct_ipv6">IPv6 Direct</string>
     <string name="direct_ipv4">IPv4 Direct</string>
     <string name="direct_overlay">Overlay Direct</string>
+    <string name="direct_p2p">P2P Direct</string>
+    <string name="home_p2p">P2P</string>
+    <string name="try_p2p">Try P2P direct</string>
+    <string name="p2p_connecting">Attempting direct P2P hole-punching…</string>
+    <string name="diagnosis_p2p_failed">P2P hole-punching failed. Check that the PC is online and signaling and STUN are configured, or try Tailscale or ZeroTier.</string>
     <string name="endpoint_rtt">Round trip %1$d ms</string>
     <string name="remote_ready">%1$s ready</string>
     <string name="remote_address">Remote address</string>

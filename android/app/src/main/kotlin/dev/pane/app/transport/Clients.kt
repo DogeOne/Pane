@@ -8,6 +8,7 @@ import dev.pane.app.auth.Target
 import dev.pane.app.data.PaneRepository
 import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathGuard
+import dev.pane.app.p2p.P2pSession
 import dev.pane.app.protocol.*
 import dev.pane.app.security.DeviceIdentity
 import okhttp3.Headers
@@ -82,7 +83,7 @@ class PairingClient private constructor(
             }
         } else {
             exchange.checkLive()
-            checkNotNull(enrollment).confirm(pending, confirmation)
+            checkNotNull(enrollment).confirm(pending, confirmation, challenge.string("hostIdentityKey").decodeUrl(44))
         }
         acknowledge(exchange.transcriptDigest, result)
         if (pending != null) repository?.dismissPairing(pending)
@@ -95,7 +96,7 @@ class PairingClient private constructor(
         if (repository?.pendingPairing() != pending) throw PairingRecoveryDenied()
         val (confirmation, result) = post("/pair/recover",
             Pairing.signedRequest("recover", pending.transcriptDigest, phone), pending = pending)
-        checkNotNull(enrollment).confirm(pending, confirmation)
+        checkNotNull(enrollment).confirm(pending, confirmation, client.verifiedHostSpki)
         acknowledge(pending.transcriptDigest, result)
         checkNotNull(repository).dismissPairing(pending)
     }
@@ -147,9 +148,19 @@ class PairingClient private constructor(
 
 class BusinessClient internal constructor(
     internal val hostId: String, private val client: DirectClient,
-    internal val repository: PaneRepository? = null, private val detach: () -> Unit
+    internal val repository: PaneRepository? = null, private val ownsConnection: Boolean = true,
+    private val detach: () -> Unit
 ) : Closeable {
     companion object {
+        internal fun connectP2p(
+            repository: PaneRepository, session: P2pSession, guard: DirectPathGuard,
+            invalidateCache: (Long) -> Unit = {}
+        ): BusinessClient = repository.track(session.hostId, session.generation, guard.target) { pin, detach ->
+            val client = DirectClient(guard, repository.identity, pin, session, invalidateCache)
+            client.onHostVerified = { repository.rememberSpki(session.hostId, session.generation, pin, it) }
+            BusinessClient(session.hostId, client, repository, detach = detach)
+        }
+
         fun connect(
             repository: PaneRepository, host: String, guard: DirectPathGuard, invalidateCache: (Long) -> Unit
         ): BusinessClient = connect(repository, host, guard, null, invalidateCache = invalidateCache)
@@ -160,10 +171,23 @@ class BusinessClient internal constructor(
             invalidateCache: (Long) -> Unit
         ): BusinessClient = repository.track(host, expected, guard.target) { pin, detach ->
             val client = DirectClient(guard, repository.identity, pin, invalidateCache)
+            val generation = checkNotNull(repository.generation(host))
+            client.onHostVerified = { repository.rememberSpki(host, generation, pin, it) }
             client.claimDial = claimDial
-            BusinessClient(host, client, repository, detach)
+            BusinessClient(host, client, repository, detach = detach)
         }
     }
+
+    // Media, previews and transfers normally own independent connections. On pane-h2
+    // each owns its own API scope and epoch subscription on the single multiplexed pool.
+    internal fun borrowP2p(onEpoch: (Long) -> Unit): BusinessClient = synchronized(client) {
+        checkNotNull(client.tunnel)
+        // Subscribe and snapshot under the same lock as DirectClient.observeEpoch.
+        val subscription = client.observeTunnelEpoch(onEpoch)
+        BusinessClient(hostId, client, repository, ownsConnection = false) { subscription.close() }
+    }
+
+    internal val icePair get() = client.tunnel?.pair
 
     val activeEndpoint get() = client.activeEndpoint
     fun diagnostics(call: MediaCall = MediaCall()) = client.execute("GET", "/v1/diagnostics", null, mediaCall = call)
@@ -194,7 +218,8 @@ class BusinessClient internal constructor(
         return client.execute("POST", "/v1/remote-desktop/$route", value, mediaCall = call)
     }
 
-    val mediaRevision get() = client.mediaRevision
+    private val baseRevision = if (ownsConnection) 0L else client.mediaRevision
+    val mediaRevision get() = client.mediaRevision - baseRevision
     fun requireActive() = client.requireActive()
     fun evictIdleConnections() = client.evictIdleConnections()
 
@@ -274,7 +299,7 @@ class BusinessClient internal constructor(
     }
 
     override fun close() {
-        client.close()
+        if (ownsConnection) client.close()
         detach()
     }
 }

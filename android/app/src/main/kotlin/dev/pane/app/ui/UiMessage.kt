@@ -39,6 +39,7 @@ internal val DirectPathState.diagnosticRes: Int
         DirectPathState.VERIFIED_WAN_IPV6 -> R.string.direct_ipv6
         DirectPathState.VERIFIED_WAN_IPV4 -> R.string.direct_ipv4
         DirectPathState.VERIFIED_OVERLAY -> R.string.direct_overlay
+        DirectPathState.VERIFIED_P2P -> R.string.direct_p2p
         DirectPathState.PAUSED_NETWORK_CHANGE -> R.string.path_paused_network_change
         DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE -> R.string.path_paused_insufficient_evidence
         DirectPathState.PAUSED_PROXY_OR_REDIRECT_RISK -> R.string.path_paused_proxy_or_redirect_risk
@@ -52,6 +53,7 @@ internal val TransportPathMode.labelRes get() = when (this) {
     TransportPathMode.WAN_IPV6 -> R.string.direct_ipv6
     TransportPathMode.WAN_IPV4 -> R.string.direct_ipv4
     TransportPathMode.OVERLAY -> R.string.direct_overlay
+    TransportPathMode.P2P_DIRECT -> R.string.direct_p2p
 }
 
 @get:StringRes

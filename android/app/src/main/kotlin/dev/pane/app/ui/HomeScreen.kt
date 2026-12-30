@@ -75,6 +75,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
         mode == null -> R.string.home_disconnected
         compact && mode == TransportPathMode.WAN_IPV6 -> R.string.home_ipv6
         compact && mode == TransportPathMode.WAN_IPV4 -> R.string.home_ipv4
+        compact && mode == TransportPathMode.P2P_DIRECT -> R.string.home_p2p
         else -> mode.labelRes
     }
     val color = if (mode == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
@@ -176,7 +177,7 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                 PathPill(state.pathMode)
             }
             val timing = state.diagnostics?.rttMs?.let { stringResource(R.string.endpoint_rtt, it) }
-            Text(listOfNotNull(state.activeEndpoint, timing).joinToString(" · "),
+            Text(listOfNotNull(state.icePair ?: state.activeEndpoint, timing).joinToString(" · "),
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Button(vm::showShares, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !state.busy) {
                 Icon(Glyph.Folder.image, null, Modifier.size(20.dp))
@@ -286,7 +287,11 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                 style = MaterialTheme.typography.bodySmall)
             if (state.tried.isNotEmpty()) {
                 val paths = state.tried.map {
-                    stringResource(if (it == TransportPathMode.LAN) R.string.local_network else R.string.path_remote)
+                    stringResource(when (it) {
+                        TransportPathMode.LAN -> R.string.local_network
+                        TransportPathMode.P2P_DIRECT -> R.string.home_p2p
+                        else -> R.string.path_remote
+                    })
                 }.distinct()
                 Text(stringResource(R.string.paths_attempted, paths.joinToString(" → ")), style = MaterialTheme.typography.bodySmall)
             }
@@ -295,6 +300,9 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (pc != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!state.available && vm.remoteAddresses(pc.id).effectiveSignalUrl.isNotEmpty()) {
+                    OutlinedButton({ vm.tryP2p(pc) }, enabled = !state.busy) { Text(stringResource(R.string.try_p2p)) }
+                }
                 if (!state.handoffRemoteOnly) {
                     Button({ retry(pc) }, enabled = !state.busy) { Text(stringResource(R.string.retry)) }
                 }

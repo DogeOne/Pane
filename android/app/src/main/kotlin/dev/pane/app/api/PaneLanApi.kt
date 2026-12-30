@@ -187,6 +187,8 @@ private fun Reply.remoteChecked(expected: Int = 200): JsonElement? {
 
 /** Blocking v1 operations. Only call on an IO dispatcher or a Media3 loader thread. */
 class PaneLanApi(private val client: BusinessClient) : RangeApi, Closeable {
+    internal val icePair get() = client.icePair
+    internal fun borrowP2p(onEpoch: (Long) -> Unit = {}) = PaneLanApi(client.borrowP2p(onEpoch))
     private val control = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     internal suspend fun flushCancellation() {
         withTimeoutOrNull(1_000L) { control.coroutineContext.job.children.toList().joinAll() }

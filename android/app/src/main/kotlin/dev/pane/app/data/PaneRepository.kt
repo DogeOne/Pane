@@ -41,6 +41,10 @@ class PaneRepository internal constructor(
     private var remotes: RemoteEndpointStore? = null
     @Synchronized internal fun attachRemoteStore(store: RemoteEndpointStore) { remotes = store }
 
+    @Synchronized internal fun rememberSpki(host: String, expected: PairingGeneration, pin: String, spki: ByteArray) {
+        if (isGenerationLive(host, expected)) remotes?.rememberSpki(host, pin, spki)
+    }
+
     // Synchronize with revoke/rotate so a late diagnostics response cannot restore a retired address.
     @Synchronized internal fun learnRemote(host: String, client: Closeable, info: RemoteAccessInfo) {
         if (clients[host]?.contains(client) == true) remotes?.learn(host, info)
@@ -136,12 +140,13 @@ class PaneRepository internal constructor(
             checkNotNull(pendingStore).save(phone.id, pending, scalar)
         }
 
-        fun confirm(expected: PendingPairing, confirmation: JsonObject) = synchronized(this@PaneRepository) {
+        fun confirm(expected: PendingPairing, confirmation: JsonObject, hostSpki: ByteArray? = null) = synchronized(this@PaneRepository) {
             requireCurrent(expected.hostDeviceId)
             checkNotNull(pendingStore?.read(phone.id, now()) { pending, scalar ->
                 check(pending == expected)
                 pending.confirm(confirmation, scalar) { host, secret ->
                     invoke(host, pending.displayName, pending.hostPin, pending.lanAuthority, secret)
+                    if (hostSpki != null) remotes?.rememberSpki(host, pending.hostPin, hostSpki)
                 }
             })
         }

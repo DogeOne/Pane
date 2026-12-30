@@ -8,6 +8,18 @@ class Channel(val bucket: Long, val channelId: String) {
 }
 
 object Channels {
+    /** A1 query and offer recipients may be on either side of a five-minute rotation. */
+    internal fun rendezvous(key: ByteArray, host: String, phone: String, epoch: Long): List<String> {
+        val bucket = Math.floorDiv(epoch, RENDEZVOUS_EPOCH_SECONDS)
+        val offset = Math.floorMod(epoch, RENDEZVOUS_EPOCH_SECONDS)
+        val window = window(key, host, phone, epoch, RENDEZVOUS_EPOCH_SECONDS)
+        return buildList {
+            add(window.single { it.bucket == bucket }.channelId)
+            if (offset < 35L && bucket > 0L) add(window.single { it.bucket == bucket - 1 }.channelId)
+            if (offset >= RENDEZVOUS_EPOCH_SECONDS - 35L) add(window.single { it.bucket == bucket + 1 }.channelId)
+        }
+    }
+
     fun window(key: ByteArray, host: String, phone: String, utcEpochSeconds: Long, epochSeconds: Long): List<Channel> {
         require(key.size == 32 && host.matches(deviceIdFormat) && phone.matches(deviceIdFormat))
         require(epochSeconds in 1..9007199254740991L && utcEpochSeconds >= 0)

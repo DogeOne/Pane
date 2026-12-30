@@ -7,10 +7,11 @@ import java.net.InetAddress
 import java.net.UnknownHostException
 
 enum class TransportPathMode(val wire: String) {
-    LAN("lan"), WAN_IPV6("ipv6_direct"), WAN_IPV4("ipv4_direct"), OVERLAY("overlay_direct");
+    LAN("lan"), WAN_IPV6("ipv6_direct"), WAN_IPV4("ipv4_direct"), OVERLAY("overlay_direct"), P2P_DIRECT("p2p_direct");
 
     companion object {
-        fun fromWire(value: String?) = entries.firstOrNull { it.wire == value }
+        // A P2P route is established locally. Never trust an advertised endpoint or label for it.
+        fun fromWire(value: String?) = entries.firstOrNull { it != P2P_DIRECT && it.wire == value }
     }
 }
 
@@ -35,6 +36,9 @@ class RemoteTarget private constructor(
 
         internal fun lan(peer: Endpoint) = RemoteTarget(checkNotNull(peer.address.hostAddress),
             peer.port, TransportPathMode.LAN, peer.address)
+
+        internal fun p2p(peer: Endpoint) = RemoteTarget(checkNotNull(peer.address.hostAddress),
+            peer.port, TransportPathMode.P2P_DIRECT, peer.address)
 
         private fun classify(ip: InetAddress): TransportPathMode? {
             if (ip.isAnyLocalAddress || ip.isMulticastAddress || ip.isLoopbackAddress) return null

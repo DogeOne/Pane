@@ -7,6 +7,7 @@ import dev.pane.app.lan.Endpoint
 import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathGuard
 import dev.pane.app.netguard.VerifiedPath
+import dev.pane.app.p2p.P2pSession
 import dev.pane.app.protocol.Wire
 import dev.pane.app.security.DeviceIdentity
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLSocket
 import java.security.cert.X509Certificate
 
 internal fun IOException.isTerminalProbeFailure(): Boolean = generateSequence<Throwable>(this) { it.cause }.any {
@@ -81,12 +83,30 @@ class MediaCall(val id: String = java.util.UUID.randomUUID().toString()) {
 /** One paired trust anchor, destination and connection pool per client. Only DDNS uses network DNS. */
 internal class DirectClient(
     private val guard: DirectPathGuard, identity: DeviceIdentity, pin: String,
-    private val onEpochChanged: (Long) -> Unit = {}
+    internal val tunnel: P2pSession?, private val onEpochChanged: (Long) -> Unit
 ) : Closeable {
+    constructor(guard: DirectPathGuard, identity: DeviceIdentity, pin: String, onEpochChanged: (Long) -> Unit = {}) :
+        this(guard, identity, pin, null, onEpochChanged)
+
+    init {
+        require((guard.mode == TransportPathMode.P2P_DIRECT) == (tunnel != null))
+        if (tunnel != null) require(guard.peer == tunnel.remote)
+    }
+
+    private val epochListeners = mutableSetOf<(Long) -> Unit>()
+    @Synchronized fun observeTunnelEpoch(listener: (Long) -> Unit): Closeable {
+        checkPath()
+        epochs.values.firstOrNull()?.let(listener)
+        epochListeners.add(listener)
+        return Closeable { synchronized(this) { epochListeners.remove(listener) } }
+    }
     private val closed = AtomicBoolean()
     // Installed before the first call. Only one guarded route may proceed to TLS.
     @Volatile internal var claimDial: (() -> Boolean)? = null
     private val trust = HostTrust(pin)
+    @Volatile var verifiedHostSpki: ByteArray? = null
+        private set
+    internal var onHostVerified: ((ByteArray) -> Unit)? = null
     private val peer = guard.target
     @Volatile var activeEndpoint: Endpoint? = null
         private set
@@ -97,7 +117,7 @@ internal class DirectClient(
         private set
 
     fun requireActive() { checkPath() }
-    fun evictIdleConnections() { http.connectionPool.evictAll() }
+    fun evictIdleConnections() { if (tunnel == null) http.connectionPool.evictAll() }
     private class Exchange(val verified: VerifiedPath) {
         var connection: Connection? = null
         @Volatile var reusedConnection: Boolean = false
@@ -108,7 +128,7 @@ internal class DirectClient(
     private val base = HttpUrl.Builder().scheme("https").host(peer.host).port(peer.port).build()
 
     private fun checkPath(expected: VerifiedPath? = null): VerifiedPath {
-        if (closed.get()) throw IOException("Client closed")
+        if (closed.get() || tunnel?.isAllowed() == false) throw IOException("Client closed")
         return guard.requirePath(expected)
     }
 
@@ -117,6 +137,7 @@ internal class DirectClient(
         override fun createSocket(): Socket {
             val verified = checkPath()
             socketCreationCount.incrementAndGet()
+            if (tunnel != null) return tunnel.socket()
             val socket = object : Socket(Proxy.NO_PROXY) {
                 override fun connect(endpoint: SocketAddress, timeout: Int) {
                     checkPath(verified)
@@ -150,6 +171,12 @@ internal class DirectClient(
     }
 
     private val http = OkHttpClient.Builder()
+        .apply {
+            if (tunnel != null) {
+                connectionPool(ConnectionPool(1, 24, TimeUnit.HOURS))
+                pingInterval(20, TimeUnit.SECONDS)
+            }
+        }
         .proxy(Proxy.NO_PROXY)
         .dns { host ->
             if (host != base.host) throw UnknownHostException()
@@ -183,6 +210,18 @@ internal class DirectClient(
                 throw SSLPeerUnverifiedException("TLS 1.3, HTTP/2 and client authentication required")
             }
             val request = chain.request()
+            if (verifiedHostSpki == null) {
+                // OkHttp's platform chain cleaner may return no CA chain for a pinned,
+                // self-signed peer. Read the actual BCJSSE session authenticated above.
+                val leaf = (socket as? SSLSocket)?.session?.peerCertificates?.firstOrNull() as? X509Certificate
+                if (leaf == null || !trust.matches(leaf)) {
+                    socket.close()
+                    throw SSLPeerUnverifiedException("Missing pinned host key")
+                }
+                val spki = leaf.publicKey.encoded
+                onHostVerified?.invoke(spki)
+                verifiedHostSpki = spki
+            }
             val exchange = request.tag(Exchange::class.java) ?: throw IOException("Missing path authorization")
             val verified = checkPath(exchange.verified)
             exchange.connection = connection
@@ -214,6 +253,9 @@ internal class DirectClient(
         }.build()
 
     private val subscription = guard.onPause { cancel() }
+    init {
+        tunnel?.onLoss { if (!closed.get()) guard.pause() }
+    }
 
     private val Response.rejectedProbe get() =
         request.url.encodedPath == "/v1/diagnostics" && (code == 401 || code == 403)
@@ -228,6 +270,7 @@ internal class DirectClient(
             observedEpoch = true
             epochs[connection] = current
             onEpochChanged(current)
+            epochListeners.forEach { it(current) }
         }
     }
 
@@ -286,7 +329,7 @@ internal class DirectClient(
                 val ex = currentExchange
                 val usedPooled = ex?.reusedConnection == true ||
                     (ex?.connection == null && socketCreationCount.get() == socketsBefore && activeEndpoint != null)
-                val retryable = attempt == 0 &&
+                val retryable = tunnel == null && attempt == 0 &&
                     method == "GET" &&
                     !closed.get() &&
                     !trust.changed &&
@@ -407,6 +450,7 @@ internal class DirectClient(
     }
 
     private fun cancel() {
+        tunnel?.close()
         sockets.forEach { runCatching { it.close() } }
         http.dispatcher.cancelAll()
         http.connectionPool.evictAll()

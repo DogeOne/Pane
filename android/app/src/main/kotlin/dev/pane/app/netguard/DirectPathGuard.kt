@@ -12,6 +12,7 @@ enum class DirectPathState(val diagnostic: String) {
     VERIFIED_WAN_IPV6("Direct IPv6 verified"),
     VERIFIED_WAN_IPV4("Direct IPv4 verified"),
     VERIFIED_OVERLAY("Direct overlay verified"),
+    VERIFIED_P2P("Direct P2P verified"),
     PAUSED_NETWORK_CHANGE("Network changed. Checking the path."),
     PAUSED_INSUFFICIENT_EVIDENCE("Direct route not verified. Check the network and device address."),
     PAUSED_PROXY_OR_REDIRECT_RISK("Proxy, tunnel or redirection risk. Check network settings."),
@@ -19,7 +20,7 @@ enum class DirectPathState(val diagnostic: String) {
     OFFLINE("No active network.");
 
     val isVerified get() = this == VERIFIED_LAN || this == VERIFIED_WAN_IPV6 ||
-        this == VERIFIED_WAN_IPV4 || this == VERIFIED_OVERLAY
+        this == VERIFIED_WAN_IPV4 || this == VERIFIED_OVERLAY || this == VERIFIED_P2P
 }
 
 internal data class Prefix(val address: InetAddress, val bits: Int) {
@@ -191,6 +192,7 @@ class DirectPathGuard internal constructor(
             TransportPathMode.WAN_IPV6 -> DirectPathState.VERIFIED_WAN_IPV6
             TransportPathMode.WAN_IPV4 -> DirectPathState.VERIFIED_WAN_IPV4
             TransportPathMode.OVERLAY -> DirectPathState.VERIFIED_OVERLAY
+            TransportPathMode.P2P_DIRECT -> DirectPathState.VERIFIED_P2P
             TransportPathMode.LAN -> error("LAN requires on-link evidence")
         }
         return Decision(verified, VerifiedPath(mode, null, LanGrant.LEGACY, facts))
