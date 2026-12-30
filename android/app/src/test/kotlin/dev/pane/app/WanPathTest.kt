@@ -42,9 +42,12 @@ import org.robolectric.shadows.ShadowNetworkCapabilities
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
+import java.net.NoRouteToHostException
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.time.Duration
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -346,6 +349,110 @@ class WanPathTest {
         }
     }
 
+    @Test fun silentMdnsFallsBackToPinnedSweepBeforeWanAndPersistsDriftOnRetry() = Fixture().use {
+        with(it) {
+            launch(LocalNetworkPermissionController(37) { true })
+            timedOut = lan
+            val changed = "192.168.8.100"
+            val probes = ConcurrentLinkedQueue<String>()
+            val probing = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            var reachable = false
+            vm.subnetSweep = LanSubnetSweep(vm.permission, { listOf(testSweepLink("192.168.8.98", 28)) }) {
+                SweepTestSocket { ip ->
+                    probes.add(ip)
+                    if (!reachable || ip != changed) throw SocketTimeoutException()
+                    probing.countDown()
+                    assertTrue(release.await(3, TimeUnit.SECONDS))
+                    server.port
+                }
+            }
+            startRediscovery()
+            main.idleFor(Duration.ofMillis(499))
+            assertTrue(probes.isEmpty())
+            await { !vm.state.busy }
+            assertTrue(probes.contains(changed))
+            assertEquals(ConnectDiagnosis.LAN_NOT_FOUND_ON_SUBNET, vm.state.diagnosis)
+            assertEquals(lan, vm.lanAddress(pc.id))
+            assertNull(nsd.listener)
+
+            reachable = true
+            vm.saveRemote(pc.id, ddns)
+            vm.connect(pc, "", useSaved = true)
+            await { probing.count == 0L }
+            // Matching ID and prefix alone must not let another PC win the race.
+            announce(fresh)
+            release.countDown()
+            await { !vm.state.busy }
+            assertEquals(listOf(lan, lan, "$changed:44771"), attempts)
+            assertEquals(2, nsd.starts)
+            assertNull(nsd.listener)
+            assertTrue(vm.state.available)
+            assertEquals(ConnectDiagnosis.NONE, vm.state.diagnosis)
+            assertEquals(LAN, vm.state.pathMode)
+            assertEquals("$changed:44771", repo.hosts().single().lanHint)
+            assertEquals("$changed:44771", vm.lanAddress(pc.id))
+            assertEquals(2, server.requestCount) // diagnostics and shares, no HTTP from the sweep
+        }
+    }
+
+    @Test fun ipv4OnlyPhysicalWanAllowsIpv6DialButCaptivePortalStopsItBeforeBinding() = Fixture().use {
+        with(it) {
+            val manager = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
+            val active = checkNotNull(manager.activeNetwork)
+            val caps = ShadowNetworkCapabilities.newInstance().also {
+                shadowOf(it).addTransportType(TRANSPORT_CELLULAR)
+                shadowOf(it).addCapability(NET_CAPABILITY_INTERNET)
+                shadowOf(it).addCapability(NET_CAPABILITY_NOT_VPN)
+            }
+            shadowOf(manager).setNetworkCapabilities(active, caps)
+            network = networkAvailability(app)
+            assertTrue(network.wan)
+            assertFalse(network.hasGlobalIpv6)
+            val states = mutableListOf<DirectPathState>()
+            var binds = 0
+            remoteMonitor = { target, callback ->
+                AndroidPathMonitor(app, target, denied, callback, bindSocket = { _, _ ->
+                    binds++
+                    throw NoRouteToHostException("IPv4 only")
+                }).also { states += it.guard.state }
+            }
+            RemoteEndpointStore(prefs).learn(pc.id, RemoteAccessInfo(enabled = true, endpoints = listOf(
+                AdvertisedRemoteEndpoint("2408::2", "ipv6_direct", 44771, "IPv6"))))
+            launch(denied)
+            connect()
+            assertEquals(VERIFIED_WAN_IPV6, states.single())
+            assertEquals(1, binds)
+            assertEquals(ConnectDiagnosis.PHONE_NO_IPV6, vm.state.diagnosis)
+
+            shadowOf(caps).addCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+            network = networkAvailability(app)
+            assertFalse(network.wan)
+            connect()
+            assertEquals(PAUSED_PROXY_OR_REDIRECT_RISK, states.last())
+            assertEquals(1, binds)
+            assertEquals(ConnectDiagnosis.NONE, vm.state.diagnosis)
+        }
+    }
+
+    @Test fun ipv6OnlyWanFailureDependsOnPhysicalPhoneConnectivity() = Fixture().use {
+        with(it) {
+            cellular()
+            launch()
+            remoteMonitor = { _, _ -> throw SocketTimeoutException() }
+            vm.saveRemote(pc.id, "[2408::2]:44771")
+            connect()
+            assertEquals(ConnectDiagnosis.PHONE_NO_IPV6, vm.state.diagnosis)
+            network = network.copy(hasGlobalIpv6 = true)
+            connect()
+            assertEquals(ConnectDiagnosis.WAN_INBOUND_BLOCKED_OR_OFFLINE, vm.state.diagnosis)
+            RemoteEndpointStore(prefs).learn(pc.id, RemoteAccessInfo(enabled = true, natType = "symmetric"))
+            connect()
+            assertTrue(vm.state.symmetricNatHint)
+            assertEquals(ConnectDiagnosis.SYMMETRIC_NAT, vm.state.diagnosis)
+        }
+    }
+
     @Test fun staleLanRetriesOnlyFreshMatchingHintsWithPinnedMutualTlsAndRemembersTheNewAddress() = Fixture().use {
         with(it) {
             launch(LocalNetworkPermissionController(37) { true })
@@ -432,6 +539,7 @@ class WanPathTest {
             await { !vm.state.busy }
             assertEquals(listOf(lan, fresh), attempts)
             assertEquals(R.string.host_key_changed, vm.state.message?.id)
+            assertEquals(ConnectDiagnosis.NONE, vm.state.diagnosis)
             assertEquals(0, server.requestCount)
             assertEquals(lan, vm.lanAddress(pc.id))
             assertEquals(lan, repo.hosts().single().lanHint)
@@ -446,7 +554,7 @@ class WanPathTest {
             timedOut = lan
             mode = "ipv4_direct"
             startRediscovery()
-            main.idleFor(Duration.ofMillis(2499))
+            main.idleFor(Duration.ofMillis(3499))
             assertNotNull(nsd.listener)
             assertEquals(listOf(lan, lan), attempts)
             main.idleFor(Duration.ofMillis(1))

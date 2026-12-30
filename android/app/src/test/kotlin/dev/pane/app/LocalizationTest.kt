@@ -47,7 +47,8 @@ class LocalizationTest {
             R.string.endpoint_failed -> context.getString(id, "192.168.1.4:51113")
             R.string.remote_ready, R.string.paths_attempted -> context.getString(id, "IPv6")
             R.string.batch_result -> UiMessage(id, batch = BatchResult(1, 2, 0)).resolve(context)
-            R.string.selected_count, R.string.upload_review, R.string.remote_monitor -> context.getString(id, 1)
+            R.string.selected_count, R.string.upload_review, R.string.remote_monitor,
+            R.string.diagnostics_stun -> context.getString(id, 1)
             R.string.remote_preset -> context.getString(id, 720, 30)
             R.string.nat_signal_status -> context.getString(id, "IPv6", "OK")
             R.string.update_available, R.string.update_version -> context.getString(id, "v1.2.0")

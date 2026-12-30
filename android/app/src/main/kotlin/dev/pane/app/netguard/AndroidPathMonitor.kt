@@ -13,7 +13,6 @@ import dev.pane.app.lan.LocalNetworkPermissionController
 import dev.pane.app.lan.RemoteTarget
 import dev.pane.app.lan.TransportPathMode
 import java.io.Closeable
-import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.Socket
@@ -194,16 +193,6 @@ class AndroidPathMonitor internal constructor(
         guard.reevaluate(report) { if (lan) collect() else collectRemote() }
     }
 
-    private fun Network.hasGlobalIpv6(): Boolean {
-        val props = manager.getLinkProperties(this) ?: return false
-        return props.linkAddresses.any { linkAddr ->
-            val addr = linkAddr.address
-            addr is Inet6Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress &&
-                !addr.isAnyLocalAddress && !addr.isMulticastAddress &&
-                (addr.address[0].toInt() and 0xff) in 0x20..0x3f
-        }
-    }
-
     private fun remoteEvidence(
         network: Network,
         caps: NetworkCapabilities,
@@ -250,7 +239,7 @@ class AndroidPathMonitor internal constructor(
         // Rank all eligible physical links together so IPv4-only default Wi-Fi does not shadow
         // a validated global-IPv6 cellular link, while preserving a still-suitable active binding.
         val chosen = eligible.maxWithOrNull(compareBy<Pair<Network, NetworkCapabilities>>(
-            { (net, _) -> if (wantIpv6 && net.hasGlobalIpv6()) 1 else 0 },
+            { (net, _) -> if (wantIpv6 && manager.hasGlobalIpv6(net)) 1 else 0 },
             { (_, caps) -> if (caps.hasCapability(NET_CAPABILITY_VALIDATED)) 1 else 0 },
             { (net, _) -> if (currentHandle != null && net.networkHandle == currentHandle) 1 else 0 },
             { (net, _) -> if (active != null && net == active) 1 else 0 },

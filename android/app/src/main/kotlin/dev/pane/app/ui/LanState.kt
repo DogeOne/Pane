@@ -5,9 +5,12 @@ import com.google.gson.JsonObject
 import dev.pane.app.R
 import dev.pane.app.api.*
 import dev.pane.app.data.FavoriteEntity
+import dev.pane.app.lan.RemoteTarget
 import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.netguard.DirectPathState
+import dev.pane.app.netguard.NetworkAvailability
 import dev.pane.app.protocol.*
+import java.net.Inet6Address
 import java.time.Instant
 
 private const val PAIR_URI = "pane://pair?invite="
@@ -55,6 +58,41 @@ internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int
 
 internal data class Computer(val id: String, val name: String, val revoked: Boolean)
 
+internal enum class ConnectDiagnosis(@param:StringRes @get:StringRes val hint: Int?) {
+    NONE(null),
+    LAN_NOT_FOUND_ON_SUBNET(R.string.diagnosis_lan_missing),
+    PHONE_NO_IPV6(R.string.diagnosis_no_ipv6),
+    WAN_INBOUND_BLOCKED_OR_OFFLINE(R.string.diagnosis_wan_unreachable),
+    SYMMETRIC_NAT(R.string.symmetric_nat_hint),
+    SIGNAL_UNREACHABLE(R.string.diagnosis_signal_unreachable),
+    SIGNAL_NO_ANNOUNCEMENT(R.string.diagnosis_no_announcement)
+}
+
+/** Accumulate evidence only for this connection attempt. Concurrent relay polls can only add evidence. */
+internal class ConnectEvidence {
+    var lanSweepExhausted = false
+    val remoteAttempts = mutableListOf<RemoteTarget>()
+    @Volatile var signalQueried = false
+    @Volatile var signalResponded = false
+    var announcementReceived = false
+
+    fun diagnose(network: NetworkAvailability, symmetric: Boolean, unreachable: Boolean): ConnectDiagnosis {
+        val direct = remoteAttempts.filter { it.mode != TransportPathMode.OVERLAY }
+        return when {
+            unreachable && network.wan && direct.isNotEmpty() && !network.hasGlobalIpv6 &&
+                direct.all { it.address is Inet6Address } -> ConnectDiagnosis.PHONE_NO_IPV6
+            symmetric && unreachable && direct.isNotEmpty() -> ConnectDiagnosis.SYMMETRIC_NAT
+            signalQueried && !signalResponded -> ConnectDiagnosis.SIGNAL_UNREACHABLE
+            signalResponded && !announcementReceived -> ConnectDiagnosis.SIGNAL_NO_ANNOUNCEMENT
+            unreachable && network.wan && direct.isNotEmpty() -> ConnectDiagnosis.WAN_INBOUND_BLOCKED_OR_OFFLINE
+            lanSweepExhausted && network.lan && remoteAttempts.none {
+                if (it.mode == TransportPathMode.OVERLAY) network.overlay else network.wan
+            } -> ConnectDiagnosis.LAN_NOT_FOUND_ON_SUBNET
+            else -> ConnectDiagnosis.NONE
+        }
+    }
+}
+
 internal enum class HostTab(@param:StringRes @get:StringRes val label: Int) {
     SHARES(R.string.shares), FAVORITES(R.string.favorites), TRASH(R.string.trash)
 }
@@ -79,6 +117,7 @@ internal data class LanState(
     val failedEndpoint: String? = null,
     val failedHost: String? = null,
     val symmetricNatHint: Boolean = false,
+    val diagnosis: ConnectDiagnosis = ConnectDiagnosis.NONE,
     val tried: List<TransportPathMode> = emptyList(),
     val handoffHost: String? = null,
     val handoffRemoteOnly: Boolean = false,
