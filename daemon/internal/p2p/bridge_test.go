@@ -26,6 +26,16 @@ func check(t *testing.T, err error) {
 }
 
 func TestNoTURN(t *testing.T) {
+	if servers, err := iceServers(nil); err != nil || len(servers) != 0 {
+		t.Fatal("host-only gathering has an ICE server", servers, err)
+	}
+	servers := []string{"example.org:3478", "stun:one.example.org:3478", "stun:[2001:db8::2]:3478", "stun:192.0.2.1:3478"}
+	if got, err := iceServers(servers); err != nil || len(got) != 4 {
+		t.Fatal(got, err)
+	}
+	if _, err := iceServers(append(servers, "stun:five.example.org:3478")); !errors.Is(err, signaling.ErrCandidate) {
+		t.Fatal("accepted too many ICE servers", err)
+	}
 	for _, bad := range []string{"turn:example.org:443", "turns:example.org:443", "TURN:host:1", "stun:turn:123", "stuns:host:1", "stun:example.org:3478?transport=tcp"} {
 		if _, err := iceServers([]string{bad}); err == nil {
 			t.Fatal(bad)
@@ -47,11 +57,12 @@ func TestNoTURN(t *testing.T) {
 	}
 }
 
-func TestBridgeLoopback(t *testing.T) {
+func loopbackBridges(t *testing.T, dial func(context.Context, Config) (*Bridge, error)) (*Bridge, *Bridge) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	srv := httptest.NewServer(signalrelay.New(signalrelay.Config{}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	open := func(id string) *store.Store {
 		db, err := store.Open(filepath.Join(t.TempDir(), "pair.db"), id)
 		check(t, err)
@@ -73,9 +84,12 @@ func TestBridgeLoopback(t *testing.T) {
 		return Config{DB: local, Peer: peer.LocalID(), Channel: channel, Mailbox: m, LoopbackOnly: true}
 	}
 	pc, mobile := config(host, phone), config(phone, host)
-	initiator, err := Dial(ctx, mobile)
+	initiator, err := dial(ctx, mobile)
 	check(t, err)
-	defer initiator.Close()
+	t.Cleanup(initiator.Close)
+	if conn, ok := initiator.Tunnel(); ok || conn != nil || initiator.allowed() {
+		t.Fatal("access granted before authenticated answer")
+	}
 	var cursor uint64
 	poll := func() [][]byte {
 		raw, next, err := pc.Mailbox.Poll(ctx, pc.Channel, cursor, 2)
@@ -89,7 +103,7 @@ func TestBridgeLoopback(t *testing.T) {
 	}
 	responder, err := Accept(ctx, pc, offers[0])
 	check(t, err)
-	defer responder.Close()
+	t.Cleanup(responder.Close)
 	kinds := map[string]int{}
 	for kinds["candidate"] < 2 {
 		for _, raw := range poll() {
@@ -126,6 +140,15 @@ func TestBridgeLoopback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return initiator, responder
+}
+
+func TestBridgeLoopback(t *testing.T) {
+	initiator, responder := loopbackBridges(t, Dial)
+	ctx := initiator.Context()
+	if initiator.IsTunnel() || responder.IsTunnel() {
+		t.Fatal("scheduler was exposed as a stream")
+	}
 	msg := scheduler.Message{Version: 1, RequestID: "r", MessageID: "m", Lane: scheduler.Control, Payload: []byte(`{"kind":"ping","nonce":"n","sentAt":"2026-12-27T00:00:00Z"}`)}
 	check(t, initiator.Send(msg))
 	got, err := responder.Receive(ctx)
@@ -136,7 +159,7 @@ func TestBridgeLoopback(t *testing.T) {
 	if got.MessageID != msg.MessageID || !bytes.Equal(got.Payload, msg.Payload) {
 		t.Fatal(got)
 	}
-	check(t, host.RevokeDevice("phone"))
+	check(t, responder.cfg.DB.RevokeDevice("phone"))
 	select {
 	case <-responder.Done():
 	case <-time.After(3 * time.Second):
@@ -145,7 +168,7 @@ func TestBridgeLoopback(t *testing.T) {
 	if responder.pc.ConnectionState() != webrtc.PeerConnectionStateClosed || responder.Send(msg) == nil {
 		t.Fatal("sent after revoke")
 	}
-	cancel()
+	initiator.Cancel()
 	select {
 	case <-initiator.Done():
 	case <-time.After(3 * time.Second):

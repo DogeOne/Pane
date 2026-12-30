@@ -1,5 +1,5 @@
-// Package p2p carries Pane's authenticated scheduler frames over a single
-// reliable, ordered DataChannel. The mailbox carries only signed signaling.
+// Package p2p carries scheduler frames or an mTLS stream over a single
+// authenticated, ordered DataChannel. The mailbox carries only signed signaling.
 package p2p
 
 import (
@@ -18,6 +18,13 @@ import (
 	"pane/daemon/internal/signaling"
 	"pane/daemon/internal/store"
 	"pane/daemon/internal/stun"
+)
+
+const (
+	schedulerLabel = "pane"
+	tunnelLabel    = "pane-h2"
+	lowWater       = 64 << 10
+	highWater      = 256 << 10
 )
 
 type Config struct {
@@ -59,6 +66,7 @@ type Bridge struct {
 	dc                        atomic.Pointer[webrtc.DataChannel]
 	open                      sync.Once
 	queue                     *scheduler.Scheduler
+	tunnel                    *TunnelConn
 	pair                      route
 	// The current and previous A1 readers can overlap during a handshake.
 	handleMu sync.Mutex
@@ -174,6 +182,11 @@ func (b *Bridge) run(release func()) {
 		return
 	case <-b.ready:
 	}
+	if b.tunnel != nil {
+		// The stream writer owns the low-water notification in this mode.
+		<-b.ctx.Done()
+		return
+	}
 	dc := b.dc.Load()
 	for {
 		select {
@@ -202,19 +215,29 @@ func notify(ch chan struct{}) {
 }
 
 func (b *Bridge) attach(dc *webrtc.DataChannel) {
-	if dc.Label() != "pane" || !dc.Ordered() || dc.MaxRetransmits() != nil || dc.MaxPacketLifeTime() != nil || !b.dc.CompareAndSwap(nil, dc) {
+	if (dc.Label() != schedulerLabel && dc.Label() != tunnelLabel) || !dc.Ordered() ||
+		dc.MaxRetransmits() != nil || dc.MaxPacketLifeTime() != nil || !b.dc.CompareAndSwap(nil, dc) {
 		b.cancel()
 		return
 	}
-	dc.SetBufferedAmountLowThreshold(64 << 10)
+	dc.SetBufferedAmountLowThreshold(lowWater)
 	dc.OnBufferedAmountLow(func() { notify(b.send) })
 	dc.OnClose(b.cancel)
 	dc.OnError(func(error) { b.cancel() })
 	dc.OnOpen(b.authenticate)
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {
-		b.authenticate()
-		if m.IsString || !b.allowed() {
+		if m.IsString {
 			b.cancel()
+			return
+		}
+		// Pion can deliver the first message before the OnOpen goroutine runs.
+		b.authenticate()
+		if !b.allowed() {
+			b.cancel()
+			return
+		}
+		if b.tunnel != nil {
+			b.tunnel.receive(m.Data)
 			return
 		}
 		if err := b.queue.Receive(m.Data); err != nil {
@@ -229,6 +252,7 @@ func (b *Bridge) attach(dc *webrtc.DataChannel) {
 
 type route struct {
 	local, remote netip.AddrPort
+	adapter       netip.Addr
 	types         netguard.SelectedPair
 }
 
@@ -244,7 +268,17 @@ func selected(pair *webrtc.ICECandidatePair) (route, error) {
 	if err != nil || e != nil || !types.Direct() || l.Port == 0 || r.Port == 0 {
 		return route{}, signaling.ErrCandidate
 	}
-	return route{netip.AddrPortFrom(local.Unmap(), l.Port), netip.AddrPortFrom(remote.Unmap(), r.Port), types}, nil
+	// A reflexive address describes the mapping. Inspect the physical
+	// adapter from the same selected-pair snapshot as the mapped tuple.
+	adapter := local
+	if types.LocalType == "srflx" || types.LocalType == "prflx" {
+		adapter, err = netip.ParseAddr(l.RelatedAddress)
+		if err != nil {
+			return route{}, signaling.ErrCandidate
+		}
+	}
+	return route{local: netip.AddrPortFrom(local.Unmap(), l.Port), remote: netip.AddrPortFrom(remote.Unmap(), r.Port),
+		adapter: adapter.Unmap(), types: types}, nil
 }
 
 func (b *Bridge) current() (route, error) {
@@ -268,33 +302,24 @@ func (b *Bridge) authenticate() {
 			b.cancel()
 			return
 		}
-		local := pair.local.Addr()
-		if pair.types.LocalType == "srflx" {
-			actual, err := dtls.ICETransport().GetSelectedCandidatePair()
-			if err != nil || actual == nil || actual.Local == nil {
-				b.cancel()
-				return
-			}
-			local, err = netip.ParseAddr(actual.Local.RelatedAddress)
+		if !b.guard.AdmitICE(b.ctx, pair.adapter, pair.remote.Addr(), pair.types, b.cfg.AllowOverlay, b.cfg.LoopbackOnly) {
+			b.cancel()
+			return
+		}
+		size := min(b.pc.SCTP().GetCapabilities().MaxMessageSize, scheduler.MaxFrame)
+		if size == 0 {
+			size = scheduler.MaxFrame
+		}
+		if b.dc.Load().Label() == tunnelLabel {
+			b.tunnel = newTunnelConn(b, int(size))
+		} else {
+			b.queue, err = scheduler.New(scheduler.Config{MaxMessageSize: int(size), ControlSlots: 32, PlaybackSlots: 16, TransferSlots: 8, Low: lowWater, High: highWater})
 			if err != nil {
 				b.cancel()
 				return
 			}
 		}
-		if !b.guard.AdmitICE(b.ctx, local, pair.remote.Addr(), pair.types, b.cfg.AllowOverlay, b.cfg.LoopbackOnly) {
-			b.cancel()
-			return
-		}
-		size := int(b.pc.SCTP().GetCapabilities().MaxMessageSize)
-		if size == 0 {
-			size = scheduler.MaxFrame
-		}
-		queue, err := scheduler.New(scheduler.Config{MaxMessageSize: min(size, scheduler.MaxFrame), ControlSlots: 32, PlaybackSlots: 16, TransferSlots: 8, Low: 64 << 10, High: 256 << 10})
-		if err != nil {
-			b.cancel()
-			return
-		}
-		b.pair, b.queue = pair, queue
+		b.pair = pair
 		close(b.ready)
 	})
 }
@@ -320,7 +345,7 @@ func (b *Bridge) Done() <-chan struct{}    { return b.done }
 func (b *Bridge) Close()                   { b.cancel(); <-b.done }
 
 func (b *Bridge) Send(m scheduler.Message) error {
-	if !b.allowed() {
+	if !b.allowed() || b.queue == nil {
 		return signaling.ErrSession
 	}
 	if err := b.queue.Send(m); err != nil {
@@ -339,7 +364,7 @@ func (b *Bridge) Receive(ctx context.Context) (scheduler.Message, error) {
 	case <-b.ready:
 	}
 	for {
-		if !b.allowed() {
+		if !b.allowed() || b.queue == nil {
 			return scheduler.Message{}, signaling.ErrSession
 		}
 		if msg, ok := b.queue.Pop(); ok {

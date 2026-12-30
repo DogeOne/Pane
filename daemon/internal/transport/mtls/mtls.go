@@ -81,7 +81,7 @@ type Server struct {
 	http *http.Server
 }
 
-// Each TLS configuration closes over exactly one raw TCP connection. Track
+// Each TLS configuration closes over exactly one raw connection. Track
 // the socket during verification, including idle connections with no streams.
 type listener struct {
 	net.Listener

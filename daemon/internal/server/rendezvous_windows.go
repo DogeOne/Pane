@@ -500,7 +500,9 @@ func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan 
 					continue
 				}
 				if bridge != nil {
-					bridge.Close()
+					// Invalidate the previous permit synchronously. Its serveBridge
+					// owns Close and is joined by tasks without delaying new ICE.
+					bridge.Cancel()
 				}
 				bridge, offerChannel = b, channel
 				tasks.Go(func() { w.server.serveBridge(b, id) })

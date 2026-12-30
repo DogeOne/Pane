@@ -239,16 +239,18 @@ func TestProbeWANGatesAndCancellation(t *testing.T) {
 	req[0], req[3] = 1, 12
 	_, err = conn.WriteToUDP(append(req[:], 0, 1, 0, 8, 0, 1, 0x30, 0x39, 100, 64, 0, 1), from)
 	must(t, err)
-	if st = <-result; st.SignalHealth != "ok" || st.SignalConnected || !st.P2PReady || st.ObservedPublicIPv4 != "" {
+	if st = <-result; st.SignalHealth != "ok" || st.SignalConnected || st.NATType != "unknown" || st.P2PReady != st.HasGlobalIPv6 || st.ObservedPublicIPv4 != "" {
 		t.Fatal("health, readiness or overlay policy", st)
 	}
-	host.wanMu.Lock()
-	host.observations.natType = "symmetric"
-	host.wanMu.Unlock()
-	st, err = a.WANStatus(ctx)
-	must(t, err)
-	if st.P2PReady || st.SignalHealth != "ok" {
-		t.Fatal("symmetric NAT was reported ready", st)
+	for nat, ready := range map[string]bool{"symmetric": false, "cone": true, "ipv6_direct": true} {
+		host.wanMu.Lock()
+		host.observations.natType = nat
+		host.wanMu.Unlock()
+		st, err = a.WANStatus(ctx)
+		must(t, err)
+		if st.P2PReady != ready || st.SignalHealth != "ok" {
+			t.Fatal("unexpected readiness for", nat, st)
+		}
 	}
 	// Disabling must cancel a running exchange and invalidate the snapshot.
 	go func() {

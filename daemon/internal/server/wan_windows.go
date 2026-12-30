@@ -87,7 +87,8 @@ func (s *Server) wanStatus(w store.WANSettings) admin.WANStatus {
 		Settings: w, Port: r.Port, Endpoints: r.Endpoints, Firewall: netguard.CheckFirewallPort(r.Port),
 		NATType: r.NATType, SignalConnected: r.SignalConnected, SignalHealth: health,
 		LANAddresses: lan, HasGlobalIPv6: v6, ObservedPublicIPv4: obs.publicIPv4, LastProbeUTC: obs.lastProbeUTC,
-		P2PReady: w.Enabled && w.SignalURL != "" && health == "ok" && r.NATType != stun.Symmetric,
+		P2PReady: w.Enabled && w.SignalURL != "" && health == "ok" && r.NATType != stun.Symmetric &&
+			(v6 || r.NATType == stun.IPv6Direct || r.NATType == stun.Cone),
 	}
 }
 

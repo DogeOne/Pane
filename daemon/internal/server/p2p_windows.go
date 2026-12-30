@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -15,9 +16,72 @@ import (
 	"pane/daemon/internal/scheduler"
 )
 
-// Only authenticated scheduler requests enter the same allowlisted dispatcher as
-// mTLS. No paths, arbitrary HTTP headers, admin calls or pairing operations
-// come from the channel.
+// An unbuffered handoff leaves no stale connections queued on reconnect.
+// Only the business mTLS server accepts from this listener.
+type p2pListener struct {
+	in     chan *p2p.TunnelConn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newP2PListener() *p2pListener {
+	return &p2pListener{in: make(chan *p2p.TunnelConn), closed: make(chan struct{})}
+}
+
+func (l *p2pListener) Addr() net.Addr { return &net.UDPAddr{} }
+
+func (l *p2pListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *p2pListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.closed:
+		return nil, net.ErrClosed
+	case c := <-l.in:
+		return c, nil
+	}
+}
+
+func (l *p2pListener) Enqueue(c *p2p.TunnelConn) error {
+	select {
+	case <-l.closed:
+		return net.ErrClosed
+	case <-c.Context().Done():
+		return net.ErrClosed
+	case l.in <- c:
+		return nil
+	}
+}
+
+// Register even an idle or handshaking tunnel under the same lock as WAN
+// updates. Never hold that lock while waiting for Accept or bridge teardown.
+func (s *Server) serveTunnel(c *p2p.TunnelConn) {
+	path := c.Connection()
+	s.wanMu.Lock()
+	if !s.allowTunnel(path) || !c.Allowed() {
+		s.wanMu.Unlock()
+		return
+	}
+	permit, revoke := context.WithCancel(c.Context())
+	client := &wanClient{path: path, permit: permit, revoke: revoke}
+	s.wanClients[c] = client
+	s.wanMu.Unlock()
+	defer func() {
+		revoke()
+		s.wanMu.Lock()
+		delete(s.wanClients, c)
+		s.last.CompareAndSwap(&client.path, nil)
+		s.wanMu.Unlock()
+	}()
+	if s.p2pListener.Enqueue(c) == nil {
+		<-permit.Done()
+	}
+}
+
+// A tunnel must pass business mTLS. Legacy scheduler frames continue
+// through their restricted dispatcher below.
 func (s *Server) serveBridge(b *p2p.Bridge, device string) {
 	defer b.Close()
 	ctx := b.Context()
@@ -29,6 +93,12 @@ func (s *Server) serveBridge(b *p2p.Bridge, device string) {
 	policy := s.registry.PolicyFor(device)
 	detach := context.AfterFunc(policy, b.Cancel)
 	defer detach()
+	if tunnel, ok := b.Tunnel(); ok {
+		if policy.Err() == nil && device == tunnel.PeerID() {
+			s.serveTunnel(tunnel)
+		}
+		return
+	}
 	var pending sync.WaitGroup
 	defer pending.Wait()
 	defer b.Cancel()
