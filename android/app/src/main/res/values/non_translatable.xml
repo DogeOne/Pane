@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Pane</string>
+    <string name="business_example" translatable="false">192.168.1.10:44771</string>
+    <string name="pairing_example" translatable="false">192.168.1.10:44772</string>
+    <string name="quality_full_hd" translatable="false">1080p</string>
+    <string name="quality_hd" translatable="false">720p</string>
+    <string name="quality_sd" translatable="false">480p</string>
+</resources>

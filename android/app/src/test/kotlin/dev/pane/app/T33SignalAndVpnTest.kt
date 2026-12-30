@@ -25,6 +25,7 @@ import dev.pane.app.data.RemoteEndpointStore
 import dev.pane.app.lan.LocalNetworkPermissionController
 import dev.pane.app.lan.RemoteTarget
 import dev.pane.app.lan.TransportPathMode
+import dev.pane.app.lan.hardwareLans
 import dev.pane.app.netguard.*
 import dev.pane.app.netguard.DirectPathState.*
 import dev.pane.app.protocol.*
@@ -35,6 +36,7 @@ import dev.pane.app.transport.RelayThrottled
 import dev.pane.app.transport.SignalBoxBatch
 import dev.pane.app.transport.SignalReceipt
 import dev.pane.app.ui.Computer
+import dev.pane.app.ui.ConnectDiagnosis
 import dev.pane.app.ui.LanViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -116,6 +118,9 @@ class T33SignalAndVpnTest {
         )
         shadowCm.addNetwork(vpnNet, vpnInfo)
         shadowCm.setNetworkCapabilities(vpnNet, vpnCaps)
+        shadowCm.setLinkProperties(vpnNet, LinkProperties().apply {
+            setLinkAddresses(listOf(linkAddress("2408::1", 64), linkAddress("10.4.0.1", 24)))
+        })
         shadowCm.addNetwork(cellNet, cellInfo)
         shadowCm.setNetworkCapabilities(cellNet, cellCaps)
         shadowCm.setLinkProperties(cellNet, cellLinks)
@@ -125,7 +130,10 @@ class T33SignalAndVpnTest {
         val avail = networkAvailability(app)
         assertTrue("Physical 5G under VPN must report wan=true", avail.wan)
         assertTrue("Active VPN must report overlay=true", avail.overlay)
+        assertTrue(avail.overlayActive)
+        assertTrue(avail.hasGlobalIpv6)
         assertFalse(avail.lan)
+        assertTrue(hardwareLans(app).isEmpty())
 
         for ((authority, expectedState) in listOf(
             "[2408:8207::1]:44771" to VERIFIED_WAN_IPV6,
@@ -151,6 +159,7 @@ class T33SignalAndVpnTest {
 
                 // Captive portal on physical cellular STILL fails closed with PAUSED_PROXY_OR_REDIRECT_RISK.
                 shadowOf(cellCaps).addCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+                assertFalse(networkAvailability(app).hasGlobalIpv6)
                 callbacks.first().onCapabilitiesChanged(cellNet, cellCaps)
                 assertEquals(PAUSED_PROXY_OR_REDIRECT_RISK, monitor.guard.state)
                 assertThrows(IOException::class.java) { monitor.guard.requirePath() }
@@ -169,6 +178,42 @@ class T33SignalAndVpnTest {
             assertEquals(VERIFIED_OVERLAY, monitor.guard.state)
             assertNull(monitor.guard.requirePath().bindNetwork)
         }
+        shadowCm.setLinkProperties(cellNet, LinkProperties().apply {
+            setLinkAddresses(listOf("fe80::1", "fd00::1", "fd7a:115c:a1e0::2", "::1").map { linkAddress(it, 64) })
+        })
+        assertFalse(networkAvailability(app).hasGlobalIpv6)
+    }
+
+    @Test fun sweepLinkWatchesTheChosenHardwareOnlyAndStopsOnAddressChangeOrLoss() {
+        val cm = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
+        val manager = shadowOf(cm)
+        manager.clearAllNetworks()
+        val wifi = ShadowNetwork.newInstance(221)
+        manager.addNetwork(wifi, ShadowNetworkInfo.newInstance(
+            NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_WIFI, 0, true, NetworkInfo.State.CONNECTED))
+        val caps = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_WIFI)
+            shadowOf(it).addCapability(NET_CAPABILITY_NOT_VPN)
+        }
+        manager.setNetworkCapabilities(wifi, caps)
+        val properties = LinkProperties().apply { setLinkAddresses(listOf(linkAddress("192.168.7.45", 22))) }
+        manager.setLinkProperties(wifi, properties)
+        val link = hardwareLans(app).single()
+        assertEquals(listOf(Prefix(InetAddress.getByName("192.168.7.45"), 22)), link.prefixes)
+        var stops = 0
+        link.watchLoss { stops++ }.use {
+            val callback = manager.networkCallbacks.single()
+            callback.onLost(ShadowNetwork.newInstance(321))
+            callback.onLinkPropertiesChanged(wifi, properties)
+            assertEquals(0, stops)
+            callback.onLinkPropertiesChanged(wifi, LinkProperties())
+            callback.onLost(wifi)
+            shadowOf(caps).addCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+            callback.onCapabilitiesChanged(wifi, caps)
+            assertEquals(3, stops)
+            assertTrue(hardwareLans(app).isEmpty())
+        }
+        assertTrue(manager.networkCallbacks.isEmpty())
     }
 
     @Test fun wanIpv6PrefersPhysicalNetworkWithGlobalIpv6OverIpv4OnlyWifi() {
@@ -513,6 +558,33 @@ class T33SignalAndVpnTest {
             server.close()
             relay.close()
             db.close()
+        }
+    }
+
+    @Test fun relayFailureIsDistinctFromAnEmptySuccessfulPoll() = SignalFixture().use { fx ->
+        with(fx) {
+            launch()
+            vm.saveSignalUrl(pc.id, origin)
+            vm.signalClientFactory = { throw IOException("No network") }
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertEquals(ConnectDiagnosis.SIGNAL_UNREACHABLE, vm.state.diagnosis)
+            vm.signalClientFactory = { SignalMailboxClient(it) }
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse.Builder().code(503).build()
+            }
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertEquals(ConnectDiagnosis.SIGNAL_UNREACHABLE, vm.state.diagnosis)
+            relay.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = if (request.method == "POST")
+                    MockResponse.Builder().code(201).body("""{"seq":1,"expiresAtUtc":"${fixedNow.plusSeconds(60)}"}""").build()
+                else MockResponse.Builder().body("""{"messages":[]}""").build()
+            }
+            vm.connect(pc, "")
+            await { !vm.state.busy }
+            assertEquals(ConnectDiagnosis.SIGNAL_NO_ANNOUNCEMENT, vm.state.diagnosis)
+            assertTrue(attempts.isEmpty())
         }
     }
 

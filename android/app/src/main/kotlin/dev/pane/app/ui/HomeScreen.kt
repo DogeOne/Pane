@@ -118,7 +118,9 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
         Text(stringResource(R.string.your_computers), style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp))
         if (state.failedHost != null || state.handoffHost != null || state.message != null) {
-            RecoveryCard(vm, activity, retry = ::connect, remote = { editing = it },
+            RecoveryCard(vm, activity, retry = { pc ->
+                vm.connect(pc, "", useSaved = broad && vm.lanAddress(pc.id) != null)
+            }, remote = { editing = it },
                 discover = {
                     expanded = true
                     reveal = true
@@ -288,8 +290,8 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                 }.distinct()
                 Text(stringResource(R.string.paths_attempted, paths.joinToString(" → ")), style = MaterialTheme.typography.bodySmall)
             }
-            if (state.symmetricNatHint) {
-                Text(stringResource(R.string.symmetric_nat_hint), style = MaterialTheme.typography.bodySmall,
+            state.diagnosis.hint?.let { hint ->
+                Text(stringResource(hint), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (pc != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -429,17 +431,6 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
     val valid = value.isEmpty() || (parsed != null && (parsed.mode != TransportPathMode.LAN || (mesh && privateAddress)))
     val trimmedSignal = signalUrl.trim()
     val signalValid = remember(trimmedSignal) { isValidSignalUrl(trimmedSignal) }
-    val natRes = when (addresses.natType) {
-        "ipv6_direct" -> R.string.nat_ipv6_direct
-        "cone" -> R.string.nat_cone
-        "symmetric" -> R.string.nat_symmetric
-        else -> R.string.nat_unknown
-    }
-    val signalStatusRes = when {
-        addresses.effectiveSignalUrl.isEmpty() -> R.string.signal_not_configured
-        addresses.signalConnected -> R.string.signal_connected
-        else -> R.string.signal_configured
-    }
     AlertDialog(onDismissRequest = dismiss,
         title = { Text(stringResource(R.string.remote_address)) },
         text = {
@@ -468,11 +459,8 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
                     },
                     modifier = Modifier.fillMaxWidth())
                 HorizontalDivider()
-                Text(
-                    stringResource(R.string.nat_signal_status, stringResource(natRes), stringResource(signalStatusRes)),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                NetworkDiagnostics(vm, addresses)
+                HorizontalDivider()
                 Text(stringResource(R.string.remote_synced), style = MaterialTheme.typography.titleSmall)
                 if (addresses.synced.isEmpty()) Text(stringResource(R.string.remote_sync_hint))
                 addresses.synced.forEach { item ->
@@ -496,4 +484,51 @@ private val cardBorder = BorderStroke(1.dp, Color(0xffdce8e3))
             }
         },
         dismissButton = { TextButton(dismiss) { Text(stringResource(R.string.cancel)) } })
+}
+
+@Composable private fun NetworkDiagnostics(vm: LanViewModel, addresses: RemoteAddresses) {
+    val network by remember(vm) { vm.observeNetworks() }.collectAsState(initial = null)
+    val nat = when (addresses.natType) {
+        "ipv6_direct" -> R.string.nat_ipv6_direct
+        "cone" -> R.string.nat_cone
+        "symmetric" -> R.string.nat_symmetric
+        else -> R.string.nat_unknown
+    }
+    val source = when {
+        addresses.manualSignalUrl.isNotEmpty() -> R.string.signal_manual
+        addresses.syncedSignalUrl.isNotEmpty() -> R.string.signal_synced
+        else -> R.string.signal_not_configured
+    }
+    Text(stringResource(R.string.network_diagnostics), style = MaterialTheme.typography.titleSmall)
+    network?.let { phone ->
+        Text(stringResource(R.string.diagnostics_phone), style = MaterialTheme.typography.labelMedium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val labels = listOf(
+                if (phone.lan) R.string.diagnostics_lan else R.string.diagnostics_no_lan,
+                when {
+                    phone.hasGlobalIpv6 -> R.string.diagnostics_ipv6
+                    phone.wan -> R.string.diagnostics_ipv4
+                    else -> R.string.diagnostics_no_wan
+                },
+                if (phone.overlayActive) R.string.diagnostics_overlay else R.string.diagnostics_no_overlay
+            )
+            labels.forEach { label ->
+                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Text(stringResource(label), Modifier.padding(8.dp, 4.dp), style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+    Text(stringResource(R.string.diagnostics_pc), style = MaterialTheme.typography.labelMedium)
+    Text(stringResource(R.string.nat_signal_status, stringResource(nat), stringResource(source)),
+        style = MaterialTheme.typography.bodySmall)
+    if (addresses.effectiveSignalUrl.isNotEmpty()) {
+        Text(stringResource(if (addresses.signalConnected) R.string.signal_connected else R.string.signal_configured),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    Text(stringResource(R.string.diagnostics_stun, addresses.stunServers.size), style = MaterialTheme.typography.bodySmall)
+    if (addresses.stunServers.isNotEmpty()) {
+        Text(addresses.stunServers.joinToString("\n"), fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }

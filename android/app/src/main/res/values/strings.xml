@@ -1,12 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name" translatable="false">Pane</string>
-    <string name="business_example" translatable="false">192.168.1.10:44771</string>
-    <string name="pairing_example" translatable="false">192.168.1.10:44772</string>
-    <string name="quality_full_hd" translatable="false">1080p</string>
-    <string name="quality_hd" translatable="false">720p</string>
-    <string name="quality_sd" translatable="false">480p</string>
-
     <string name="unlock">Unlock Pane</string>
     <string name="lock_prompt">Verify your identity to access your computers.</string>
     <string name="storage_locked">Secure storage unavailable. Unlock your device and try again.</string>
@@ -356,7 +349,25 @@
     <string name="signal_configured">Signal configured</string>
     <string name="signal_not_configured">Not configured</string>
     <string name="nat_signal_status">NAT: %1$s · Signaling: %2$s</string>
-    <string name="symmetric_nat_hint">Symmetric NAT or carrier inbound block detected; Tailscale/WireGuard overlay is recommended.</string>
+    <string name="symmetric_nat_hint">Symmetric NAT can block direct connections. Try direct IPv6 or connect both devices through Tailscale/WireGuard.</string>
+    <string name="diagnosis_lan_missing">Pane couldn’t find this PC on the local subnet. Wake the PC, open Pane and check that both devices use the same Wi-Fi with client isolation off.</string>
+    <string name="diagnosis_no_ipv6">This PC only has IPv6 addresses for direct access. Your phone has no public IPv6 address. Try 5G or 4G with IPv6, or set up IPv4, DDNS, an overlay or signaling.</string>
+    <string name="diagnosis_wan_unreachable">The PC may be offline, its address may have changed, or the router or carrier may block incoming connections. Check the PC, set up signaling for address updates or try Tailscale or ZeroTier.</string>
+    <string name="diagnosis_signal_unreachable">Couldn’t reach the signaling service. Check the URL, internet connection and server status.</string>
+    <string name="diagnosis_no_announcement">The signaling service responded but has no fresh address from this PC. Check that the PC is online, remote access is on and both devices use the same signaling URL.</string>
+    <string name="network_diagnostics">Network diagnostics</string>
+    <string name="diagnostics_phone">Phone network</string>
+    <string name="diagnostics_lan">Wi-Fi / LAN available</string>
+    <string name="diagnostics_no_lan">No Wi-Fi / LAN</string>
+    <string name="diagnostics_ipv6">IPv6 ready</string>
+    <string name="diagnostics_ipv4">IPv4 only</string>
+    <string name="diagnostics_no_wan">No WAN</string>
+    <string name="diagnostics_overlay">VPN / overlay active</string>
+    <string name="diagnostics_no_overlay">VPN / overlay inactive</string>
+    <string name="diagnostics_pc">PC at last sync</string>
+    <string name="signal_manual">Set manually</string>
+    <string name="signal_synced">Synced</string>
+    <string name="diagnostics_stun">STUN servers (%1$d)</string>
     <string name="remote_native">Pane Native Remote Desktop</string>
     <string name="remote_enabled">Enabled and ready</string>
     <string name="remote_disabled">Disabled on PC — enable in Pane Desktop</string>

@@ -25,6 +25,7 @@ import dev.pane.app.netguard.MonitoredPath
 import dev.pane.app.netguard.NetworkAvailability
 import dev.pane.app.netguard.awaitNetwork
 import dev.pane.app.netguard.networkAvailability
+import dev.pane.app.netguard.networkChanges
 import dev.pane.app.netguard.selectPhysicalWanNetwork
 import dev.pane.app.player.*
 import dev.pane.app.protocol.Channels
@@ -78,6 +79,8 @@ internal class LanViewModel @JvmOverloads constructor(
         { peer, report -> AndroidPathMonitor(app, peer, permission, report) }
 ) : AndroidViewModel(app), ServiceConnection {
     internal var clockMs: () -> Long = SystemClock::elapsedRealtime
+    internal var subnetSweep = LanSubnetSweep(permission, { hardwareLans(app) })
+    fun observeNetworks() = networkChanges(app, networks)
     private val relayCursors = RelayCursors()
     internal var signalClientFactory: (String) -> SignalMailboxClient = { origin -> defaultSignalClient(app, origin) }
     internal var epochClock: () -> Instant = Instant::now
@@ -736,16 +739,43 @@ internal class LanViewModel @JvmOverloads constructor(
     private fun DiscoveryHint.matches(id: String) =
         this.id == id && saved[id]?.fingerprint?.startsWith(fingerprintPrefix) == true
 
-    private suspend fun rediscover(id: String, previous: Endpoint): Endpoint? {
-        // grant() without a peer excludes a picker-only grant. Recheck after the asynchronous scan.
-        if (permission.grant() == null || !networks().lan) return null
+    private suspend fun rediscover(
+        repository: PaneRepository, id: String, generation: PaneRepository.PairingGeneration, previous: Endpoint
+    ): SweepResult {
+        // No peer argument: a picker-only grant never authorizes LAN-wide discovery.
+        fun allowed() = foreground && permission.grant() != null && networks().lan &&
+            repository.isGenerationLive(id, generation)
+        if (!allowed()) return SweepResult()
         note(UiMessage(R.string.locating_computer))
-        val hint = withTimeoutOrNull(2500L) {
-            discovery.find { it.matches(id) && it.business != previous }
+        val found = coroutineScope {
+            val result = CompletableDeferred<SweepResult>()
+            val candidates = SweepQueue()
+            val mdns = launch {
+                val hint = withTimeoutOrNull(3500L) {
+                    discovery.find { it.matches(id) && it.business != previous }
+                }
+                // Early mDNS and addresses outside the sweep use the ordinary guarded mTLS path.
+                // A hint inside an active sweep must pass the same verification as its neighbors.
+                if (hint != null && !candidates.prioritize(hint.business)) result.complete(SweepResult(hint.business))
+            }
+            launch {
+                delay(500)
+                val sweep = if (!allowed()) null else withContext(Dispatchers.IO) {
+                    // The paired host ID selects the exact pin and phone identity. Reuse the revocable
+                    // lease without decrypting the signaling secret or sending an application request.
+                    repository.openSignalLease(id) { result.complete(SweepResult()) }?.use { lease ->
+                        if (lease.generation !== generation || !lease.isAlive()) return@use null
+                        subnetSweep.find(previous, lease.phone, lease.hostPin, candidates)
+                    }
+                }
+                if (sweep?.endpoint == null) mdns.join()
+                result.complete(sweep ?: SweepResult())
+            }
+            try { result.await() } finally { coroutineContext.cancelChildren() }
         }
         currentCoroutineContext().ensureActive()
         note(null)
-        return hint?.business?.takeIf { permission.grant() != null && networks().lan }
+        return if (allowed()) found else SweepResult()
     }
 
     private suspend fun pairingStillActive(repository: PaneRepository, id: String): Boolean {
@@ -885,7 +915,8 @@ internal class LanViewModel @JvmOverloads constructor(
         expected: PaneRepository.PairingGeneration,
         remoteInfo: RemoteAddresses,
         network: NetworkAvailability,
-        alreadyTriedKeys: Set<Pair<String, Int>>
+        alreadyTriedKeys: Set<Pair<String, Int>>,
+        evidence: ConnectEvidence
     ): RendezvousDiscoveryResult? {
         val signalUrl = remoteInfo.effectiveSignalUrl
         if (signalUrl.isEmpty() || (!network.wan && !network.overlay)) return null
@@ -896,13 +927,14 @@ internal class LanViewModel @JvmOverloads constructor(
                 try {
                     if (lease.generation !== expected) return@withContext null
                     withTimeoutOrNull(5_500L) {
-                        lookup(lease, signalUrl, network, alreadyTriedKeys)
+                        lookup(lease, signalUrl, network, alreadyTriedKeys, evidence)
                     }
                 } finally {
                     lease.close()
                 }
             } ?: return null
             if (!repository.isGenerationLive(hostId, result.generation)) return null
+            evidence.announcementReceived = true
             addresses = addresses + (hostId to remoteStore.read(hostId))
             return result.copy(targets = result.targets.filter { remoteStore.permits(hostId, it) })
         } finally {
@@ -916,7 +948,8 @@ internal class LanViewModel @JvmOverloads constructor(
         lease: PaneRepository.SignalLease,
         signalUrl: String,
         network: NetworkAvailability,
-        alreadyTriedKeys: Set<Pair<String, Int>>
+        alreadyTriedKeys: Set<Pair<String, Int>>,
+        evidence: ConnectEvidence
     ): RendezvousDiscoveryResult? {
         val hostId = lease.hostId
         val deadlineMs = clockMs() + 5_200L
@@ -977,13 +1010,18 @@ internal class LanViewModel @JvmOverloads constructor(
             }
         }
 
-        val client = signalClientFactory(signalUrl)
+        val client = try { signalClientFactory(signalUrl) } catch (_: IOException) {
+            evidence.signalQueried = true
+            return null
+        }
         suspend fun poll(channel: String, wait: Int = 0): List<SignalBoxEnvelope> {
             repeat(2) { attempt ->
                 val cursor = cursors.begin(channel, clockMs()) ?: return emptyList()
                 val batch = call(channel) {
+                    evidence.signalQueried = true
                     client.pollBoxes(channel, cursor.after, if (attempt == 0) wait else 0, it, cursor.boot)
                 } ?: return emptyList()
+                evidence.signalResponded = true
                 if (cursors.received(channel, cursor, batch)) return batch.envelopes
             }
             return emptyList()
@@ -1034,6 +1072,7 @@ internal class LanViewModel @JvmOverloads constructor(
             var attempted = manual.trim()
             val tried = mutableListOf<TransportPathMode>()
             val attemptedKeys = mutableSetOf<Pair<String, Int>>()
+            val evidence = ConnectEvidence()
             var rendezvousTried = false
             var symmetricNatDetected = false
             try {
@@ -1057,7 +1096,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 val plan = ArrayDeque(interleaveRoutes(initial))
                 if (plan.isEmpty() && initialRemote.effectiveSignalUrl.isNotEmpty() && (netSnapshot.wan || netSnapshot.overlay)) {
                     rendezvousTried = true
-                    discoverViaSignal(repository, computer.id, generation, initialRemote, netSnapshot, attemptedKeys)?.let { res ->
+                    discoverViaSignal(repository, computer.id, generation, initialRemote, netSnapshot, attemptedKeys, evidence)?.let { res ->
                         if (res.natType == "symmetric") symmetricNatDetected = true
                         plan.addAll(interleaveRoutes(res.targets))
                     }
@@ -1067,6 +1106,7 @@ internal class LanViewModel @JvmOverloads constructor(
                     disconnect(Connection.OFFLINE, UiMessage(R.string.path_unavailable), preserveResume = inPlace)
                     state = state.copy(
                         screen = if (inPlace == null) Screen.COMPUTERS else Screen.SHARES,
+                        diagnosis = evidence.diagnose(netSnapshot, symmetricNatDetected, unreachable = false),
                         failedHost = computer.id
                     )
                     return@run
@@ -1086,7 +1126,10 @@ internal class LanViewModel @JvmOverloads constructor(
                     try {
                         connectTargets(repository, computer.id, generation, plan) { candidate ->
                             attempted = candidate.authority()
-                            if (attemptedKeys.add(candidate.canonicalKey())) tried += candidate.mode
+                            if (attemptedKeys.add(candidate.canonicalKey())) {
+                                tried += candidate.mode
+                                if (candidate.mode != TransportPathMode.LAN) evidence.remoteAttempts += candidate
+                            }
                         }
                         if (inPlace != null) {
                             restoreLocation(repository, inPlace)
@@ -1105,15 +1148,19 @@ internal class LanViewModel @JvmOverloads constructor(
                         if (!pairingStillActive(repository, computer.id)) return@run
                         if (tried.size == 1 && target.mode == TransportPathMode.LAN &&
                             manual.isBlank() && target.endpoint() == remembered) {
-                            rediscover(computer.id, target.endpoint())?.let { plan.addFirst(RemoteTarget.lan(it)) }
+                            val found = rediscover(repository, computer.id, generation, target.endpoint())
                             if (!pairingStillActive(repository, computer.id)) return@run
+                            if (permission.grant() != null && networks().lan && repository.isGenerationLive(computer.id, generation)) {
+                                evidence.lanSweepExhausted = found.exhausted
+                                found.endpoint?.let { plan.addFirst(RemoteTarget.lan(it)) }
+                            }
                         }
                         if (plan.isEmpty() && !rendezvousTried) {
                             rendezvousTried = true
                             val currentNet = networks()
                             val remoteInfo = remoteStore.read(computer.id)
                             if (remoteInfo.effectiveSignalUrl.isNotEmpty() && (currentNet.wan || currentNet.overlay)) {
-                                discoverViaSignal(repository, computer.id, generation, remoteInfo, currentNet, attemptedKeys)?.let { res ->
+                                discoverViaSignal(repository, computer.id, generation, remoteInfo, currentNet, attemptedKeys, evidence)?.let { res ->
                                     if (res.natType == "symmetric") symmetricNatDetected = true
                                     plan.addAll(interleaveRoutes(res.targets))
                                 }
@@ -1125,6 +1172,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
+                val reachabilityFailure = api == null && e is IOException && e.canFallBack()
                 when {
                     e is IllegalArgumentException -> disconnect(Connection.OFFLINE, UiMessage(R.string.invalid_endpoint))
                     else -> handleFailure(e)
@@ -1144,6 +1192,8 @@ internal class LanViewModel @JvmOverloads constructor(
                     failedEndpoint = attempted.takeIf { it.isNotBlank() },
                     failedHost = computer.id,
                     symmetricNatHint = showSymmetricHint,
+                    diagnosis = if (reachabilityFailure && !terminal)
+                        evidence.diagnose(networks(), showSymmetricHint, unreachable) else ConnectDiagnosis.NONE,
                     tried = tried,
                     handoffHost = if (keepResume?.remoteOnly == true) keepResume.hostId else state.handoffHost,
                     handoffRemoteOnly = if (keepResume?.remoteOnly == true) true else state.handoffRemoteOnly
