@@ -474,7 +474,7 @@ func TestLegacyReadmeRollback(t *testing.T) {
 	check(t, os.WriteFile(legacy, []byte("original"), 0600))
 	check(t, os.WriteFile(filepath.Join(stage, "README_EN.md"), []byte("new"), 0600))
 	failure := errors.New("registration failed")
-	err := replaceFiles(dir, stage, []string{"README_EN.md"}, true, nil, func() error {
+	err := replaceFiles(dir, stage, []string{"README_EN.md"}, true, false, nil, func() error {
 		absent(t, legacy)
 		return failure
 	})
@@ -699,7 +699,7 @@ func TestFFmpegUpgradeAndRollback(t *testing.T) {
 	check(t, installFixture(t, s, o, payload(t, "upgrade")))
 	expect(t, user, "user")
 	absent(t, filepath.Join(o.dir, ffprobeExe))
-	if err := installFixture(t, s, o, full); !errors.Is(err, errDir) || !strings.Contains(err.Error(), "conflict") {
+	if err := installFixture(t, s, o, full); !errors.Is(err, errBundleConflict) || !errors.Is(err, errDir) {
 		t.Fatalf("expected user tool conflict, got %v", err)
 	}
 	expect(t, user, "user")
@@ -866,7 +866,7 @@ func TestRenameBackupAndRollback(t *testing.T) {
 		backup := filepath.Join(stage, "Pane.exe.old")
 		var lock *os.File
 		failure := errors.New("registry unavailable")
-		err := replaceFiles(dir, stage, []string{"Pane.exe"}, true, nil, func() error {
+		err := replaceFiles(dir, stage, []string{"Pane.exe"}, true, false, nil, func() error {
 			sameFile(t, backup, ext)
 			expect(t, path, "new")
 			if locked {
@@ -1388,4 +1388,48 @@ func TestReleaseInstall(t *testing.T) {
 		t.Fatalf("installed Pane.exe: %v %s", err, out)
 	}
 	t.Logf("installed %s", out)
+}
+
+func TestReplaceFFmpegUpgradeReplacesHardLinksSafely(t *testing.T) {
+	s, o, _, _ := fixture(t)
+	o.desktop, o.menu = false, false
+	check(t, installFixture(t, s, o, payload(t, "slim")))
+	external := t.TempDir()
+	writeTools(t, external)
+	bin := filepath.Join(o.dir, "ffmpeg", "bin")
+	check(t, os.MkdirAll(bin, 0700))
+	for _, name := range []string{"ffmpeg.exe", "ffprobe.exe"} {
+		check(t, os.Link(filepath.Join(external, name), filepath.Join(bin, name)))
+	}
+	full := slices.Concat(payloadNames, ffmpegNames)
+	err := installFixture(t, s, o, payload(t, "v2", full...))
+	if !errors.Is(err, errBundleConflict) || !errors.Is(err, errDir) {
+		t.Fatalf("expected bundle conflict, got %v", err)
+	}
+	if strings.Contains(err.Error(), "outside Windows") {
+		t.Fatalf("misleading folder prefix in bundle conflict message: %v", err)
+	}
+	expect(t, filepath.Join(o.dir, "Pane.exe"), "slim")
+	o.replaceFFmpeg = true
+	check(t, installFixture(t, s, o, payload(t, "v2", full...)))
+	expect(t, filepath.Join(o.dir, "Pane.exe"), "v2")
+	expect(t, filepath.Join(bin, "ffmpeg.exe"), "v2")
+	expect(t, filepath.Join(bin, "ffprobe.exe"), "v2")
+	// External original hard-link target must remain completely untouched.
+	expect(t, filepath.Join(external, "ffmpeg.exe"), "local")
+	expect(t, filepath.Join(external, "ffprobe.exe"), "local")
+	m := readManifest(o.dir)
+	if m == nil {
+		t.Fatal("missing manifest after replaceFFmpeg upgrade")
+	}
+	for _, name := range ffmpegNames {
+		if _, managed := m[name]; !managed {
+			t.Fatalf("expected bundled FFmpeg %s in manifest after overwrite", name)
+		}
+	}
+	// Subsequent Full upgrade should now succeed automatically without conflict.
+	o.replaceFFmpeg = false
+	check(t, installFixture(t, s, o, payload(t, "v3", full...)))
+	expect(t, filepath.Join(o.dir, "Pane.exe"), "v3")
+	expect(t, filepath.Join(bin, "ffmpeg.exe"), "v3")
 }

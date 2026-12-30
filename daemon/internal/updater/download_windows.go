@@ -10,13 +10,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
 const (
-	latest      = "/repos/DogeOne/Pane/releases/latest"
-	maxManifest = 256 << 10
-	maxSetup    = 512 << 20
+	latest            = "/repos/DogeOne/Pane/releases/latest"
+	webLatest         = "/DogeOne/Pane/releases/latest"
+	webTagPrefix      = "/DogeOne/Pane/releases/tag/"
+	webDownloadPrefix = "/DogeOne/Pane/releases/download/"
+	maxManifest       = 256 << 10
+	maxSetup          = 512 << 20
 )
 
 var (
@@ -25,11 +29,30 @@ var (
 	errLaunch    = errors.New("setup could not be started")
 )
 
+type httpStatusError struct{ code int }
+
+func (e httpStatusError) Error() string { return "http status " + strconv.Itoa(e.code) }
+func (httpStatusError) Unwrap() error   { return errDownload }
+
 func (c config) apiURL() string {
 	if c.base != "" {
 		return c.base + latest
 	}
 	return "https://api.github.com" + latest
+}
+
+func (c config) webLatestURL() string {
+	if c.base != "" {
+		return c.base + webLatest
+	}
+	return "https://github.com" + webLatest
+}
+
+func (c config) webDownloadURL(tag, name string) string {
+	if c.base != "" {
+		return c.base + webDownloadPrefix + tag + "/" + name
+	}
+	return "https://github.com" + webDownloadPrefix + tag + "/" + name
 }
 
 func (c config) allowed(u *url.URL, api bool) bool {
@@ -88,10 +111,88 @@ func (c config) get(ctx context.Context, raw string, api bool, limit int64) (*ht
 		return nil, errDownload
 	}
 	if res.StatusCode != http.StatusOK || res.ContentLength > limit {
+		code := res.StatusCode
 		res.Body.Close()
+		if code != http.StatusOK {
+			return nil, httpStatusError{code}
+		}
 		return nil, errDownload
 	}
 	return res, nil
+}
+
+// GitHub's unauthenticated REST API shares a 60 req/hr quota across proxy exit
+// IPs, while the public web redirect has no API quota. Capture only the single
+// tag redirect on github.com without downloading HTML.
+func (c config) latestTagViaWeb(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.webLatestURL(), nil)
+	if err != nil || !c.allowed(req.URL, false) {
+		return "", errIntegrity
+	}
+	req.Header.Set("User-Agent", "Pane-Updater")
+	req.Header.Set("Accept-Encoding", "identity")
+	client := *c.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := client.Do(req)
+	if err != nil {
+		return "", errDownload
+	}
+	defer res.Body.Close()
+	if res.StatusCode < 300 || res.StatusCode >= 400 {
+		return "", httpStatusError{res.StatusCode}
+	}
+	loc, err := req.URL.Parse(res.Header.Get("Location"))
+	if err != nil || !c.allowed(loc, false) || loc.Host != req.URL.Host || loc.RawQuery != "" || loc.Fragment != "" {
+		return "", errIntegrity
+	}
+	if !strings.HasPrefix(loc.Path, webTagPrefix) {
+		return "", errIntegrity
+	}
+	tag := strings.TrimPrefix(loc.Path, webTagPrefix)
+	if tag == "" || strings.ContainsAny(tag, "/\\ \t\r\n") {
+		return "", errIntegrity
+	}
+	return tag, nil
+}
+
+// manifestSizes reads both the verified checksum entries and optional
+// "# <name> <bytes> bytes" comments emitted by scripts/build-release.ps1.
+func manifestAssets(data []byte) (map[string]int64, error) {
+	sizes := make(map[string]int64)
+	pending := make(map[string]int64)
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "# ") {
+			parts := strings.Fields(strings.TrimPrefix(line, "# "))
+			if len(parts) == 3 && parts[2] == "bytes" {
+				if n, err := strconv.ParseInt(parts[1], 10, 64); err == nil && n > 0 && n <= maxSetup {
+					pending[parts[0]] = n
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		sum, file, ok := strings.Cut(line, "  ")
+		if !ok || file == "" || len(sum) != 64 || strings.ToLower(sum) != sum {
+			return nil, errIntegrity
+		}
+		if _, err := hex.DecodeString(sum); err != nil {
+			return nil, errIntegrity
+		}
+		if _, dup := sizes[file]; dup {
+			return nil, errIntegrity
+		}
+		sizes[file] = pending[file]
+	}
+	if len(sizes) == 0 {
+		return nil, errIntegrity
+	}
+	return sizes, nil
 }
 
 func (c config) fetch(ctx context.Context, raw string, api bool, limit int64) ([]byte, error) {

@@ -85,8 +85,23 @@ func (m installManifest) stageFile(stage, name string, src io.ReadCloser) (int64
 	return n, nil
 }
 
+var errBundleConflict = errors.New("FFmpeg conflict")
+
+type bundleConflictError struct{ name string }
+
+func (e bundleConflictError) Error() string {
+	return localized(
+		fmt.Sprintf("Existing user-managed FFmpeg file found (%s). Move it before upgrading with Full setup, or use the Slim installer.", e.name),
+		fmt.Sprintf("检测到已有非安装程序托管的 FFmpeg 文件（%s），请先移走已有文件后再用完整版升级，或改用精简版安装程序。", e.name),
+	)
+}
+
+func (bundleConflictError) Is(target error) bool {
+	return target == errBundleConflict || target == errDir
+}
+
 func bundleConflict(name string) error {
-	return fmt.Errorf("%w: FFmpeg conflict at %s. Move the existing file before upgrading. / FFmpeg 文件冲突，请先移走已有文件再升级。", errDir, name)
+	return bundleConflictError{name: name}
 }
 
 // Deny writers and renames until the verified handle is closed. Uninstall

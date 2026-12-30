@@ -225,7 +225,14 @@ func (c config) check(ctx context.Context, current string) (plan, string, string
 	var r release
 	var p plan
 	raw, err := c.fetch(ctx, c.apiURL(), true, 2<<20)
-	if err != nil || json.Unmarshal(raw, &r) != nil {
+	if err != nil {
+		var status httpStatusError
+		if errors.As(err, &status) && (status.code == http.StatusForbidden || status.code == http.StatusTooManyRequests) {
+			return c.checkViaWeb(ctx, current)
+		}
+		return p, "", "", errIntegrity
+	}
+	if json.Unmarshal(raw, &r) != nil {
 		return p, "", "", errIntegrity
 	}
 	if r.Draft || r.Prerelease || strings.Contains(r.Tag, "-") {
@@ -234,7 +241,48 @@ func (c config) check(ctx context.Context, current string) (plan, string, string
 	if ok, err := newer(r.Tag, current); !ok {
 		return p, "", "", err
 	}
-	p.version = strings.TrimPrefix(r.Tag, "v")
+	assets := make(map[string]asset)
+	for _, a := range r.Assets {
+		if _, exists := assets[a.Name]; exists {
+			return p, "", "", errIntegrity
+		}
+		assets[a.Name] = a
+	}
+	return c.selectPlan(r.Tag, assets, r.Body)
+}
+
+func (c config) checkViaWeb(ctx context.Context, current string) (plan, string, string, error) {
+	var p plan
+	tag, err := c.latestTagViaWeb(ctx)
+	if err != nil {
+		return p, "", "", err
+	}
+	if strings.Contains(tag, "-") {
+		return p, "", "", nil
+	}
+	if ok, err := newer(tag, current); !ok {
+		return p, "", "", err
+	}
+	sumsURL := c.webDownloadURL(tag, "SHA256SUMS.txt")
+	raw, err := c.fetch(ctx, sumsURL, false, maxManifest)
+	if err != nil {
+		return p, "", "", err
+	}
+	entries, err := manifestAssets(raw)
+	if err != nil {
+		return p, "", "", err
+	}
+	assets := make(map[string]asset, len(entries)+1)
+	assets["SHA256SUMS.txt"] = asset{Name: "SHA256SUMS.txt", URL: sumsURL, Size: int64(len(raw))}
+	for name, size := range entries {
+		assets[name] = asset{Name: name, URL: c.webDownloadURL(tag, name), Size: size}
+	}
+	return c.selectPlan(tag, assets, "")
+}
+
+func (c config) selectPlan(tag string, assets map[string]asset, body string) (plan, string, string, error) {
+	var p plan
+	p.version = strings.TrimPrefix(tag, "v")
 	exe := c.executable()
 	if !filepath.IsAbs(exe) {
 		return p, "", "", errIntegrity
@@ -244,13 +292,6 @@ func (c config) check(ctx context.Context, current string) (plan, string, string
 		p.installDir = dir
 	}
 	stem := fmt.Sprintf("Pane-Setup-v%s-windows-amd64", p.version)
-	assets := make(map[string]asset)
-	for _, a := range r.Assets {
-		if _, exists := assets[a.Name]; exists {
-			return p, "", "", errIntegrity
-		}
-		assets[a.Name] = a
-	}
 	variant := "Slim"
 	p.setup = assets[stem+".exe"]
 	if full, ok := assets[stem+"-full.exe"]; ok && !hasTools(dir, c.path()) {
@@ -262,11 +303,11 @@ func (c config) check(ctx context.Context, current string) (plan, string, string
 		return p, "", "", errIntegrity
 	}
 	for _, a := range []asset{p.setup, p.manifest} {
-		if !c.validAsset(a, r.Tag) {
+		if !c.validAsset(a, tag) {
 			return p, "", "", errIntegrity
 		}
 	}
-	summary := []rune(strings.TrimSpace(r.Body))
+	summary := []rune(strings.TrimSpace(body))
 	if len(summary) > 1200 {
 		summary = append(summary[:1200], '…')
 	}

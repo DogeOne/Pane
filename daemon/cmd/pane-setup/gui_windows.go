@@ -245,7 +245,7 @@ func (d *dialog) layout(dpi uintptr, position uintptr) {
 	d.font, d.heading, d.logo = body, title, logo
 }
 
-func (d *dialog) start() {
+func (d *dialog) start(replaceFFmpeg bool) {
 	checked := func(id int) bool {
 		v, _, _ := send.Call(d.handle(id), 0xf0, 0, 0)
 		return v == 1
@@ -256,6 +256,7 @@ func (d *dialog) start() {
 		d.o.dir = d.folder()
 		d.o.desktop, d.o.menu, d.o.launch = checked(idDesktop), checked(idMenu), checked(idLaunch)
 		d.o.installFFmpeg = d.showFFmpeg && d.wingetEnabled && checked(idFFmpeg)
+		d.o.replaceFFmpeg = replaceFFmpeg
 	}
 	d.busy = true
 	for _, c := range d.controls {
@@ -278,6 +279,16 @@ func (d *dialog) finish() {
 	d.cancel()
 	d.cancel = nil
 	if err != nil {
+		if !d.o.uninstall && !d.o.replaceFFmpeg && errors.Is(err, errBundleConflict) {
+			choice, _ := windows.MessageBox(windows.HWND(d.hwnd), wide(localized(
+				"Your install folder already contains a user-managed FFmpeg copy.\n\nOverwrite it with the bundled FFmpeg and continue upgrading Pane? (Hard links are replaced safely without modifying external copies.)",
+				"安装目录中已存在非安装程序托管的 FFmpeg 文件。\n\n是否用完整版内置的 FFmpeg 覆盖升级并交由 Pane 管理？（硬链接不会影响原位置文件）",
+			)), wide("Pane"), windows.MB_YESNO|windows.MB_ICONWARNING)
+			if choice == 6 { // IDYES
+				d.start(true)
+				return
+			}
+		}
 		d.busy = false
 		d.closing = false
 		for _, c := range d.controls {
@@ -286,7 +297,9 @@ func (d *dialog) finish() {
 			}
 		}
 		setText.Call(d.handle(idStatus), uintptr(unsafe.Pointer(wide(localized("Could not finish. Please try again.", "操作失败，请重试。")))))
-		alert(d.hwnd, localized("Setup failed. ", "操作失败。")+err.Error(), windows.MB_ICONERROR)
+		if !errors.Is(err, errBundleConflict) || d.o.replaceFFmpeg {
+			alert(d.hwnd, localized("Setup failed. ", "操作失败。")+err.Error(), windows.MB_ICONERROR)
+		}
 		return
 	}
 	if !d.closing {
@@ -333,7 +346,7 @@ func (d *dialog) dispatch(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 		case idCancel:
 			d.done = true
 		case idApply:
-			d.start()
+			d.start(false)
 		case idBrowse:
 			path, err := browse(hwnd)
 			if err != nil {

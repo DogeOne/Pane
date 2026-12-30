@@ -19,6 +19,9 @@ import java.util.concurrent.TimeUnit
 private const val MAX_APK = 128L shl 20
 private const val MAX_SUMS = 256L shl 10
 private val latest = "https://api.github.com/repos/DogeOne/Pane/releases/latest".toHttpUrl()
+private val webLatest = "https://github.com/DogeOne/Pane/releases/latest".toHttpUrl()
+private const val WEB_TAG_PREFIX = "/DogeOne/Pane/releases/tag/"
+private const val WEB_DOWNLOAD_PREFIX = "/DogeOne/Pane/releases/download/"
 private val origins = setOf("api.github.com", "github.com", "objects.githubusercontent.com",
     "release-assets.githubusercontent.com")
 
@@ -38,11 +41,36 @@ internal fun newerStable(tag: String, installed: String): Boolean {
 }
 
 internal class InvalidUpdate : IOException()
+private class HttpStatusException(val code: Int) : IOException("HTTP $code")
 
 internal fun expectedDigest(manifest: String, filename: String): String {
     val line = Regex("""([0-9a-f]{64}) [ *]""" + Regex.escape(filename))
     return manifest.lineSequence().mapNotNull { line.matchEntire(it)?.groupValues?.get(1) }
         .singleOrNull() ?: throw InvalidUpdate()
+}
+
+private val manifestEntry = Regex("""([0-9a-f]{64}) [ *]([^\s/\\]+)""")
+private val manifestSize = Regex("""# ([^\s/\\]+) ([1-9]\d*) bytes""")
+
+private fun manifestEntries(manifest: String): Map<String, Long?> {
+    val sizes = mutableMapOf<String, Long>()
+    val entries = linkedMapOf<String, Long?>()
+    for (raw in manifest.lineSequence()) {
+        val line = raw.removeSuffix("\r")
+        if (line.isBlank()) continue
+        if (line.startsWith("#")) {
+            manifestSize.matchEntire(line)?.let { m ->
+                m.groupValues[2].toLongOrNull()?.takeIf { it in 1..MAX_APK }?.let { sizes[m.groupValues[1]] = it }
+            }
+            continue
+        }
+        val m = manifestEntry.matchEntire(line) ?: throw InvalidUpdate()
+        val file = m.groupValues[2]
+        if (file in entries) throw InvalidUpdate()
+        entries[file] = sizes[file]
+    }
+    if (entries.isEmpty()) throw InvalidUpdate()
+    return entries
 }
 
 private val signedApk = Regex("""pane-[a-zA-Z0-9.+_-]+-release\.apk""")
@@ -75,7 +103,7 @@ internal class AppUpdater(
                 if (response.isRedirect) {
                     next = checked(response.header("Location")?.let(next::resolve) ?: throw InvalidUpdate())
                 } else {
-                    if (response.code != 200) throw IOException("HTTP " + response.code)
+                    if (response.code != 200) throw HttpStatusException(response.code)
                     if (response.body.contentLength() > limit) throw InvalidUpdate()
                     return@withCall consume(response.body)
                 }
@@ -90,8 +118,65 @@ internal class AppUpdater(
         source.readUtf8()
     }
 
+    private suspend fun latestTagViaWeb(): String = withCall { token ->
+        val url = if (endpoint.host == "127.0.0.1") endpoint.resolve("/DogeOne/Pane/releases/latest")!! else webLatest
+        val call = http.newCall(Request.Builder().url(checked(url)).header("User-Agent", "Pane-Android").build())
+        call.timeout().timeout(20L, TimeUnit.SECONDS)
+        token.attach(call, replace = false)
+        call.execute().use { response ->
+            if (!response.isRedirect) throw HttpStatusException(response.code)
+            val loc = checked(response.header("Location")?.let(url::resolve) ?: throw InvalidUpdate())
+            if (loc.host != url.host || loc.query != null || loc.fragment != null) throw InvalidUpdate()
+            val path = loc.encodedPath
+            if (!path.startsWith(WEB_TAG_PREFIX)) throw InvalidUpdate()
+            val tag = path.removePrefix(WEB_TAG_PREFIX)
+            if (tag.isEmpty() || '/' in tag || '\\' in tag || tag.any(Char::isWhitespace)) throw InvalidUpdate()
+            tag
+        }
+    }
+
+    private suspend fun headSize(url: HttpUrl): Long = withCall { token ->
+        var next = checked(url)
+        repeat(6) { hop ->
+            val call = http.newCall(Request.Builder().url(next).head().header("User-Agent", "Pane-Android").build())
+            call.timeout().timeout(20L, TimeUnit.SECONDS)
+            token.attach(call, replace = hop != 0)
+            call.execute().use { response ->
+                if (response.isRedirect) {
+                    next = checked(response.header("Location")?.let(next::resolve) ?: throw InvalidUpdate())
+                } else {
+                    if (response.code != 200) throw HttpStatusException(response.code)
+                    return@withCall response.header("Content-Length")?.toLongOrNull()
+                        ?.takeIf { it in 1..MAX_APK } ?: throw InvalidUpdate()
+                }
+            }
+        }
+        throw InvalidUpdate()
+    }
+
+    private suspend fun checkViaWeb(installed: String): Release? {
+        val tag = latestTagViaWeb()
+        if (!newerStable(tag, installed)) return null
+        val base = if (endpoint.host == "127.0.0.1") endpoint else webLatest
+        val sumsUrl = checked(base.resolve("$WEB_DOWNLOAD_PREFIX$tag/SHA256SUMS.txt")!!)
+        val entries = manifestEntries(text(sumsUrl, MAX_SUMS))
+        val exact = "pane-v" + tag.removePrefix("v") + "-release.apk"
+        val apks = entries.keys.filter { it.isReleaseApk() }
+        val filename = apks.singleOrNull { it == exact } ?: apks.singleOrNull() ?: throw InvalidUpdate()
+        val apkUrl = checked(base.resolve("$WEB_DOWNLOAD_PREFIX$tag/$filename")!!)
+        val size = entries[filename] ?: headSize(apkUrl)
+        if (size !in 1..MAX_APK) throw InvalidUpdate()
+        return Release("v" + tag.removePrefix("v"), filename, apkUrl, sumsUrl, size)
+    }
+
     suspend fun check(installed: String): Release? {
-        val info = JsonParser.parseString(text(endpoint, 1L shl 20)).asJsonObject
+        val body = try {
+            text(endpoint, 1L shl 20)
+        } catch (e: HttpStatusException) {
+            if (e.code == 403 || e.code == 429) return checkViaWeb(installed)
+            throw e
+        }
+        val info = JsonParser.parseString(body).asJsonObject
         if (info["draft"].asBoolean || info["prerelease"].asBoolean) return null
         val tag = info["tag_name"].asString
         if (!newerStable(tag, installed)) return null

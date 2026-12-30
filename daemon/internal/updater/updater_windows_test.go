@@ -359,3 +359,86 @@ func TestToolDetection(t *testing.T) {
 		t.Fatal("dangling link counted as FFmpeg")
 	}
 }
+
+func TestWebRedirectFallbackOnAPIRateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		apiCode        int
+		current, tag   string
+		badLocation    string
+		wantState      string
+		wantLaunched   bool
+	}{
+		{"403-current", http.StatusForbidden, "1.3.0", "v1.3.0", "", "current", false},
+		{"429-upgrade", http.StatusTooManyRequests, "1.3.0", "v1.3.1", "", "available", true},
+		{"403-prerelease", http.StatusForbidden, "1.3.0", "v1.4.0-rc.1", "", "current", false},
+		{"403-cross-origin", http.StatusForbidden, "1.3.0", "v1.3.1", "https://evil.test/DogeOne/Pane/releases/tag/v1.3.1", "failed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, root := filepath.Join(t.TempDir(), "Pane"), t.TempDir()
+			payload := bytes.Repeat([]byte("setup131"), 8000)
+			sum := fmt.Sprintf("%x", sha256.Sum256(payload))
+			fullName := "Pane-Setup-v1.3.1-windows-amd64-full.exe"
+			slimName := "Pane-Setup-v1.3.1-windows-amd64.exe"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case latest:
+					w.WriteHeader(tc.apiCode)
+				case webLatest:
+					loc := webTagPrefix + tc.tag
+					if tc.badLocation != "" {
+						loc = tc.badLocation
+					}
+					w.Header().Set("Location", loc)
+					w.WriteHeader(http.StatusFound)
+				case webDownloadPrefix + tc.tag + "/SHA256SUMS.txt":
+					fmt.Fprintf(w, "# Pane 1.3.1\r\n# %s %d bytes\r\n%s  %s\r\n# %s %d bytes\r\n%s  %s\r\n",
+						fullName, len(payload), sum, fullName, slimName, len(payload), sum, slimName)
+				case webDownloadPrefix + tc.tag + "/" + fullName:
+					w.Write(payload)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			var launched bool
+			cfg := config{
+				base: srv.URL, client: srv.Client(),
+				executable: func() string { return filepath.Join(dir, "Pane.exe") },
+				registered: func() string { return dir },
+				path:       func() string { return "" },
+				tempRoot:   func() string { return root },
+				verify: func(name, ver string) error {
+					if ver != "1.3.1" || filepath.Base(name) != fullName {
+						t.Errorf("unexpected verify %s %s", name, ver)
+					}
+					return nil
+				},
+				launch: func(string, ...string) error { launched = true; return nil },
+			}
+			m := newManager(tc.current, cfg)
+			defer m.Close()
+			if _, err := m.Check(); err != nil {
+				t.Fatal(err)
+			}
+			m.workers.Wait()
+			s := m.Status()
+			if s.State != tc.wantState {
+				t.Fatalf("state=%s want=%s status=%+v", s.State, tc.wantState, s)
+			}
+			if tc.wantLaunched {
+				if s.AvailableVersion != "1.3.1" || s.TotalBytes != int64(len(payload)) || s.Variant != "Full" {
+					t.Fatalf("unexpected available status: %+v", s)
+				}
+				if _, err := m.Install(); err != nil {
+					t.Fatal(err)
+				}
+				m.workers.Wait()
+				if !launched || m.Status().State != "launched" {
+					t.Fatalf("install failed: launched=%v status=%+v", launched, m.Status())
+				}
+			}
+		})
+	}
+}

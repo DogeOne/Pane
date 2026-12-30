@@ -180,4 +180,35 @@ class AppUpdaterTest {
         assertEquals(app.packageName, session.appPackageName)
         scope.cancel()
     }
+
+    @Test fun rateLimitedApiFallsBackToWebRedirectAndSha256Manifest(): Unit = runBlocking {
+        // 1. Rate-limited API + already on latest tag returns null without downloading SHA256SUMS.txt.
+        server.enqueue(MockResponse.Builder().code(403).body("""{"message":"API rate limit exceeded"}""").build())
+        server.enqueue(MockResponse.Builder().code(302).addHeader("Location", "/DogeOne/Pane/releases/tag/v1.3.0").build())
+        assertNull(updater.check("1.3.0"))
+
+        // 2. HTTP 429 + newer tag resolves exact release APK and size from SHA256SUMS.txt and verifies download.
+        val nextName = "pane-v1.3.1-release.apk"
+        server.enqueue(MockResponse.Builder().code(429).build())
+        server.enqueue(MockResponse.Builder().code(302).addHeader("Location", "/DogeOne/Pane/releases/tag/v1.3.1").build())
+        val manifest = "# Pane 1.3.1\r\n# $nextName ${content.length} bytes\r\n$hash  $nextName\r\n"
+        enqueue(manifest)
+        val release = checkNotNull(updater.check("1.3.0"))
+        assertEquals("v1.3.1", release.tag)
+        assertEquals(nextName, release.filename)
+        assertEquals(content.length.toLong(), release.size)
+        enqueue(manifest)
+        enqueue(content)
+        val out = ByteArrayOutputStream()
+        updater.download(release, {}) { size, write ->
+            assertEquals(content.length.toLong(), size)
+            write(out)
+        }
+        assertArrayEquals(content.toByteArray(), out.toByteArray())
+
+        // 3. Cross-origin web redirect is rejected before touching any remote host.
+        server.enqueue(MockResponse.Builder().code(403).build())
+        server.enqueue(MockResponse.Builder().code(302).addHeader("Location", "https://evil.test/DogeOne/Pane/releases/tag/v1.3.1").build())
+        assertThrows(InvalidUpdate::class.java) { runBlocking { updater.check("1.3.0") } }
+    }
 }

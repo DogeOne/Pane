@@ -31,7 +31,7 @@ type setup struct {
 type options struct {
 	dir                                          string
 	uninstall, removeData, desktop, menu, launch bool
-	installFFmpeg, noFFmpeg                      bool
+	installFFmpeg, noFFmpeg, replaceFFmpeg       bool
 }
 
 func containsPath(dir, path string) bool {
@@ -218,7 +218,7 @@ func (s *setup) install(o options) (err error) {
 		if !upgrade || !info.Mode().IsRegular() {
 			return fmt.Errorf("%w (%s)", errDir, name)
 		}
-		if slices.Contains(ffmpegNames, name) {
+		if slices.Contains(ffmpegNames, name) && !o.replaceFFmpeg {
 			if err = previous.checkBundle(path, name, false); err != nil {
 				return err
 			}
@@ -322,7 +322,7 @@ func (s *setup) install(o options) (err error) {
 			return err
 		}
 	}
-	if err = replaceFiles(dir, stage, names, upgrade, previous, func() error { return s.register(dir, total) }); err != nil {
+	if err = replaceFiles(dir, stage, names, upgrade, o.replaceFFmpeg, previous, func() error { return s.register(dir, total) }); err != nil {
 		return err
 	}
 	return s.shortcuts(dir, o.desktop, o.menu, false)
@@ -332,7 +332,7 @@ var errRecovery = errors.New("rollback incomplete, recover .old files from")
 
 // Backup paths mirror the installation tree with an .old suffix. Record a
 // move immediately, even if publication of its replacement then fails.
-func replaceFiles(dir, stage string, names []string, upgrade bool, previous installManifest, register func() error) (err error) {
+func replaceFiles(dir, stage string, names []string, upgrade, replaceFFmpeg bool, previous installManifest, register func() error) (err error) {
 	type change struct {
 		name              string
 		backup, published bool
@@ -380,7 +380,7 @@ func replaceFiles(dir, stage string, names []string, upgrade bool, previous inst
 			if e != nil || !info.Mode().IsRegular() || !inside(stage, backup) {
 				return fmt.Errorf("%w (%s)", errDir, name)
 			}
-			if slices.Contains(ffmpegNames, name) {
+			if slices.Contains(ffmpegNames, name) && !replaceFFmpeg {
 				if err = previous.checkBundle(backup, name, false); err != nil {
 					return err
 				}
