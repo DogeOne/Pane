@@ -42,6 +42,7 @@ import org.robolectric.shadows.ShadowNetworkCapabilities
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
+import java.net.NoRouteToHostException
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.time.Duration
@@ -392,6 +393,45 @@ class WanPathTest {
             assertEquals("$changed:44771", repo.hosts().single().lanHint)
             assertEquals("$changed:44771", vm.lanAddress(pc.id))
             assertEquals(2, server.requestCount) // diagnostics and shares, no HTTP from the sweep
+        }
+    }
+
+    @Test fun ipv4OnlyPhysicalWanAllowsIpv6DialButCaptivePortalStopsItBeforeBinding() = Fixture().use {
+        with(it) {
+            val manager = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
+            val active = checkNotNull(manager.activeNetwork)
+            val caps = ShadowNetworkCapabilities.newInstance().also {
+                shadowOf(it).addTransportType(TRANSPORT_CELLULAR)
+                shadowOf(it).addCapability(NET_CAPABILITY_INTERNET)
+                shadowOf(it).addCapability(NET_CAPABILITY_NOT_VPN)
+            }
+            shadowOf(manager).setNetworkCapabilities(active, caps)
+            network = networkAvailability(app)
+            assertTrue(network.wan)
+            assertFalse(network.hasGlobalIpv6)
+            val states = mutableListOf<DirectPathState>()
+            var binds = 0
+            remoteMonitor = { target, callback ->
+                AndroidPathMonitor(app, target, denied, callback, bindSocket = { _, _ ->
+                    binds++
+                    throw NoRouteToHostException("IPv4 only")
+                }).also { states += it.guard.state }
+            }
+            RemoteEndpointStore(prefs).learn(pc.id, RemoteAccessInfo(enabled = true, endpoints = listOf(
+                AdvertisedRemoteEndpoint("2408::2", "ipv6_direct", 44771, "IPv6"))))
+            launch(denied)
+            connect()
+            assertEquals(VERIFIED_WAN_IPV6, states.single())
+            assertEquals(1, binds)
+            assertEquals(ConnectDiagnosis.PHONE_NO_IPV6, vm.state.diagnosis)
+
+            shadowOf(caps).addCapability(NET_CAPABILITY_CAPTIVE_PORTAL)
+            network = networkAvailability(app)
+            assertFalse(network.wan)
+            connect()
+            assertEquals(PAUSED_PROXY_OR_REDIRECT_RISK, states.last())
+            assertEquals(1, binds)
+            assertEquals(ConnectDiagnosis.NONE, vm.state.diagnosis)
         }
     }
 

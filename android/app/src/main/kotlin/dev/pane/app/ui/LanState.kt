@@ -79,8 +79,8 @@ internal class ConnectEvidence {
     fun diagnose(network: NetworkAvailability, symmetric: Boolean, unreachable: Boolean): ConnectDiagnosis {
         val direct = remoteAttempts.filter { it.mode != TransportPathMode.OVERLAY }
         return when {
-            direct.isNotEmpty() && !network.hasGlobalIpv6 && direct.all { it.address is Inet6Address } ->
-                ConnectDiagnosis.PHONE_NO_IPV6
+            unreachable && network.wan && direct.isNotEmpty() && !network.hasGlobalIpv6 &&
+                direct.all { it.address is Inet6Address } -> ConnectDiagnosis.PHONE_NO_IPV6
             symmetric && unreachable && direct.isNotEmpty() -> ConnectDiagnosis.SYMMETRIC_NAT
             signalQueried && !signalResponded -> ConnectDiagnosis.SIGNAL_UNREACHABLE
             signalResponded && !announcementReceived -> ConnectDiagnosis.SIGNAL_NO_ANNOUNCEMENT
