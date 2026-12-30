@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,6 +57,20 @@ func TestWANDiagnostics(t *testing.T) {
 			t.Fatalf("diagnostic shape: %s", b)
 		}
 		if enabled {
+			var fields struct {
+				Remote map[string]any `json:"remoteAccess"`
+			}
+			must(t, json.Unmarshal(b, &fields))
+			for _, field := range []string{"stunServers", "signalUrl", "natType", "signalConnected", "endpoints", "port", "enabled", "allowOverlay", "customEndpoint"} {
+				if _, ok := fields.Remote[field]; !ok {
+					t.Fatalf("missing %s in %s", field, b)
+				}
+			}
+			for _, local := range []string{"lanAddresses", "observedPublicIpv4", "firewall"} {
+				if _, ok := fields.Remote[local]; ok {
+					t.Fatalf("leaked local %s in %s", local, b)
+				}
+			}
 			if !r.WANSettings.Equal(w) || len(r.Endpoints) != 1 || r.Endpoints[0] != (netguard.RemoteEndpoint{Address: w.CustomEndpoint, Mode: netguard.IPv4, Port: port, Label: "Custom"}) {
 				t.Fatal("custom endpoint missing", r)
 			}
@@ -84,6 +99,8 @@ func TestWANDiagnostics(t *testing.T) {
 		t.Fatal("invalid update changed policy")
 	}
 	x.p.do("POST", "/wan/update", nil, nil, 404)
+	x.p.do("POST", "/admin/wan/probe", nil, nil, 404)
+	x.p.do("POST", "/wan/probe", nil, nil, 404)
 	x.p.do("GET", "/wan/status", nil, nil, 404)
 	for _, op := range []string{"check", "status", "install"} {
 		method := "POST"
@@ -104,6 +121,165 @@ func TestWANDiagnostics(t *testing.T) {
 	}
 	if err := x.a.Call(t.Context(), "update/check", map[string]string{"url": "invalid"}, nil); err == nil {
 		t.Fatal("accepted custom update origin")
+	}
+}
+
+func TestStandaloneWANProbe(t *testing.T) {
+	host, a := launch(t, t.TempDir())
+	defer host.Close()
+	ctx := t.Context()
+	w := store.WANSettings{Enabled: true, STUNServers: []string{localSTUN(t), localSTUN(t)}}
+	_, err := a.UpdateWAN(ctx, w)
+	must(t, err)
+	wait := func(last string) admin.WANStatus {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			status, err := a.WANStatus(ctx)
+			must(t, err)
+			if status.LastProbeUTC != "" && status.LastProbeUTC != last {
+				if status.NATType != "cone" || status.ObservedPublicIPv4 != "203.0.113.44" || status.SignalConnected ||
+					status.P2PReady || status.SignalHealth != "off" || len(status.Endpoints) != 0 {
+					t.Fatal(status)
+				}
+				if _, err := time.Parse(time.RFC3339, status.LastProbeUTC); err != nil {
+					t.Fatal(err)
+				}
+				return status
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("missing automatic probe", status)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	first := wait("")
+	host.Resume()
+	second := wait(first.LastProbeUTC)
+	host.wanMu.Lock()
+	worker := host.signals
+	host.wanMu.Unlock()
+	trigger(worker.changed)
+	third := wait(second.LastProbeUTC)
+	if got := host.remoteAccess(); got.NATType != "cone" || got.SignalURL != "" || len(got.Endpoints) != 0 {
+		t.Fatal(got)
+	}
+	if got, err := a.ProbeWAN(ctx); err != nil || got.LastProbeUTC == third.LastProbeUTC || got.NATType != "cone" {
+		t.Fatal(got, err)
+	}
+	st, err := a.PatchWAN(ctx, admin.WANUpdate{STUNServers: &[]string{}})
+	must(t, err)
+	if st.LastProbeUTC != "" || st.ObservedPublicIPv4 != "" || st.NATType != "unknown" {
+		t.Fatal("stale mapping after removing STUN", st)
+	}
+}
+
+func TestProbeWANGatesAndCancellation(t *testing.T) {
+	var requests atomic.Int32
+	var redirect atomic.Bool
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.RequestURI() != "/healthz" || r.Method != "GET" || r.Header.Get("Authorization") != "" {
+			t.Error("unexpected health request", r.URL)
+		}
+		if redirect.Load() {
+			http.Redirect(w, r, "/forbidden", 302)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer relay.Close()
+	ctx := t.Context()
+	if checkSignalHealth(ctx, relay.URL+"/extra") || requests.Load() != 0 {
+		t.Fatal("accepted a non-origin")
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	must(t, err)
+	defer conn.Close()
+	host, a := launch(t, t.TempDir())
+	defer host.Close()
+	w := store.WANSettings{SignalURL: relay.URL + "/", STUNServers: []string{conn.LocalAddr().String()}}
+	_, err = a.UpdateWAN(ctx, w)
+	must(t, err)
+	st, err := a.ProbeWAN(ctx)
+	must(t, err)
+	if st.SignalHealth != "off" || st.P2PReady || st.LastProbeUTC == "" || st.Firewall.Port != st.Port || requests.Load() != 0 {
+		t.Fatal(st)
+	}
+	var req [20]byte
+	must(t, conn.SetReadDeadline(time.Now().Add(500*time.Millisecond)))
+	if _, _, err = conn.ReadFromUDP(req[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("STUN sent while disabled", err)
+	}
+	for _, cmd := range []string{"admin/wan/probe", "wan/probe?test=1"} {
+		if a.Call(ctx, cmd, map[string]string{"signalUrl": relay.URL}, nil) == nil {
+			t.Fatal("accepted probe override")
+		}
+	}
+	w.Enabled = true
+	st, err = a.UpdateWAN(ctx, w)
+	must(t, err)
+	if st.SignalHealth != "no_peers" || requests.Load() != 0 {
+		t.Fatal(st)
+	}
+	// Join the worker's already-running UDP check. A second datagram
+	// would signal an independent manual or automatic probe.
+	must(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, from, err := conn.ReadFromUDP(req[:])
+	must(t, err)
+	result := make(chan admin.WANStatus, 1)
+	go func() {
+		st, _ := a.ProbeWAN(ctx)
+		result <- st
+	}()
+	must(t, conn.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+	if _, _, err = conn.ReadFromUDP(make([]byte, 20)); !errors.Is(err, os.ErrDeadlineExceeded) || requests.Load() != 1 {
+		t.Fatal("duplicate probe or missing health check", err, requests.Load())
+	}
+	req[0], req[3] = 1, 12
+	_, err = conn.WriteToUDP(append(req[:], 0, 1, 0, 8, 0, 1, 0x30, 0x39, 100, 64, 0, 1), from)
+	must(t, err)
+	if st = <-result; st.SignalHealth != "ok" || st.SignalConnected || !st.P2PReady || st.ObservedPublicIPv4 != "" {
+		t.Fatal("health, readiness or overlay policy", st)
+	}
+	host.wanMu.Lock()
+	host.observations.natType = "symmetric"
+	host.wanMu.Unlock()
+	st, err = a.WANStatus(ctx)
+	must(t, err)
+	if st.P2PReady || st.SignalHealth != "ok" {
+		t.Fatal("symmetric NAT was reported ready", st)
+	}
+	// Disabling must cancel a running exchange and invalidate the snapshot.
+	go func() {
+		st, _ := a.ProbeWAN(ctx)
+		result <- st
+	}()
+	must(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, _, err = conn.ReadFromUDP(req[:])
+	must(t, err)
+	st, err = a.PatchWAN(ctx, admin.WANUpdate{Enabled: new(false)})
+	must(t, err)
+	if st.LastProbeUTC != "" || st.P2PReady || st.SignalHealth != "off" {
+		t.Fatal(st)
+	}
+	select {
+	case got := <-result:
+		if got.Settings.Enabled {
+			t.Fatal("stale response after disable")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("probe not canceled by disable")
+	}
+	redirect.Store(true)
+	w.STUNServers = nil
+	_, err = a.UpdateWAN(ctx, w)
+	must(t, err)
+	before := requests.Load()
+	st, err = a.ProbeWAN(ctx)
+	must(t, err)
+	if st.SignalHealth != "unreachable" || st.P2PReady || requests.Load() != before+1 {
+		t.Fatal("followed health redirect", st, requests.Load())
 	}
 }
 

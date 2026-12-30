@@ -466,7 +466,22 @@ func TestNativeWebView(t *testing.T) {
    find('#wanEnabled').click();
    while (find('#wanEnabled').disabled || find('#wanEndpoints code')) await pause();
    if (find('#wanEnabled').checked || !find('#wanOverlay').disabled) return;
+   const fill = find('#wanFillSTUN'), probe = find('#wanProbe'), stun = find('#wanSTUN');
+   if (fill.textContent !== '填入推荐 STUN' || probe.textContent !== '检测网络' || stun.value) return;
+   fill.click();
+   if (stun.value !== 'stun.cloudflare.com:3478, stun.miwifi.com:3478' || find('#wanSave').disabled ||
+       find('#wanSavedOnly').hidden || find('#wanEnabled').checked) return;
+   probe.click();
+   if (!probe.disabled || !fill.disabled || probe.textContent !== '检测中…') return;
+   while (probe.disabled) await pause();
+   if (!find('#wanLastProbe').textContent || find('#wanSignalStatus').textContent !== '信令已关闭' ||
+       find('#wanEnabled').checked || find('#wanSave').disabled || !stun.value) return;
+   stun.value = '';
+   stun.dispatchEvent(new Event('input'));
+   if (!find('#wanSave').disabled) return;
    find('.langs button[lang="en"]').click();
+   if (fill.textContent !== 'Fill recommended STUN' || probe.textContent !== 'Test network' ||
+       find('#wanSignalStatus').textContent !== 'Signaling off') return;
    find('[data-tab="devices"]').click();
    while (!find('#deviceList .empty')) await pause();
    if (find('#title').textContent !== 'Paired Devices') return;

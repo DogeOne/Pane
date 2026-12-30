@@ -101,6 +101,12 @@ func (c *Controller) handle(r request) (any, error) {
 		return c.SetAutostart(*r.Enabled)
 	case "wan.status":
 		return c.WANStatus()
+	case "wan.probe":
+		status, err := c.client.ProbeWAN(c.ctx)
+		if err != nil {
+			return nil, errAdmin
+		}
+		return status, nil
 	case "wan.update":
 		if r.WAN == nil || *r.WAN == (admin.WANUpdate{}) {
 			return nil, errAdmin

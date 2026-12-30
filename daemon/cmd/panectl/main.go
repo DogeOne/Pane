@@ -31,6 +31,7 @@ panectl [--data-dir DIR] status | devices | revoke DEVICE
 panectl [--data-dir DIR] pair [--ttl 5m] [--lan-hint IP:PORT]
 panectl [--data-dir DIR] update check | install | status
 panectl [--data-dir DIR] wan status | disable
+panectl [--data-dir DIR] wan probe [--json]
 panectl [--data-dir DIR] wan enable [--overlay] [--endpoint host:port]
 panectl [--data-dir DIR] wan set [--overlay=true|false] [--endpoint host:port]
 panectl [--data-dir DIR] remote status | disable
@@ -314,6 +315,10 @@ func wan(ctx context.Context, c *admin.Client, args []string, out io.Writer) err
 	var w store.WANSettings
 	var err error
 	switch args[0] {
+	case "probe":
+		if len(args) > 2 || len(args) == 2 && args[1] != "--json" {
+			return errors.New(usage)
+		}
 	case "status", "disable":
 		if len(args) != 1 {
 			return errors.New(usage)
@@ -376,9 +381,28 @@ func wan(ctx context.Context, c *admin.Client, args []string, out io.Writer) err
 	default:
 		return errors.New(usage)
 	}
-	if args[0] == "status" {
+	switch args[0] {
+	case "probe":
+		status, err = c.ProbeWAN(ctx)
+		if err == nil && len(args) == 1 {
+			lan, ip := strings.Join(status.LANAddresses, ", "), status.ObservedPublicIPv4
+			if lan == "" {
+				lan = "—"
+			}
+			if ip == "" {
+				ip = "—"
+			}
+			_, err = fmt.Fprintf(out, "检测时间 / Probe UTC  %s\n外网直连 / WAN enabled  %t\n"+
+				"局域网 / LAN  %s\n公网 IPv6 / Global IPv6  %t\nNAT  %s\n"+
+				"观测公网 IPv4 / Observed public IPv4  %s\n信令 / Signaling  %s\n"+
+				"P2P 就绪提示 / P2P readiness hint  %t\n防火墙 / Firewall TCP %d  checked=%t allowed=%t\n",
+				status.LastProbeUTC, status.Settings.Enabled, lan, status.HasGlobalIPv6, status.NATType, ip,
+				status.SignalHealth, status.P2PReady, status.Port, status.Firewall.Checked, status.Firewall.Allowed)
+			return err
+		}
+	case "status":
 		status, err = c.WANStatus(ctx)
-	} else {
+	default:
 		status, err = c.PatchWAN(ctx, patch)
 	}
 	if err != nil {

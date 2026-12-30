@@ -84,9 +84,21 @@
     wanCustom:['自定义外网地址 / DDNS (可选)','Custom remote address or DDNS (optional)'],
     wanSignal:['自托管信令服务 HTTPS 地址（可选，留空关闭）','Self-hosted signaling HTTPS URL (leave blank to disable)'],
     wanSTUN:['STUN 服务器（可选，最多 4 个，用逗号分隔）','STUN servers (optional, up to four, comma-separated)'],
-    signalOff:['信令已关闭','Signaling off'], signalOK:['信令已连接','Signaling connected'], signalWaiting:['信令未连接','Signaling disconnected'],
+    wanFillSTUN:['填入推荐 STUN','Fill recommended STUN'],
+    wanConsent:['填入后请核对并保存。仅开启外网直连时，已保存的 STUN 服务器才会收到探测请求并看到你的公网 IP。','Review and save the addresses. Only when Remote Access is on can saved STUN servers receive probes and see your public IP.'],
+    wanGuide:['如何免费自托管信令？','How can I host signaling for free?'],
+    wanDeploy:['按 deploy/cloudflare-worker/（Cloudflare Workers）或 deploy/deno-deploy/（Deno Deploy）的说明，在免费额度内部署自己的 pane-signal 零知识信令服务，无需 VPS。将服务的 HTTPS 地址填入上方并保存。','Use the free allowance on Cloudflare Workers (deploy/cloudflare-worker/) or Deno Deploy (deploy/deno-deploy/) to host your own zero-knowledge pane-signal relay without a VPS. Enter its HTTPS origin above and save.'],
+    wanPrivacy:['信令服务短暂保存密文，可见连接元数据。文件和音视频始终由设备直传。Deno Deploy 计划于 2027 年 4 月停止服务。','The relay briefly holds ciphertext and sees connection metadata. Files and media go directly between devices. Deno Deploy is scheduled to shut down in April 2027.'],
+    wanDiagnosis:['网络诊断','Network diagnosis'], wanProbe:['检测网络','Test network'], wanProbing:['检测中…','Testing…'],
+    wanLAN:['局域网地址','LAN addresses'], wanRelay:['信令服务','Signaling relay'],
+    wanSavedOnly:['仅检测已保存的设置。要测试修改，请先保存。','The test uses saved settings. Save your changes to test them.'],
+    wanLastProbe:['上次检测','Last test'], wanObserved:['观测公网 IPv4','Observed public IPv4'],
+    wanIPv6Ready:['公网 IPv6 就绪','Global IPv6 ready'], wanIPv6Missing:['未检测到公网 IPv6','No global IPv6 detected'],
+    wanReady:['P2P 打洞就绪','P2P hole punching ready'], wanNotReady:['P2P 未就绪','P2P not ready'],
+    signalOff:['信令已关闭','Signaling off'], signalOK:['信令正常','Signaling reachable'],
+    signalWaiting:['暂无配对设备，可检测信令','No paired devices yet. Test the relay to check it.'], signalFailed:['信令无法连通','Signaling unreachable'],
     invalidSignal:['请输入 HTTPS 信令地址和有效的 STUN 主机及端口。','Enter an HTTPS origin and valid STUN hosts with ports.'],
-    natUnknown:['未知','Unknown'], natCone:['锥形','Cone'], natSymmetric:['对称型','Symmetric'], natV6:['IPv6 直连','Direct IPv6'],
+    natUnknown:['未检测','Undetermined'], natCone:['锥型 NAT（支持 P2P 打洞）','Cone NAT (supports P2P hole punching)'], natSymmetric:['对称型 NAT（建议 Tailscale 等组网）','Symmetric NAT (try a mesh such as Tailscale)'], natV6:['IPv6 直连','Direct IPv6'],
     wanAddresses:['外网地址','Remote addresses'], wanSaved:['已保存外网直连设置','Remote access settings saved'],
     wanSync:['手机在局域网连上一次后会自动记住这些地址。','Phone learns these addresses automatically on next LAN sync.'],
     wanDisabled:['外网直连已关闭','Remote access is off'], wanEmpty:['未检测到外网地址。可填写公网 IPv4 或 DDNS 和端口。','No remote addresses detected. Enter a public IPv4 address or DDNS name with a port.'],
@@ -381,7 +393,7 @@
   $('checkUpdate').onclick = () => requestUpdate('check');
   $('installUpdate').onclick = event => { if (event.isTrusted) requestUpdate('install'); };
 
-  let wan, wanBusy = false;
+  let wan, wanBusy = false, wanProbing = false;
   const wanEdits = new Set();
   const endpoint = $('wanEndpoint');
   const signalURL = $('wanSignalURL'), stunInput = $('wanSTUN');
@@ -390,6 +402,9 @@
   const settingsValues = () => ({customEndpoint:wan.settings.customEndpoint, signalUrl:wan.settings.signalUrl || '', stunServers:wan.settings.stunServers || []});
   function wanControls() {
     $('wanEnabled').disabled = endpoint.disabled = signalURL.disabled = stunInput.disabled = !wan || wanBusy;
+    $('wanFillSTUN').disabled = $('wanProbe').disabled = !wan || wanBusy;
+    set('wanProbe', t(wanProbing ? 'wanProbing' : 'wanProbe'));
+    $('wanSavedOnly').hidden = !wanEdits.size;
     $('wanOverlay').disabled = !wan?.settings.enabled || wanBusy;
     $('wanSave').disabled = !wan || wanBusy || !wanEdits.size;
   }
@@ -402,9 +417,16 @@
     if (!wanEdits.has('signalUrl')) signalURL.value = settings.signalUrl || '';
     if (!wanEdits.has('stunServers')) stunInput.value = (settings.stunServers || []).join(', ');
     const nat = {ipv6_direct:'natV6', cone:'natCone', symmetric:'natSymmetric'}[wan.natType] || 'natUnknown';
-    const signal = !settings.enabled || !settings.signalUrl ? 'signalOff' : wan.signalConnected ? 'signalOK' : 'signalWaiting';
-    set('wanSignalStatus', t(signal) + ' · NAT ' + t(nat));
-    $('wanSignalStatus').classList.toggle('off', signal !== 'signalOK');
+    const signal = {off:'signalOff', ok:'signalOK', unreachable:'signalFailed', no_peers:'signalWaiting'}[wan.signalHealth]
+      || (!settings.enabled || !settings.signalUrl ? 'signalOff' : wan.signalConnected ? 'signalOK' : 'signalWaiting');
+    const ready = wan.p2pReady && wan.natType !== 'symmetric' && (wan.hasGlobalIpv6 || ['ipv6_direct','cone'].includes(wan.natType));
+    set('wanReady', t(ready ? 'wanReady' : 'wanNotReady'));
+    $('wanReady').classList.toggle('off', !ready);
+    set('wanLAN', wan.lanAddresses?.join('\n') || t('unavailable'));
+    set('wanIPv6', t(wan.hasGlobalIpv6 ? 'wanIPv6Ready' : 'wanIPv6Missing'));
+    set('wanNAT', t(nat) + (wan.observedPublicIpv4 ? '\n' + t('wanObserved') + ' ' + wan.observedPublicIpv4 : ''));
+    set('wanSignalStatus', t(signal));
+    set('wanLastProbe', wan.lastProbeUtc ? t('wanLastProbe') + ' · ' + new Date(wan.lastProbeUtc).toLocaleString(lang) : '');
     wanControls();
     const list = $('wanEndpoints');
     list.replaceChildren();
@@ -437,6 +459,22 @@
   }
   $('wanEnabled').onchange = event => updateWAN({enabled:event.target.checked});
   $('wanOverlay').onchange = event => updateWAN({allowOverlay:event.target.checked});
+  $('wanFillSTUN').onclick = () => {
+    stunInput.value = 'stun.cloudflare.com:3478, stun.miwifi.com:3478';
+    wanEdits.add('stunServers');
+    set('wanError', '');
+    wanControls();
+  };
+  $('wanProbe').onclick = async () => {
+    if (!wan || wanBusy) return;
+    wanBusy = wanProbing = true;
+    wanControls();
+    try {
+      wan = await call('wan.probe');
+      set('wanError', '');
+    } catch (err) { set('wanError', t(err)); }
+    finally { wanBusy = wanProbing = false; renderWAN(); }
+  };
   endpoint.oninput = signalURL.oninput = stunInput.oninput = () => {
     const original = settingsValues();
     for (const [field, value] of Object.entries(wanValues())) {

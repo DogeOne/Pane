@@ -101,12 +101,18 @@ func (u WANUpdate) Apply(v *store.WANSettings) {
 }
 
 type WANStatus struct {
-	NATType         string                    `json:"natType"`
-	SignalConnected bool                      `json:"signalConnected"`
-	Settings        store.WANSettings         `json:"settings"`
-	Port            uint16                    `json:"port"`
-	Endpoints       []netguard.RemoteEndpoint `json:"endpoints"`
-	Firewall        netguard.FirewallInfo     `json:"firewall"`
+	NATType            string                    `json:"natType"`
+	SignalConnected    bool                      `json:"signalConnected"`
+	LANAddresses       []string                  `json:"lanAddresses,omitempty"`
+	HasGlobalIPv6      bool                      `json:"hasGlobalIpv6"`
+	ObservedPublicIPv4 string                    `json:"observedPublicIpv4,omitempty"`
+	SignalHealth       string                    `json:"signalHealth,omitempty"`
+	P2PReady           bool                      `json:"p2pReady"`
+	LastProbeUTC       string                    `json:"lastProbeUtc,omitempty"`
+	Settings           store.WANSettings         `json:"settings"`
+	Port               uint16                    `json:"port"`
+	Endpoints          []netguard.RemoteEndpoint `json:"endpoints"`
+	Firewall           netguard.FirewallInfo     `json:"firewall"`
 }
 
 type ID struct {
@@ -289,6 +295,12 @@ func (c *Client) Update(ctx context.Context, action string) (updater.Status, err
 func (c *Client) WANStatus(ctx context.Context) (WANStatus, error) {
 	var status WANStatus
 	err := c.request(ctx, http.MethodGet, "wan/status", nil, &status)
+	return status, err
+}
+
+func (c *Client) ProbeWAN(ctx context.Context) (WANStatus, error) {
+	var status WANStatus
+	err := c.Call(ctx, "admin/wan/probe", nil, &status)
 	return status, err
 }
 

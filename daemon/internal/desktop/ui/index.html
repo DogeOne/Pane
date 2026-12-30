@@ -162,13 +162,39 @@
     <form class="inputs" id="wanForm">
       <label><span data-t="wanCustom"></span><input id="wanEndpoint" class="mono" maxlength="259" placeholder="home.example.com:44771" spellcheck="false" autocomplete="off" disabled></label>
       <label><span data-t="wanSignal"></span><input id="wanSignalURL" class="mono" maxlength="512" spellcheck="false" autocomplete="off" disabled></label>
-      <label><span data-t="wanSTUN"></span><input id="wanSTUN" class="mono" maxlength="1100" placeholder="stun.example.com:3478" spellcheck="false" autocomplete="off" disabled></label>
+      <div>
+        <label for="wanSTUN" data-t="wanSTUN"></label>
+        <div class="row wan-stun">
+          <input id="wanSTUN" class="mono" maxlength="1100" placeholder="stun.example.com:3478" spellcheck="false" autocomplete="off" disabled>
+          <button type="button" id="wanFillSTUN" data-t="wanFillSTUN" disabled></button>
+        </div>
+      </div>
       <div class="row wan-firewall">
-        <span id="wanSignalStatus" class="badge off" role="status"></span>
+        <small data-t="wanConsent"></small>
         <button class="primary" id="wanSave" data-t="save" disabled></button>
       </div>
     </form>
+    <details>
+      <summary data-t="wanGuide"></summary>
+      <p data-t="wanDeploy"></p>
+      <p data-t="wanPrivacy"></p>
+    </details>
     <p id="wanError" role="alert"></p>
+  </article>
+  <article id="wanDiagnosis">
+    <div class="row wan-firewall">
+      <h2><svg><use href="#globe"/></svg><span data-t="wanDiagnosis"></span></h2>
+      <span class="badge off" id="wanReady" role="status"></span>
+      <button type="button" id="wanProbe" data-t="wanProbe" disabled></button>
+    </div>
+    <dl>
+      <dt data-t="wanLAN"></dt><dd class="mono" id="wanLAN"></dd>
+      <dt>IPv6</dt><dd id="wanIPv6"></dd>
+      <dt>STUN / NAT</dt><dd id="wanNAT"></dd>
+      <dt data-t="wanRelay"></dt><dd id="wanSignalStatus"></dd>
+    </dl>
+    <p data-t="wanSavedOnly" id="wanSavedOnly" hidden></p>
+    <p id="wanLastProbe" role="status"></p>
   </article>
   <article>
     <h2><svg><use href="#globe"/></svg><span data-t="wanAddresses"></span></h2>

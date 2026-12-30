@@ -32,6 +32,14 @@ func TestWANCommands(t *testing.T) {
 	}
 	var w store.WANSettings
 	command(w, "status")
+	command(w, "probe", "--json")
+	var probe bytes.Buffer
+	if err := run(t.Context(), append(args, "probe"), nil, &probe); err != nil || !bytes.Contains(probe.Bytes(), []byte("信令 / Signaling  off")) {
+		t.Fatal(probe.String(), err)
+	}
+	if run(t.Context(), append(args, "probe", "--stun=example.org:3478"), nil, io.Discard) == nil {
+		t.Fatal("probe accepted new settings")
+	}
 	args[2] = "remote"
 	w.SignalURL = "https://relay.example"
 	w.STUNServers = []string{"stun:one.example:3478", "two.example:3478", "three.example:3478"}

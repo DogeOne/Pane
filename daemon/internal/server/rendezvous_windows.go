@@ -24,11 +24,13 @@ type rendezvousWorker struct {
 	server     *Server
 	settings   store.WANSettings
 	bind       netip.AddrPort
+	ctx        context.Context
 	stop       context.CancelFunc
 	published  atomic.Bool
 	pollFailed atomic.Bool
 	current    atomic.Pointer[signaling.Rendezvous]
 	changed    chan struct{}
+	probeNow   chan chan struct{}
 }
 
 func (s *Server) restartSignalsLocked() {
@@ -36,13 +38,41 @@ func (s *Server) restartSignalsLocked() {
 		s.signals.stop()
 		s.signals = nil
 	}
-	if s.closed.Load() || !s.wan.Enabled || s.wan.SignalURL == "" {
+	s.observations = wanObservations{}
+	if s.closed.Load() || !s.wan.Enabled || (s.wan.SignalURL == "" && len(s.wan.STUNServers) == 0) {
 		return
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	w := &rendezvousWorker{server: s, settings: s.wan, bind: s.businessListener.Addr().(*net.TCPAddr).AddrPort(), stop: stop, changed: make(chan struct{}, 1)}
+	w := &rendezvousWorker{
+		server: s, settings: s.wan, bind: s.businessListener.Addr().(*net.TCPAddr).AddrPort(),
+		ctx: ctx, stop: stop, changed: make(chan struct{}, 1), probeNow: make(chan chan struct{}),
+	}
 	s.signals = w
 	s.signalWorkers.Go(func() { w.run(ctx) })
+}
+
+func (w *rendezvousWorker) recordHealth(health string) {
+	s := w.server
+	s.wanMu.Lock()
+	defer s.wanMu.Unlock()
+	if s.signals == w {
+		s.observations.signalHealth = health
+	}
+}
+
+func (w *rendezvousWorker) recordProbe(result stun.Result) {
+	s := w.server
+	s.wanMu.Lock()
+	defer s.wanMu.Unlock()
+	if s.signals != w {
+		return
+	}
+	s.observations.natType = result.NATType
+	s.observations.publicIPv4 = ""
+	if ip := result.Mapped.Addr(); netguard.PublicIPv4(ip) {
+		s.observations.publicIPv4 = ip.String()
+	}
+	s.observations.lastProbeUTC = time.Now().UTC().Format(time.RFC3339Nano)
 }
 
 func (w *rendezvousWorker) snapshot() signaling.Rendezvous {
@@ -121,6 +151,18 @@ func (w *rendezvousWorker) run(ctx context.Context) {
 	refresh := true
 	var probe <-chan stun.Result
 	var cancelProbe context.CancelFunc
+	var waiters []chan struct{}
+	var scheduled <-chan time.Time
+	startProbe := func() {
+		scheduled = nil
+		probeCtx, cancel := context.WithCancel(ctx)
+		cancelProbe = cancel
+		results := make(chan stun.Result, 1)
+		probe = results
+		peers.Go(func() { defer cancel(); results <- stun.Probe(probeCtx, w.settings.STUNServers) })
+	}
+	signalingEnabled := w.settings.SignalURL != ""
+	networkChanged := false
 	defer func() {
 		if cancelProbe != nil {
 			cancelProbe()
@@ -129,24 +171,34 @@ func (w *rendezvousWorker) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		now := time.Now()
 		epoch := now.Unix() / signaling.EpochSeconds
-		refresh = refresh || discovery.ResumeGap(last, now)
+		if networkChanged || discovery.ResumeGap(last, now) {
+			// A mapping or a successful health check on the previous network
+			// is no longer a useful readiness hint.
+			w.server.wanMu.Lock()
+			if w.server.signals == w {
+				w.server.observations = wanObservations{}
+			}
+			w.server.wanMu.Unlock()
+			networkChanged, refresh = false, true
+		}
 		last = now
 		if refresh {
-			w.refreshLocal()
+			if signalingEnabled {
+				w.refreshLocal()
+			}
 			// A fresh channel per interface snapshot keeps late replies from
 			// previous probes out of the current announcement.
 			if cancelProbe != nil {
 				cancelProbe()
+				cancelProbe, probe = nil, nil
 			}
 			if len(w.settings.STUNServers) > 0 {
-				probeCtx, cancel := context.WithCancel(ctx)
-				cancelProbe = cancel
-				results := make(chan stun.Result, 1)
-				probe = results
-				peers.Go(func() { defer cancel(); results <- stun.Probe(probeCtx, w.settings.STUNServers) })
+				// One trailing check for a burst of policy, route and resume
+				// changes. Standalone mode never starts a periodic probe.
+				scheduled = time.After(350 * time.Millisecond)
 			}
 		}
-		if refresh || bucket != epoch || revision != w.server.db.PeerRevision() {
+		if signalingEnabled && (refresh || bucket != epoch || revision != w.server.db.PeerRevision()) {
 			rev := w.server.db.PeerRevision()
 			ids, err := w.server.db.ActiveIDs()
 			if err == nil {
@@ -162,6 +214,9 @@ func (w *rendezvousWorker) run(ctx context.Context) {
 				}
 				if len(next) == 0 {
 					w.published.Store(false)
+					if len(active) != 0 {
+						w.recordHealth("no_peers")
+					}
 				}
 				active, revision, bucket = next, rev, epoch
 			}
@@ -170,20 +225,35 @@ func (w *rendezvousWorker) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-scheduled:
+			startProbe()
+		case done := <-w.probeNow:
+			waiters = append(waiters, done)
+			if probe == nil {
+				if signalingEnabled {
+					w.refreshLocal()
+				}
+				startProbe()
+			}
 		case result := <-probe:
-			probe = nil
-			if w.acceptProbe(result) {
+			probe, cancelProbe = nil, nil
+			w.recordProbe(result)
+			if signalingEnabled && w.acceptProbe(result) {
 				for _, publish := range active {
 					trigger(publish)
 				}
 			}
+			for _, done := range waiters {
+				close(done)
+			}
+			waiters = nil
 		case <-clock.C:
 		case <-periodic.C:
-			refresh = true
+			refresh = signalingEnabled
 		case <-w.server.resume:
-			refresh = true
+			networkChanged = true
 		case <-w.changed:
-			refresh = true
+			networkChanged = true
 		}
 	}
 }
@@ -326,11 +396,13 @@ func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan 
 				}
 				w.published.Store(err == nil)
 				if err == nil {
+					w.recordHealth("ok")
 					if reader := active.Load(); reader != nil && reader.channel == channel {
 						reader.posted(receipt)
 					}
 					break
 				}
+				w.recordHealth("unreachable")
 				if !pauseRelay(ctx, retry.delay(err)) {
 					return
 				}
@@ -380,11 +452,13 @@ func (w *rendezvousWorker) peer(parent context.Context, id string, publish chan 
 		}
 		w.pollFailed.Store(err != nil)
 		if err != nil {
+			w.recordHealth("unreachable")
 			if !pauseRelay(ctx, retry.delay(err)) {
 				return
 			}
 			continue
 		}
+		w.recordHealth("ok")
 		retry.failures = 0
 		for _, wire := range messages {
 			var header struct {

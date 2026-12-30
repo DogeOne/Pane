@@ -111,6 +111,15 @@ dd { font-weight:550; margin:0; text-align:right; font-size:13px; white-space:pr
 .setting-toggle:has(:disabled) { opacity:.6; cursor:default }
 #wanForm { display:grid; gap:12px; margin-top:18px }
 #wanForm input { width:100% }
+.wan-stun { flex-wrap:wrap; margin-top:6px }
+.wan-stun input { flex:1 1 270px; margin:0 }
+#wanForm small { flex:1 1 260px }
+#wan details { margin-top:12px; font-size:13px; overflow-wrap:anywhere }
+#wan summary { cursor:pointer; color:var(--teal); font-weight:600 }
+#wanDiagnosis h2 { margin-right:auto }
+#wanDiagnosis dl { padding:14px; border-radius:10px; background:var(--bg); gap:9px 16px }
+#wanLastProbe { font-size:12px; text-align:right }
+#wanSavedOnly { color:var(--teal) }
 #wanError,#autostartError { color:var(--red) }
 #wanEndpoints { display:flex; flex-wrap:wrap; gap:8px; margin:13px 0 6px }
 #wanEndpoints .row { padding:5px 7px 5px 12px; border-radius:10px; background:var(--bg); min-width:0 }

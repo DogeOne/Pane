@@ -39,6 +39,31 @@ func LANAddresses() []string {
 	return RankLAN(activeAdapters(false))
 }
 
+// LANHints is local display data only. Inspect global IPv6 separately from
+// the stable, listener-scoped addresses safe to advertise to a peer.
+func LANHints(port uint16) ([]string, bool) {
+	return lanHints(activeAdapters(false), port)
+}
+
+func lanHints(adapters []LANAdapter, port uint16) (addresses []string, global bool) {
+	seen := make(map[netip.Addr]bool)
+	for i := range adapters {
+		a := &adapters[i]
+		if !physicalLAN(&a.Row) || meshLabel(&a.Row) != "" {
+			continue
+		}
+		for _, ip := range a.Addresses {
+			ip = ip.Unmap()
+			global = global || globalIPv6(ip)
+			if ip.IsPrivate() && !meshIP(ip) && !seen[ip] {
+				seen[ip] = true
+				addresses = append(addresses, netip.AddrPortFrom(ip, port).String())
+			}
+		}
+	}
+	return addresses, global
+}
+
 // LANAdapters retains interface identity for callers that must scope each
 // multicast membership and its advertised addresses to the same link.
 func LANAdapters() []LANAdapter {

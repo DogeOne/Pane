@@ -21,6 +21,20 @@ func wanAdapter(name string, ips ...string) LANAdapter {
 	return a
 }
 
+func TestPhysicalLANHints(t *testing.T) {
+	adapters := []LANAdapter{
+		wanAdapter("Tailscale", "10.0.0.2", "240e::2"),
+		wanAdapter("Ethernet", "192.168.0.1", "192.168.0.1", "fd00::1", "fe80::1", "fd7a:115c:a1e0::2"),
+	}
+	hints, global := lanHints(adapters, 44771)
+	if global || !slices.Equal(hints, []string{"192.168.0.1:44771", "[fd00::1]:44771"}) {
+		t.Fatal(hints, global)
+	}
+	if _, global := lanHints(append(adapters, wanAdapter("Ethernet 2", "240e::3")), 44771); !global {
+		t.Fatal("missing physical IPv6")
+	}
+}
+
 func TestDetectRemoteEndpoints(t *testing.T) {
 	hardware := wanAdapter("Ethernet", "240e::6", "240e::1", "240e::1", "240e::5", "240e::2", "240e::3", "240e::4", "fc00::2", "fe80::1", "::1", "::", "ff02::1", "192.168.0.1")
 	down := wanAdapter("Tailscale", "100.64.9.8")

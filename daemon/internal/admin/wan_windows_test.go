@@ -17,6 +17,10 @@ func TestWANClient(t *testing.T) {
 			if r.Method != http.MethodGet || r.ContentLength != 0 {
 				t.Error("GET expected")
 			}
+		case "/admin/wan/probe":
+			if _, err := Read[struct{}](r); r.Method != http.MethodPost || err != nil {
+				t.Error("expected empty authenticated POST", err)
+			}
 		case "/wan/update":
 			patch, err := Read[WANUpdate](r)
 			var got store.WANSettings
@@ -39,6 +43,12 @@ func TestWANClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	if got, err := c.ProbeWAN(t.Context()); err != nil || got.Port != 44771 {
+		t.Fatal(got, err)
+	}
+	if c.request(t.Context(), http.MethodGet, "admin/wan/probe", nil, nil) == nil {
+		t.Fatal("GET probe accepted")
+	}
 	if got, err := c.WANStatus(t.Context()); err != nil || got.Port != 44771 {
 		t.Fatal(got, err)
 	}
@@ -49,6 +59,9 @@ func TestWANClient(t *testing.T) {
 		t.Fatal("unexpected HTTP methods accepted")
 	}
 	c.ep.Token = crypto.Nonce()
+	if _, err = c.ProbeWAN(t.Context()); err == nil {
+		t.Fatal("missing probe bearer check")
+	}
 	if _, err = c.WANStatus(t.Context()); err == nil {
 		t.Fatal("missing GET bearer check")
 	}

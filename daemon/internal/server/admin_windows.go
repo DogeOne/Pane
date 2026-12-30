@@ -116,6 +116,15 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		} else {
 			result = s.wanStatus(s.wanSettings())
 		}
+	case "/admin/wan/probe", "/wan/probe":
+		if r.Method != http.MethodPost || r.URL.RawQuery != "" {
+			err = admin.ErrAdmin
+		} else if r.ContentLength != 0 {
+			_, err = admin.Read[struct{}](r)
+		}
+		if err == nil {
+			result, err = s.probeWAN(r.Context())
+		}
 	case "/wan/update":
 		var req admin.WANUpdate
 		if r.Method != http.MethodPost || r.URL.RawQuery != "" {

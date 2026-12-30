@@ -51,6 +51,11 @@ func TestWANPanel(t *testing.T) {
 	if !status.Settings.Equal(expected) || status.SignalConnected || status.NATType != "unknown" {
 		t.Fatal(status)
 	}
+	got, err = c.handle(request{Method: "wan.probe"})
+	check(t, err)
+	if st := got.(admin.WANStatus); st.LastProbeUTC == "" || st.SignalHealth != "off" || !st.Settings.Equal(expected) {
+		t.Fatal(st)
+	}
 	r.WAN.STUNServers = &[]string{"turn:relay.example:443"}
 	if _, err = c.handle(r); err != errSignalSettings {
 		t.Fatal("expected invalidSignal", err)

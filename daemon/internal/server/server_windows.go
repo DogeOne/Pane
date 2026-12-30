@@ -72,6 +72,7 @@ type Server struct {
 	network          netguard.SharedWatcher
 	wanMu            sync.Mutex
 	wan              store.WANSettings
+	observations     wanObservations // guarded by wanMu, reset on every policy change
 	signals          *rendezvousWorker
 	resume           chan struct{}
 	signalWorkers    sync.WaitGroup
