@@ -10,6 +10,11 @@ import dev.pane.app.lan.Endpoint
 import dev.pane.app.lan.RemoteTarget
 import dev.pane.app.lan.TransportPathMode
 import dev.pane.app.protocol.PrefsRendezvousReplayCache
+import dev.pane.app.protocol.PrefsSignalReplayCache
+import dev.pane.app.protocol.base64Url
+import dev.pane.app.protocol.decodeUrl
+import dev.pane.app.protocol.hex
+import dev.pane.app.protocol.sha256
 import dev.pane.app.protocol.Rendezvous
 import dev.pane.app.protocol.RendezvousEndpoint
 import dev.pane.app.protocol.RendezvousMessage
@@ -92,6 +97,17 @@ internal data class RendezvousApplyResult(val applied: Boolean, val targets: Lis
 internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
     private val gson = Gson()
     val replayCache = PrefsRendezvousReplayCache(prefs)
+    val signalReplay = PrefsSignalReplayCache(prefs)
+
+    // Room's pairing pin is always authoritative, even after a restore or a torn preference write.
+    fun hostSpki(id: String, pin: String): ByteArray? = runCatching {
+        prefs.getString("host_spki_$id", null)?.decodeUrl(44)?.takeIf { it.sha256().hex() == pin }
+    }.getOrNull()
+
+    fun rememberSpki(id: String, pin: String, spki: ByteArray) = synchronized(replayCache.lock) {
+        require(spki.size == 44 && spki.sha256().hex() == pin)
+        prefs.edit { putString("host_spki_$id", spki.base64Url()) }
+    }
 
     private fun synced(id: String) = "synced_remote_endpoints_$id"
     private fun announced(id: String) = "announced_remote_endpoints_$id"
@@ -322,6 +338,8 @@ internal class RemoteEndpointStore(private val prefs: SharedPreferences) {
     /** Only removal or confirmed revocation invalidates the manual address. A route denial changes nothing. */
     fun forget(id: String) {
         replayCache.forget(id) {
+            remove("host_spki_$id")
+            remove(PrefsSignalReplayCache.PREFIX + id)
             remove(synced(id))
             remove(announced(id))
             remove(announcedIssuedAt(id))

@@ -55,10 +55,12 @@ interface RendezvousReplayCache {
  * cache instances never accept a duplicate nonce, retains entries to exact ms ceiling,
  * persists via synchronous commit() before acceptance, and fails closed at capacity.
  */
-internal class PrefsRendezvousReplayCache(private val prefs: SharedPreferences) : RendezvousReplayCache {
+internal class PrefsRendezvousReplayCache(
+    private val prefs: SharedPreferences, private val namespace: String = "rendezvous_nonces_"
+) : RendezvousReplayCache {
     internal val lock: Any = lockFor(prefs)
 
-    private fun key(hostId: String) = "rendezvous_nonces_$hostId"
+    private fun key(hostId: String) = namespace + hostId
 
     private fun loadLocked(hostId: String): MutableMap<String, Long> {
         val map = mutableMapOf<String, Long>()

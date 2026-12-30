@@ -13,6 +13,8 @@
 
 # Provider registrations reference algorithms, factories and services by name.
 -keep class org.bouncycastle.** { *; }
+# Native libwebrtc looks up observers and callbacks through JNI.
+-keep class org.webrtc.** { *; }
 # Optional desktop JDK providers are unavailable on Android.
 -dontwarn javax.naming.**
 -dontwarn java.beans.**

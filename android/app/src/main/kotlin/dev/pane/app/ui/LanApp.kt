@@ -173,6 +173,7 @@ import java.util.Date
         TransportPathMode.LAN -> Color(0xffc1f3e1)
         TransportPathMode.WAN_IPV6, TransportPathMode.WAN_IPV4 -> Color(0xffcceaff)
         TransportPathMode.OVERLAY -> Color(0xffe0e1ff)
+        TransportPathMode.P2P_DIRECT -> Color(0xffc7eff2)
         null -> Color(0xffffe8d0)
     }
     Surface(modifier, shape = RoundedCornerShape(20.dp), color = color) {

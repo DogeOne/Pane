@@ -46,7 +46,7 @@ internal enum class Connection(@param:StringRes @get:StringRes val labelRes: Int
     companion object {
         fun from(state: DirectPathState) = when (state) {
             DirectPathState.VERIFIED_LAN, DirectPathState.VERIFIED_WAN_IPV6,
-            DirectPathState.VERIFIED_WAN_IPV4, DirectPathState.VERIFIED_OVERLAY -> VERIFIED
+            DirectPathState.VERIFIED_WAN_IPV4, DirectPathState.VERIFIED_OVERLAY, DirectPathState.VERIFIED_P2P -> VERIFIED
             DirectPathState.PAUSED_NETWORK_CHANGE -> CHECKING
             DirectPathState.PAUSED_INSUFFICIENT_EVIDENCE -> UNVERIFIED
             DirectPathState.PAUSED_PROXY_OR_REDIRECT_RISK -> PROXY
@@ -64,6 +64,7 @@ internal enum class ConnectDiagnosis(@param:StringRes @get:StringRes val hint: I
     PHONE_NO_IPV6(R.string.diagnosis_no_ipv6),
     WAN_INBOUND_BLOCKED_OR_OFFLINE(R.string.diagnosis_wan_unreachable),
     SYMMETRIC_NAT(R.string.symmetric_nat_hint),
+    P2P_FAILED(R.string.diagnosis_p2p_failed),
     SIGNAL_UNREACHABLE(R.string.diagnosis_signal_unreachable),
     SIGNAL_NO_ANNOUNCEMENT(R.string.diagnosis_no_announcement)
 }
@@ -75,10 +76,12 @@ internal class ConnectEvidence {
     @Volatile var signalQueried = false
     @Volatile var signalResponded = false
     var announcementReceived = false
+    var p2pTried = false
 
     fun diagnose(network: NetworkAvailability, symmetric: Boolean, unreachable: Boolean): ConnectDiagnosis {
         val direct = remoteAttempts.filter { it.mode != TransportPathMode.OVERLAY }
         return when {
+            p2pTried -> if (symmetric) ConnectDiagnosis.SYMMETRIC_NAT else ConnectDiagnosis.P2P_FAILED
             unreachable && network.wan && direct.isNotEmpty() && !network.hasGlobalIpv6 &&
                 direct.all { it.address is Inet6Address } -> ConnectDiagnosis.PHONE_NO_IPV6
             symmetric && unreachable && direct.isNotEmpty() -> ConnectDiagnosis.SYMMETRIC_NAT
@@ -123,6 +126,7 @@ internal data class LanState(
     val handoffRemoteOnly: Boolean = false,
     val activeHostId: String? = null,
     val activeEndpoint: String? = null,
+    val icePair: String? = null,
     val pathMode: TransportPathMode? = null,
     val lastSyncUtc: Long? = null,
     val diagnostics: Diagnostics? = null,

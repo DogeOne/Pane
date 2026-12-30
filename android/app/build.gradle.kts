@@ -90,6 +90,7 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
+    implementation(libs.webrtc)
     implementation(libs.media3.common)
     implementation(libs.media3.datasource)
     implementation(libs.media3.exoplayer)

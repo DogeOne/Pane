@@ -26,7 +26,7 @@ class LocalizationTest {
 
     private val chinese = Regex("[一-鿿]")
     private val invariant = setOf(
-        R.string.app_name, R.string.business_example, R.string.pairing_example,
+        R.string.app_name, R.string.business_example, R.string.pairing_example, R.string.home_p2p,
         R.string.quality_full_hd, R.string.quality_hd, R.string.quality_sd, R.string.remote_preset
     )
 

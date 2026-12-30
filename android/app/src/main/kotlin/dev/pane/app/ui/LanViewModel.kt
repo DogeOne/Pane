@@ -27,8 +27,10 @@ import dev.pane.app.netguard.awaitNetwork
 import dev.pane.app.netguard.networkAvailability
 import dev.pane.app.netguard.networkChanges
 import dev.pane.app.netguard.selectPhysicalWanNetwork
+import dev.pane.app.p2p.*
 import dev.pane.app.player.*
 import dev.pane.app.protocol.Channels
+import dev.pane.app.protocol.decodeUrl
 import dev.pane.app.protocol.PendingPairing
 import dev.pane.app.protocol.RENDEZVOUS_EPOCH_SECONDS
 import dev.pane.app.protocol.Rendezvous
@@ -84,6 +86,7 @@ internal class LanViewModel @JvmOverloads constructor(
     private val relayCursors = RelayCursors()
     internal var signalClientFactory: (String) -> SignalMailboxClient = { origin -> defaultSignalClient(app, origin) }
     internal var epochClock: () -> Instant = Instant::now
+    internal var p2pEngine: P2pEngine = WebRtcP2pEngine(app)
     // An injected LAN-only monitor supplies its own hardware network.
     constructor(app: Application, openRepository: () -> PaneRepository,
                 observePath: (Endpoint, (DirectPathState) -> Unit) -> MonitoredPath) :
@@ -765,7 +768,9 @@ internal class LanViewModel @JvmOverloads constructor(
                     // lease without decrypting the signaling secret or sending an application request.
                     repository.openSignalLease(id) { result.complete(SweepResult()) }?.use { lease ->
                         if (lease.generation !== generation || !lease.isAlive()) return@use null
-                        subnetSweep.find(previous, lease.phone, lease.hostPin, candidates)
+                        subnetSweep.find(previous, lease.phone, lease.hostPin, candidates) {
+                            repository.rememberSpki(id, generation, lease.hostPin, it)
+                        }
                     }
                 }
                 if (sweep?.endpoint == null) mdns.join()
@@ -1000,6 +1005,7 @@ internal class LanViewModel @JvmOverloads constructor(
             }
             val newest = verified.maxByOrNull { it.issuedAt } ?: return null
             return lease.commitIfAlive {
+                remoteStore.rememberSpki(hostId, lease.hostPin, newest.hostIdentityKey.decodeUrl(44))
                 val applied = remoteStore.applyRendezvous(newest, verifyNow, signalUrl)
                 if (!applied.applied) return@commitIfAlive null
                 val targets = applied.targets.filter { target ->
@@ -1060,8 +1066,80 @@ internal class LanViewModel @JvmOverloads constructor(
         }
     }
 
+    fun tryP2p(computer: Computer) {
+        if (!state.busy && !state.available) connectInternal(computer, "", false, true, null, p2pOnly = true)
+    }
+
+    private suspend fun connectP2p(
+        repository: PaneRepository, id: String, generation: PaneRepository.PairingGeneration,
+        info: RemoteAddresses, spki: ByteArray
+    ) {
+        routeGeneration++
+        monitor?.close()
+        monitor = null
+        pickerLan = false
+        note(UiMessage(R.string.p2p_connecting))
+        var lease: PaneRepository.SignalLease? = null
+        var session: P2pSession? = null
+        var route: MonitoredPath? = null
+        var opened: PaneLanApi? = null
+        var published = false
+        try {
+            val active = withContext(Dispatchers.IO) { repository.openSignalLease(id).also { lease = it } }
+            if (active == null || active.generation !== generation) throw IOException("Pairing retired")
+            val tunnel = P2pDialer(p2pEngine, remoteStore.signalReplay, signalClientFactory, relayCursors,
+                epochClock, clockMs).dial(active, spki, info.effectiveSignalUrl, info.stunServers)
+            session = tunnel
+            if (!pairingStillActive(repository, id) || !repository.isGenerationLive(id, generation))
+                throw IOException("Pairing retired")
+            fun lost(reason: DirectPathState) {
+                app.mainExecutor.execute {
+                    if (route != null && monitor === route && state.available && !reason.isVerified) pathLost(reason)
+                }
+            }
+            val path = observeRemote(RemoteTarget.p2p(tunnel.remote), ::lost)
+            route = path
+            path.guard.requirePath()
+            path.guard.onPause { lost(path.guard.state) }
+            val client = withContext(Dispatchers.IO) {
+                var firstEpoch = true
+                PaneLanApi(BusinessClient.connectP2p(repository, tunnel, path.guard) {
+                    if (firstEpoch) firstEpoch = false
+                    else app.mainExecutor.execute { if (monitor === path) clearPreviews() }
+                }).also { opened = it }
+            }
+            val summary = withCall { client.diagnostics(it) }
+            if (!pairingStillActive(repository, id) || !repository.isGenerationLive(id, generation))
+                throw IOException("Pairing retired")
+            client.requireActive()
+            monitor = path
+            host = id
+            hostGeneration = generation
+            api = client
+            published = true
+            note(null)
+            loadShares(client, repository, diagnostics = summary)
+            selected = null
+        } catch (e: IOException) {
+            if (e is LanFailure && e.status == 401) {
+                host = id
+                hostGeneration = generation
+            }
+            if (!repository.isGenerationLive(id, generation)) pairingStillActive(repository, id)
+            throw e
+        } finally {
+            if (!published) {
+                opened?.close()
+                route?.close()
+                session?.close()
+                lease?.close()
+            }
+        }
+    }
+
     private fun connectInternal(
-        computer: Computer, manual: String, useSaved: Boolean, remoteOnly: Boolean, inPlace: ResumeLocation?
+        computer: Computer, manual: String, useSaved: Boolean, remoteOnly: Boolean, inPlace: ResumeLocation?,
+        p2pOnly: Boolean = false
     ) {
         if (computer.revoked) return
         disconnect(Connection.CHECKING, null, preserveResume = inPlace)
@@ -1092,25 +1170,20 @@ internal class LanViewModel @JvmOverloads constructor(
                     return@run
                 }
                 val initialRemote = remoteStore.read(computer.id)
-                val initial = buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan, initialRemote)
+                fun cachedSpki() = saved[computer.id]?.let { remoteStore.hostSpki(computer.id, it.fingerprint) }
+                val initial = if (p2pOnly) emptyList()
+                    else buildConnectPlan(lan?.takeIf { permission.grant(it) != null }, tryLan, initialRemote)
                 val plan = ArrayDeque(interleaveRoutes(initial))
-                if (plan.isEmpty() && initialRemote.effectiveSignalUrl.isNotEmpty() && (netSnapshot.wan || netSnapshot.overlay)) {
+                if (plan.isEmpty() && (!p2pOnly || cachedSpki() == null) &&
+                    initialRemote.effectiveSignalUrl.isNotEmpty() && (netSnapshot.wan || netSnapshot.overlay)) {
                     rendezvousTried = true
                     discoverViaSignal(repository, computer.id, generation, initialRemote, netSnapshot, attemptedKeys, evidence)?.let { res ->
                         if (res.natType == "symmetric") symmetricNatDetected = true
-                        plan.addAll(interleaveRoutes(res.targets))
+                        if (!p2pOnly) plan.addAll(interleaveRoutes(res.targets))
                     }
                     if (!pairingStillActive(repository, computer.id)) return@run
                 }
-                if (plan.isEmpty()) {
-                    disconnect(Connection.OFFLINE, UiMessage(R.string.path_unavailable), preserveResume = inPlace)
-                    state = state.copy(
-                        screen = if (inPlace == null) Screen.COMPUTERS else Screen.SHARES,
-                        diagnosis = evidence.diagnose(netSnapshot, symmetricNatDetected, unreachable = false),
-                        failedHost = computer.id
-                    )
-                    return@run
-                }
+                var lastFailure: IOException? = null
                 while (plan.isNotEmpty()) {
                     val target = plan.first()
                     if (!repository.isGenerationLive(computer.id, generation)) {
@@ -1119,9 +1192,7 @@ internal class LanViewModel @JvmOverloads constructor(
                     }
                     if (!remoteStore.permits(computer.id, target)) {
                         plan.removeFirst()
-                        if (plan.isNotEmpty()) continue
-                        disconnect(Connection.OFFLINE, UiMessage(R.string.path_unavailable), preserveResume = inPlace)
-                        return@run
+                        continue
                     }
                     try {
                         connectTargets(repository, computer.id, generation, plan) { candidate ->
@@ -1167,9 +1238,28 @@ internal class LanViewModel @JvmOverloads constructor(
                                 if (!pairingStillActive(repository, computer.id)) return@run
                             }
                         }
-                        if (plan.isEmpty()) throw e
+                        lastFailure = e
                     }
                 }
+                val currentNet = networks()
+                val info = remoteStore.read(computer.id)
+                val spki = cachedSpki()
+                if (info.effectiveSignalUrl.isNotEmpty() && (currentNet.wan || currentNet.overlay) && spki != null) {
+                    if (!pairingStillActive(repository, computer.id)) return@run
+                    tried += TransportPathMode.P2P_DIRECT
+                    evidence.p2pTried = true
+                    connectP2p(repository, computer.id, generation, info, spki)
+                    if (inPlace != null) restoreLocation(repository, inPlace)
+                    if (resumeLocation == inPlace) resumeLocation = null
+                    return@run
+                }
+                lastFailure?.let { throw it }
+                disconnect(Connection.OFFLINE, UiMessage(R.string.path_unavailable), preserveResume = inPlace)
+                state = state.copy(
+                    screen = if (inPlace == null) Screen.COMPUTERS else Screen.SHARES,
+                    diagnosis = evidence.diagnose(currentNet, symmetricNatDetected, unreachable = false),
+                    failedHost = computer.id
+                )
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 val reachabilityFailure = api == null && e is IOException && e.canFallBack()
@@ -1184,7 +1274,7 @@ internal class LanViewModel @JvmOverloads constructor(
                 else resumeLocation = keepResume
                 val destination = if (inPlace != null && !terminal) Screen.SHARES else Screen.COMPUTERS
                 val unreachable = e is SocketTimeoutException || e is SocketException || e is UnknownHostException
-                val showSymmetricHint = !terminal && unreachable &&
+                val showSymmetricHint = !terminal && (unreachable || evidence.p2pTried && reachabilityFailure) &&
                     (symmetricNatDetected || (tried.any { it != TransportPathMode.LAN } &&
                         remoteStore.read(computer.id).natType == "symmetric"))
                 state = state.copy(
@@ -1243,7 +1333,8 @@ internal class LanViewModel @JvmOverloads constructor(
             if (peer != null) prefs.edit { putBoolean(verifiedEndpointKey(id), true) }
             sync
         }
-        val mode = TransportPathMode.fromWire(summary.state) ?: when (monitor?.guard?.mode) {
+        val pair = client.icePair
+        val mode = if (pair != null) TransportPathMode.P2P_DIRECT else TransportPathMode.fromWire(summary.state) ?: when (monitor?.guard?.mode) {
             TransportPathMode.OVERLAY -> TransportPathMode.OVERLAY
             TransportPathMode.WAN_IPV4, TransportPathMode.WAN_IPV6 ->
                 if (client.activeEndpoint?.address is Inet6Address) TransportPathMode.WAN_IPV6 else TransportPathMode.WAN_IPV4
@@ -1259,7 +1350,9 @@ internal class LanViewModel @JvmOverloads constructor(
         client.requireActive()
         folders.clear()
         clearPreviews()
-        state = state.copy(screen = Screen.SHARES, connection = Connection.VERIFIED, diagnostics = summary,
+        state = state.copy(screen = Screen.SHARES, connection = Connection.VERIFIED,
+            diagnostics = if (pair == null) summary else summary.copy(rttMs = pair.rttMs ?: summary.rttMs),
+            icePair = pair?.let { "${it.localCandidateType} → ${it.remoteCandidateType} · ${client.activeEndpoint?.authority()}" },
             activeHostId = id, pathMode = mode, activeEndpoint = client.activeEndpoint?.authority() ?: target?.authority(),
             tab = HostTab.SHARES, favorites = favorites, trash = emptyList(), query = null, searchOpen = false,
             multi = null, selection = null, destination = null,
@@ -1992,6 +2085,7 @@ internal class LanViewModel @JvmOverloads constructor(
 
     private fun startBatch(queue: TransferQueue) {
         val guard = monitor?.guard ?: return
+        val owner = api ?: return
         if (!foreground || state.busy || batch != null || queue.host != host || !state.available) return
         val generation = hostGeneration ?: return
         val initial = queue.initial
@@ -2008,7 +2102,10 @@ internal class LanViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             val repository = checkNotNull(local.await())
             if (token != transferToken) return@launch
-            queue.start(viewModelScope, { PaneLanApi(BusinessClient.connect(repository, queue.host, guard, generation) {}) },
+            queue.start(viewModelScope, {
+                if (owner.icePair != null) owner.borrowP2p()
+                else PaneLanApi(BusinessClient.connect(repository, queue.host, guard, generation) {})
+            },
                 progress = { item ->
                     app.mainExecutor.execute {
                         if (token == transferToken) {
@@ -2185,13 +2282,15 @@ internal class LanViewModel @JvmOverloads constructor(
 
     // Original reads pin a grant. Close that connection as soon as this one preview is done.
     private suspend fun <T> withReader(optional: Boolean = false, block: suspend (PaneLanApi) -> T): T? =
-        preview(optional = optional) { computer, _ ->
+        preview(optional = optional) { computer, owner ->
             check(state.share?.stat == true)
             val guard = checkNotNull(monitor).guard
             val repository = checkNotNull(local.await())
             val generation = checkNotNull(hostGeneration)
             withContext(Dispatchers.IO) {
-                PaneLanApi(BusinessClient.connect(repository, computer, guard, generation) {}).use { block(it) }
+                val reader = if (owner.icePair != null) owner.borrowP2p()
+                    else PaneLanApi(BusinessClient.connect(repository, computer, guard, generation) {})
+                reader.use { block(it) }
             }
         }
 
@@ -2366,7 +2465,8 @@ internal class LanViewModel @JvmOverloads constructor(
         val queue = if (entry.kind == FileKind.AUDIO && origin == null) state.audioQueue(computer) else emptyList()
         val request = withContext(Dispatchers.IO) {
             fun connect(onEpoch: (Long) -> Unit) =
-                PaneLanApi(BusinessClient.connect(repository, computer, guard, generation, invalidateCache = onEpoch))
+                if (client.icePair != null) client.borrowP2p(onEpoch)
+                else PaneLanApi(BusinessClient.connect(repository, computer, guard, generation, invalidateCache = onEpoch))
             // The daemon pins an open reader to the probing connection. Release it
             // before loading progress, even if the service never starts playback.
             val movie = connect {}.use { probe ->

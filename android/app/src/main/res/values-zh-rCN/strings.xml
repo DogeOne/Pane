@@ -318,6 +318,11 @@
     <string name="direct_ipv6">IPv6 外网直连</string>
     <string name="direct_ipv4">IPv4 外网直连</string>
     <string name="direct_overlay">组网直连</string>
+    <string name="direct_p2p">P2P 直连</string>
+    <string name="home_p2p">P2P</string>
+    <string name="try_p2p">尝试 P2P 打洞</string>
+    <string name="p2p_connecting">正在尝试 P2P 直连打洞…</string>
+    <string name="diagnosis_p2p_failed">P2P 打洞未成功。请确认电脑在线，检查信令和 STUN 配置，或尝试使用 Tailscale 或 ZeroTier 组网。</string>
     <string name="endpoint_rtt">往返延迟 %1$d 毫秒</string>
     <string name="remote_ready">%1$s 就绪</string>
     <string name="remote_address">外网地址</string>

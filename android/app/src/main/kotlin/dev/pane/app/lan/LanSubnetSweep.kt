@@ -82,7 +82,8 @@ internal class LanSubnetSweep(
     private val socket: () -> Socket = { Socket(Proxy.NO_PROXY) }
 ) {
     suspend fun find(
-        previous: Endpoint, phone: DeviceIdentity, pin: String, queue: SweepQueue = SweepQueue()
+        previous: Endpoint, phone: DeviceIdentity, pin: String, queue: SweepQueue = SweepQueue(),
+        onVerified: (ByteArray) -> Unit = {}
     ): SweepResult {
         if (permission.grant() == null) return SweepResult()
         val attempted = AtomicBoolean()
@@ -107,7 +108,7 @@ internal class LanSubnetSweep(
                                             stop()
                                             break
                                         }
-                                        if (probe(link, peer, attempted) { factory }) {
+                                        if (probe(link, peer, attempted, onVerified) { factory }) {
                                             result.complete(SweepResult(peer))
                                         }
                                     }
@@ -129,7 +130,8 @@ internal class LanSubnetSweep(
     // Closing the raw socket interrupts both connect and a blocked BCJSSE handshake on cancellation.
     // Keep the TCP connection for stage B. No application bytes or pairing secret are sent.
     private suspend fun probe(
-        link: SweepLink, peer: Endpoint, attempted: AtomicBoolean, factory: () -> SSLSocketFactory
+        link: SweepLink, peer: Endpoint, attempted: AtomicBoolean, onVerified: (ByteArray) -> Unit,
+        factory: () -> SSLSocketFactory
     ): Boolean = suspendCancellableCoroutine { continuation ->
         val matched = try {
             socket().use { raw ->
@@ -147,8 +149,10 @@ internal class LanSubnetSweep(
                     val bc = it as BCSSLSocket
                     bc.parameters = bc.parameters.apply { applicationProtocols = arrayOf("h2") }
                     it.startHandshake()
-                    bc.applicationProtocol == "h2" && it.session.protocol == "TLSv1.3" &&
+                    val matched = bc.applicationProtocol == "h2" && it.session.protocol == "TLSv1.3" &&
                         !it.session.localCertificates.isNullOrEmpty()
+                    if (matched && continuation.isActive) onVerified(it.session.peerCertificates.first().publicKey.encoded)
+                    matched
                 }
             }
         } catch (_: IOException) {
