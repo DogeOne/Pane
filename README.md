@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <img alt="Pane v1.3.0" src="https://img.shields.io/badge/Pane-v1.3.0-006b59?style=flat-square&color=006b59&labelColor=172d29">
+  <img alt="Pane v1.3.1" src="https://img.shields.io/badge/Pane-v1.3.1-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Windows Go 1.27" src="https://img.shields.io/badge/Windows-Go%201.27-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Android API 28+" src="https://img.shields.io/badge/Android-API%2028%2B-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Player Media3" src="https://img.shields.io/badge/Player-Media3-006b59?style=flat-square&color=006b59&labelColor=172d29">
   <img alt="Protocol v1" src="https://img.shields.io/badge/Protocol-v1-006b59?style=flat-square&color=006b59&labelColor=172d29">
 </p>
 
-**Pane v1.3.0** 让你在安卓手机上浏览 Windows 共享目录、阅读文档、播放影音，并可按需低延迟远程控制本机桌面与收听电脑音频。在局域网内配对一次（支持电脑确认后断网中断的幂等配对恢复，无需轮换全部设备密钥），即可直接访问电脑上的文件，无需先把整份文件传到手机。
+**Pane v1.3.1** 让你在安卓手机上浏览 Windows 共享目录、阅读文档、播放影音，并可按需低延迟远程控制本机桌面与收听电脑音频。在局域网内配对一次（支持电脑确认后断网中断的幂等配对恢复，无需轮换全部设备密钥），即可直接访问电脑上的文件，无需先把整份文件传到手机。
 
 - **手机上的资源管理器。** 按 Windows 自然顺序浏览，支持搜索（服务端直达路径解析）、收藏、多选批量下载/移动/软回收，以及文件夹原子重命名与移动。上传提交中断后可通过「核对结果」与服务端幂等账本核验防重复副本。多色图标区分文件类型，还能从已编译的 APK 中提取应用图标。长按面包屑弹出完整路径。移入软回收站后可恢复，只有在电脑上按精确文件版本确认后才会移入系统回收站。
 - **零下载直开与相册保存分享。** 支持 TXT、Markdown（MD，含 GBK 编码）、PDF（后台返回自动无缝重建预览）、DOCX 和 XLSX；图片浏览器支持直接保存或安全分享当前照片；可将 APK 流式送入安卓安装器，在线播放原始音频，也可在后台传输队列中单独重试失败任务。
@@ -34,11 +34,11 @@
 
 在 [GitHub Releases](https://github.com/DogeOne/Pane/releases) 选择所需文件。
 
-- **Windows 完整版（推荐首次安装）** · 运行 `Pane-Setup-v1.3.0-windows-amd64-full.exe` 离线安装，已内置 FFmpeg 和 FFprobe。
-- **Windows 精简版** · 运行 `Pane-Setup-v1.3.0-windows-amd64.exe`，下载体积更小。如果缺少 FFmpeg，可勾选通过 winget 联网自动安装。
-- **Windows 便携版** · 解压 `pane-windows-amd64-v1.3.0.zip`，双击 `Pane.exe`。
-- **安卓客户端** · 在手机上安装 `pane-v1.3.0-release.apk`。
-- **Linux 信令服务** · 仅[自托管信令](docs/p6/SIGNALING-SELF-HOST.md)时需要 `pane-signal-linux-amd64-v1.3.0`。
+- **Windows 完整版（推荐首次安装）** · 运行 `Pane-Setup-v1.3.1-windows-amd64-full.exe` 离线安装，已内置 FFmpeg 和 FFprobe。
+- **Windows 精简版** · 运行 `Pane-Setup-v1.3.1-windows-amd64.exe`，下载体积更小。如果缺少 FFmpeg，可勾选通过 winget 联网自动安装。
+- **Windows 便携版** · 解压 `pane-windows-amd64-v1.3.1.zip`，双击 `Pane.exe`。
+- **安卓客户端** · 在手机上安装 `pane-v1.3.1-release.apk`。
+- **Linux 信令服务** · 仅[自托管信令](docs/p6/SIGNALING-SELF-HOST.md)时需要 `pane-signal-linux-amd64-v1.3.1`。
 
 两种安装版都可创建桌面和开始菜单快捷方式，支持升级和从 Windows 设置卸载。精简版或便携版用户如需视频转码与远程桌面，也可运行 `winget install Gyan.FFmpeg`，或将 `ffmpeg.exe` 和 `ffprobe.exe` 放入 Pane 目录下的 `ffmpeg\bin`。已下载安装的用户可直接跳到第 2 步。
 
@@ -52,7 +52,7 @@
 # 开发验证与调试包
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 
-# 离线打包 v1.3.0，生成或复用本地签名密钥
+# 离线打包 v1.3.1，生成或复用本地签名密钥
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -GenerateLocalKeystore
 ```
 
@@ -60,16 +60,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -G
 
 | 发布文件 | 使用方式 |
 | --- | --- |
-| `Pane-Setup-v1.3.0-windows-amd64-full.exe` | 离线完整版，内置 FFmpeg 和 FFprobe，推荐首次安装。 |
-| `Pane-Setup-v1.3.0-windows-amd64.exe` | 精简版，可选通过 winget 自动安装 FFmpeg。 |
-| `pane-windows-amd64-v1.3.0.zip` | 解压到固定目录，运行 `Pane.exe` 或命令行工具。 |
-| `pane-v1.3.0-release.apk` | 安装到安卓手机。后续覆盖升级需使用同一签名密钥。 |
-| `pane-signal-linux-amd64-v1.3.0` | 可选的 Linux 信令服务，详见[自托管指南](docs/p6/SIGNALING-SELF-HOST.md)。 |
+| `Pane-Setup-v1.3.1-windows-amd64-full.exe` | 离线完整版，内置 FFmpeg 和 FFprobe，推荐首次安装。 |
+| `Pane-Setup-v1.3.1-windows-amd64.exe` | 精简版，可选通过 winget 自动安装 FFmpeg。 |
+| `pane-windows-amd64-v1.3.1.zip` | 解压到固定目录，运行 `Pane.exe` 或命令行工具。 |
+| `pane-v1.3.1-release.apk` | 安装到安卓手机。后续覆盖升级需使用同一签名密钥。 |
+| `pane-signal-linux-amd64-v1.3.1` | 可选的 Linux 信令服务，详见[自托管指南](docs/p6/SIGNALING-SELF-HOST.md)。 |
 | `SHA256SUMS.txt` | 用 `Get-FileHash` 逐项核对。清单还记录文件大小、工具版本和 Git 提交。 |
 
 **发布签名。** 优先使用整组环境变量 `PANE_KEYSTORE_PATH`、`PANE_KEYSTORE_PASSWORD`、`PANE_KEY_ALIAS` 和 `PANE_KEY_PASSWORD`。也可在 Git 忽略的 `android/keystore.properties` 中设置 `storeFile`、`storePassword`、`keyAlias` 和 `keyPassword`。相对路径以 `android/` 为起点，配置不完整时构建会报错。
 
-两种配置都没有时，`-GenerateLocalKeystore` 会在 `build/release-signing/` 生成或复用 PKCS12 密钥及明文密码文件。清理 `build/` 前请妥善备份两者，切勿随发布包分发。无签名配置且省略此参数时生成 `pane-v1.3.0-release-unsigned.apk`，需要签名后才能安装。
+两种配置都没有时，`-GenerateLocalKeystore` 会在 `build/release-signing/` 生成或复用 PKCS12 密钥及明文密码文件。清理 `build/` 前请妥善备份两者，切勿随发布包分发。无签名配置且省略此参数时生成 `pane-v1.3.1-release-unsigned.apk`，需要签名后才能安装。
 
 发布脚本支持 `PANE_GO_BIN`、`PANE_FFMPEG_BIN`、`JAVA_HOME` 和 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`，也会查找 `PATH` 和参考环境的工具目录。仅在完成验证后使用 `-SkipTests`。下文示例采用开发构建路径，使用发布包时请换成解压目录。
 
